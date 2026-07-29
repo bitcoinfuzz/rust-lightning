@@ -19,6 +19,7 @@ use crate::chain::channelmonitor::{
 	LATENCY_GRACE_PERIOD_BLOCKS,
 };
 use crate::chain::transaction::OutPoint;
+use crate::chain::BlockLocator;
 use crate::chain::{ChannelMonitorUpdateStatus, Confirm, Listen, Watch};
 use crate::events::{
 	ClosureReason, Event, HTLCHandlingFailureType, PathFailure, PaymentFailureReason,
@@ -32,6 +33,7 @@ use crate::ln::channel::{
 	get_holder_selected_channel_reserve_satoshis, Channel, DISCONNECT_PEER_AWAITING_RESPONSE_TICKS,
 	MIN_CHAN_DUST_LIMIT_SATOSHIS, UNFUNDED_CHANNEL_AGE_LIMIT_TICKS,
 };
+use crate::ln::channel_state::OutboundHTLCSource;
 use crate::ln::channelmanager::{
 	PaymentId, RAACommitmentOrder, BREAKDOWN_TIMEOUT, DISABLE_GOSSIP_TICKS, ENABLE_GOSSIP_TICKS,
 	MIN_CLTV_EXPIRY_DELTA,
@@ -48,6 +50,7 @@ use crate::routing::gossip::{NetworkGraph, NetworkUpdate};
 use crate::routing::router::{
 	get_route, Path, PaymentParameters, Route, RouteHop, RouteParameters,
 };
+use crate::sign::ChannelSigner;
 use crate::sign::{EntropySource, OutputSpender, SignerProvider};
 use crate::types::features::{ChannelFeatures, ChannelTypeFeatures, NodeFeatures};
 use crate::types::payment::{PaymentHash, PaymentSecret};
@@ -162,7 +165,7 @@ pub fn fake_network_test() {
 	let route_params = RouteParameters::from_payment_params_and_value(payment_params, 1000000);
 	let route = Route {
 		paths: vec![Path { hops, blinded_tail: None }],
-		route_params: Some(route_params.clone()),
+		route_params: route_params.clone(),
 	};
 	let path: &[_] = &[&nodes[2], &nodes[3], &nodes[1]];
 	let payment_preimage_1 = send_along_route(&nodes[1], route, path, 1000000).0;
@@ -200,8 +203,7 @@ pub fn fake_network_test() {
 		+ chan_2.1.contents.fee_proportional_millionths as u64 * hops[2].fee_msat as u64 / 1000000;
 	hops[0].fee_msat = chan_3.1.contents.fee_base_msat as u64
 		+ chan_3.1.contents.fee_proportional_millionths as u64 * hops[1].fee_msat as u64 / 1000000;
-	let route =
-		Route { paths: vec![Path { hops, blinded_tail: None }], route_params: Some(route_params) };
+	let route = Route { paths: vec![Path { hops, blinded_tail: None }], route_params };
 	let path: &[_] = &[&nodes[3], &nodes[2], &nodes[1]];
 	let payment_hash_2 = send_along_route(&nodes[1], route, path, 1000000).1;
 
@@ -291,8 +293,10 @@ pub fn test_duplicate_htlc_different_direction_onchain() {
 	let (payment_preimage, payment_hash, ..) = route_payment(&nodes[0], &[&nodes[1]], 900_000);
 
 	let (route, _, _, _) = get_route_and_payment_hash!(nodes[1], nodes[0], payment_value_msats);
-	let node_a_payment_secret =
-		nodes[0].node.create_inbound_payment_for_hash(payment_hash, None, 7200, None).unwrap();
+	let (node_a_payment_secret, _) = nodes[0]
+		.node
+		.create_inbound_payment_for_hash(payment_hash, None, 7200, None, None)
+		.unwrap();
 	send_along_route_with_secret(
 		&nodes[1],
 		route,
@@ -413,7 +417,8 @@ pub fn test_inbound_outbound_capacity_is_not_zero() {
 	assert_eq!(channels0.len(), 1);
 	assert_eq!(channels1.len(), 1);
 
-	let reserve = get_holder_selected_channel_reserve_satoshis(100_000, &default_config);
+	let reserve =
+		get_holder_selected_channel_reserve_satoshis(100_000, 0, &default_config, false).unwrap();
 	assert_eq!(channels0[0].inbound_capacity_msat, 95000000 - reserve * 1000);
 	assert_eq!(channels1[0].outbound_capacity_msat, 95000000 - reserve * 1000);
 
@@ -526,7 +531,7 @@ fn do_test_fail_back_before_backwards_timeout(post_fail_back_action: PostFailBac
 
 			connect_blocks(&nodes[2], TEST_FINAL_CLTV - CLTV_CLAIM_BUFFER + 2);
 			let node_2_txn = test_txn_broadcast(&nodes[2], &chan_2, None, HTLCType::SUCCESS);
-			check_closed_broadcast!(nodes[2], true);
+			check_closed_broadcast(&nodes[2], 1, true);
 			let reason = ClosureReason::HTLCsTimedOut { payment_hash: Some(payment_hash) };
 			check_closed_event(&nodes[2], 1, reason, &[node_b_id], 100_000);
 			check_added_monitors(&nodes[2], 1);
@@ -618,7 +623,7 @@ pub fn channel_monitor_network_test() {
 		.force_close_broadcasting_latest_txn(&chan_1.2, &node_a_id, message.clone())
 		.unwrap();
 	check_added_monitors(&nodes[1], 1);
-	check_closed_broadcast!(nodes[1], true);
+	check_closed_broadcast(&nodes[1], 1, true);
 	let reason = ClosureReason::HolderForceClosed { broadcasted_latest_txn: Some(true), message };
 	check_closed_event(&nodes[1], 1, reason, &[node_a_id], 100000);
 	{
@@ -650,7 +655,7 @@ pub fn channel_monitor_network_test() {
 		.node
 		.force_close_broadcasting_latest_txn(&chan_2.2, &node_c_id, message.clone())
 		.unwrap();
-	check_closed_broadcast!(nodes[1], true);
+	check_closed_broadcast(&nodes[1], 1, true);
 	check_added_monitors(&nodes[1], 1);
 	{
 		let mut node_txn = test_txn_broadcast(&nodes[1], &chan_2, None, HTLCType::NONE);
@@ -704,7 +709,7 @@ pub fn channel_monitor_network_test() {
 		.force_close_broadcasting_latest_txn(&chan_3.2, &node_d_id, message.clone())
 		.unwrap();
 	check_added_monitors(&nodes[2], 1);
-	check_closed_broadcast!(nodes[2], true);
+	check_closed_broadcast(&nodes[2], 1, true);
 	let node2_commitment_txid;
 	{
 		let node_txn = test_txn_broadcast(&nodes[2], &chan_3, None, HTLCType::NONE);
@@ -1247,7 +1252,7 @@ pub fn do_test_multiple_package_conflicts(p2a_anchor: bool) {
 	mine_transaction(&nodes[1], node2_commit_tx);
 	let reason = ClosureReason::CommitmentTxConfirmed;
 	check_closed_event(&nodes[1], 1, reason, &[node_c_id], CHAN_CAPACITY);
-	check_closed_broadcast!(nodes[1], true);
+	check_closed_broadcast(&nodes[1], 1, true);
 	check_added_monitors(&nodes[1], 1);
 
 	// Node 1 should immediately claim package 1 but has to wait a block to claim package 2.
@@ -1288,7 +1293,7 @@ pub fn do_test_multiple_package_conflicts(p2a_anchor: bool) {
 	mine_transaction(&nodes[2], node2_commit_tx);
 	let reason = ClosureReason::CommitmentTxConfirmed;
 	check_closed_event(&nodes[2], 1, reason, &[node_b_id], CHAN_CAPACITY);
-	check_closed_broadcast!(nodes[2], true);
+	check_closed_broadcast(&nodes[2], 1, true);
 	check_added_monitors(&nodes[2], 1);
 
 	let process_bump_event = |node: &Node| {
@@ -1463,7 +1468,7 @@ pub fn test_htlc_on_chain_success() {
 	assert_eq!(updates.update_fulfill_htlcs.len(), 1);
 
 	mine_transaction(&nodes[2], &commitment_tx[0]);
-	check_closed_broadcast!(nodes[2], true);
+	check_closed_broadcast(&nodes[2], 1, true);
 	check_added_monitors(&nodes[2], 1);
 	let reason = ClosureReason::CommitmentTxConfirmed;
 	check_closed_event(&nodes[2], 1, reason, &[node_b_id], 100000);
@@ -1490,38 +1495,42 @@ pub fn test_htlc_on_chain_success() {
 	connect_blocks(&nodes[1], TEST_FINAL_CLTV); // Confirm blocks until the HTLC expires
 	let forwarded_events = nodes[1].node.get_and_clear_pending_events();
 	assert_eq!(forwarded_events.len(), 3);
-	let chan_id = Some(chan_1.2);
+	let chan_id = chan_1.2;
 	match forwarded_events[0] {
 		Event::PaymentForwarded {
+			ref prev_htlcs,
+			ref next_htlcs,
 			total_fee_earned_msat,
-			prev_channel_id,
 			claim_from_onchain_tx,
-			next_channel_id,
 			outbound_amount_forwarded_msat,
 			..
 		} => {
 			assert_eq!(total_fee_earned_msat, Some(1000));
-			assert_eq!(prev_channel_id, chan_id);
+			assert_eq!(prev_htlcs[0].channel_id, chan_id);
+			assert_eq!(prev_htlcs[0].amount_msat, Some(3001000));
 			assert_eq!(claim_from_onchain_tx, true);
-			assert_eq!(next_channel_id, Some(chan_2.2));
-			assert_eq!(outbound_amount_forwarded_msat, Some(3000000));
+			assert_eq!(next_htlcs[0].channel_id, chan_2.2);
+			assert_eq!(next_htlcs[0].amount_msat, Some(3000000));
+			assert_eq!(outbound_amount_forwarded_msat, 3000000);
 		},
 		_ => panic!(),
 	}
 	match forwarded_events[1] {
 		Event::PaymentForwarded {
+			ref prev_htlcs,
+			ref next_htlcs,
 			total_fee_earned_msat,
-			prev_channel_id,
 			claim_from_onchain_tx,
-			next_channel_id,
 			outbound_amount_forwarded_msat,
 			..
 		} => {
 			assert_eq!(total_fee_earned_msat, Some(1000));
-			assert_eq!(prev_channel_id, chan_id);
+			assert_eq!(prev_htlcs[0].channel_id, chan_id);
+			assert_eq!(prev_htlcs[0].amount_msat, Some(3001000));
 			assert_eq!(claim_from_onchain_tx, true);
-			assert_eq!(next_channel_id, Some(chan_2.2));
-			assert_eq!(outbound_amount_forwarded_msat, Some(3000000));
+			assert_eq!(next_htlcs[0].channel_id, chan_2.2);
+			assert_eq!(next_htlcs[0].amount_msat, Some(3000000));
+			assert_eq!(outbound_amount_forwarded_msat, 3000000);
 		},
 		_ => panic!(),
 	}
@@ -1585,7 +1594,7 @@ pub fn test_htlc_on_chain_success() {
 	let node_a_commitment_tx = get_local_commitment_txn!(nodes[0], chan_1.2);
 	check_spends!(node_a_commitment_tx[0], chan_1.3);
 	mine_transaction(&nodes[1], &node_a_commitment_tx[0]);
-	check_closed_broadcast!(nodes[1], true);
+	check_closed_broadcast(&nodes[1], 1, true);
 	check_added_monitors(&nodes[1], 1);
 	let reason = ClosureReason::CommitmentTxConfirmed;
 	check_closed_event(&nodes[1], 1, reason, &[node_a_id], 100000);
@@ -1620,7 +1629,7 @@ pub fn test_htlc_on_chain_success() {
 	let txn = vec![node_a_commitment_tx[0].clone(), commitment_spend.clone()];
 	connect_block(&nodes[0], &create_dummy_block(nodes[0].best_block_hash(), 42, txn));
 	connect_blocks(&nodes[0], TEST_FINAL_CLTV + MIN_CLTV_EXPIRY_DELTA as u32); // Confirm blocks until the HTLC expires
-	check_closed_broadcast!(nodes[0], true);
+	check_closed_broadcast(&nodes[0], 1, true);
 	check_added_monitors(&nodes[0], 1);
 	let events = nodes[0].node.get_and_clear_pending_events();
 	check_added_monitors(&nodes[0], 2);
@@ -1728,7 +1737,7 @@ fn do_test_htlc_on_chain_timeout(connect_style: ConnectStyle) {
 		_ => panic!("Unexpected event"),
 	};
 	mine_transaction(&nodes[2], &commitment_tx[0]);
-	check_closed_broadcast!(nodes[2], true);
+	check_closed_broadcast(&nodes[2], 1, true);
 	check_added_monitors(&nodes[2], 1);
 	let reason = ClosureReason::CommitmentTxConfirmed;
 	check_closed_event(&nodes[2], 1, reason, &[node_b_id], 100000);
@@ -1772,7 +1781,7 @@ fn do_test_htlc_on_chain_timeout(connect_style: ConnectStyle) {
 
 	mine_transaction(&nodes[1], &timeout_tx);
 	check_added_monitors(&nodes[1], 1);
-	check_closed_broadcast!(nodes[1], true);
+	check_closed_broadcast(&nodes[1], 1, true);
 
 	connect_blocks(&nodes[1], ANTI_REORG_DELAY - 1);
 
@@ -1812,7 +1821,7 @@ fn do_test_htlc_on_chain_timeout(connect_style: ConnectStyle) {
 	mine_transaction(&nodes[0], &commitment_tx[0]);
 	connect_blocks(&nodes[0], TEST_FINAL_CLTV + MIN_CLTV_EXPIRY_DELTA as u32); // Confirm blocks until the HTLC expires
 
-	check_closed_broadcast!(nodes[0], true);
+	check_closed_broadcast(&nodes[0], 1, true);
 	check_added_monitors(&nodes[0], 1);
 	let reason = ClosureReason::CommitmentTxConfirmed;
 	check_closed_event(&nodes[0], 1, reason, &[node_b_id], 100000);
@@ -1864,7 +1873,7 @@ pub fn test_simple_commitment_revoked_fail_backward() {
 	check_closed_event(&nodes[1], 1, reason, &[node_c_id], 100000);
 	connect_blocks(&nodes[1], ANTI_REORG_DELAY - 1);
 	check_added_monitors(&nodes[1], 1);
-	check_closed_broadcast!(nodes[1], true);
+	check_closed_broadcast(&nodes[1], 1, true);
 
 	expect_and_process_pending_htlcs_and_htlc_handling_failed(
 		&nodes[1],
@@ -2026,7 +2035,7 @@ fn do_test_commitment_revoked_fail_backward_exhaustive(
 	// on nodes[2]'s RAA.
 	let (route, fourth_payment_hash, _, fourth_payment_secret) =
 		get_route_and_payment_hash!(nodes[1], nodes[2], 1000000);
-	let onion = RecipientOnionFields::secret_only(fourth_payment_secret);
+	let onion = RecipientOnionFields::secret_only(fourth_payment_secret, 1000000);
 	let id = PaymentId(fourth_payment_hash.0);
 	nodes[1].node.send_payment_with_route(route, fourth_payment_hash, onion, id).unwrap();
 	assert!(nodes[1].node.get_and_clear_pending_msg_events().is_empty());
@@ -2249,7 +2258,7 @@ pub fn fail_backward_pending_htlc_upon_channel_failure() {
 	{
 		let (route, payment_hash, _, payment_secret) =
 			get_route_and_payment_hash!(nodes[0], nodes[1], 50_000);
-		let onion = RecipientOnionFields::secret_only(payment_secret);
+		let onion = RecipientOnionFields::secret_only(payment_secret, 50_000);
 		let id = PaymentId(payment_hash.0);
 		nodes[0].node.send_payment_with_route(route, payment_hash, onion, id).unwrap();
 		check_added_monitors(&nodes[0], 1);
@@ -2267,7 +2276,7 @@ pub fn fail_backward_pending_htlc_upon_channel_failure() {
 	let (route, failed_payment_hash, _, failed_payment_secret) =
 		get_route_and_payment_hash!(nodes[0], nodes[1], 50_000);
 	{
-		let onion = RecipientOnionFields::secret_only(failed_payment_secret);
+		let onion = RecipientOnionFields::secret_only(failed_payment_secret, 50_000);
 		let id = PaymentId(failed_payment_hash.0);
 		nodes[0].node.send_payment_with_route(route, failed_payment_hash, onion, id).unwrap();
 		check_added_monitors(&nodes[0], 0);
@@ -2283,10 +2292,9 @@ pub fn fail_backward_pending_htlc_upon_channel_failure() {
 		let secp_ctx = Secp256k1::new();
 		let session_priv = SecretKey::from_slice(&[42; 32]).unwrap();
 		let current_height = nodes[1].node.best_block.read().unwrap().height + 1;
-		let recipient_onion_fields = RecipientOnionFields::secret_only(payment_secret);
-		let (onion_payloads, _amount_msat, cltv_expiry) = onion_utils::build_onion_payloads(
+		let recipient_onion_fields = RecipientOnionFields::secret_only(payment_secret, 50_000);
+		let (onion_payloads, _amount_msat, cltv_expiry) = onion_utils::test_build_onion_payloads(
 			&route.paths[0],
-			50_000,
 			&recipient_onion_fields,
 			current_height,
 			&None,
@@ -2336,7 +2344,7 @@ pub fn fail_backward_pending_htlc_upon_channel_failure() {
 		},
 		_ => panic!("Unexpected event {:?}", events[1]),
 	}
-	check_closed_broadcast!(nodes[0], true);
+	check_closed_broadcast(&nodes[0], 1, true);
 	check_added_monitors(&nodes[0], 1);
 }
 
@@ -2373,7 +2381,7 @@ pub fn test_htlc_ignore_latest_remote_commitment() {
 		.force_close_broadcasting_latest_txn(&chan_id, &node_b_id, message.clone())
 		.unwrap();
 	connect_blocks(&nodes[0], TEST_FINAL_CLTV + LATENCY_GRACE_PERIOD_BLOCKS + 1);
-	check_closed_broadcast!(nodes[0], true);
+	check_closed_broadcast(&nodes[0], 1, true);
 	check_added_monitors(&nodes[0], 1);
 	let reason = ClosureReason::HolderForceClosed { broadcasted_latest_txn: Some(true), message };
 	check_closed_event(&nodes[0], 1, reason, &[node_b_id], 100000);
@@ -2385,7 +2393,7 @@ pub fn test_htlc_ignore_latest_remote_commitment() {
 
 	let block = create_dummy_block(nodes[1].best_block_hash(), 42, vec![node_txn[0].clone()]);
 	connect_block(&nodes[1], &block);
-	check_closed_broadcast!(nodes[1], true);
+	check_closed_broadcast(&nodes[1], 1, true);
 	check_added_monitors(&nodes[1], 1);
 	let reason = ClosureReason::CommitmentTxConfirmed;
 	check_closed_event(&nodes[1], 1, reason, &[node_a_id], 100000);
@@ -2419,7 +2427,7 @@ pub fn test_force_close_fail_back() {
 		get_route_and_payment_hash!(nodes[0], nodes[2], 1000000);
 
 	let mut payment_event = {
-		let onion = RecipientOnionFields::secret_only(our_payment_secret);
+		let onion = RecipientOnionFields::secret_only(our_payment_secret, 1000000);
 		let id = PaymentId(our_payment_hash.0);
 		nodes[0].node.send_payment_with_route(route, our_payment_hash, onion, id).unwrap();
 		check_added_monitors(&nodes[0], 1);
@@ -2454,7 +2462,7 @@ pub fn test_force_close_fail_back() {
 		.node
 		.force_close_broadcasting_latest_txn(&channel_id, &node_b_id, message.clone())
 		.unwrap();
-	check_closed_broadcast!(nodes[2], true);
+	check_closed_broadcast(&nodes[2], 1, true);
 	check_added_monitors(&nodes[2], 1);
 	let reason = ClosureReason::HolderForceClosed { broadcasted_latest_txn: Some(true), message };
 	check_closed_event(&nodes[2], 1, reason, &[node_b_id], 100000);
@@ -2471,7 +2479,7 @@ pub fn test_force_close_fail_back() {
 	mine_transaction(&nodes[1], &commitment_tx);
 
 	// Note no UpdateHTLCs event here from nodes[1] to nodes[0]!
-	check_closed_broadcast!(nodes[1], true);
+	check_closed_broadcast(&nodes[1], 1, true);
 	check_added_monitors(&nodes[1], 1);
 	let reason = ClosureReason::CommitmentTxConfirmed;
 	check_closed_event(&nodes[1], 1, reason, &[node_c_id], 100000);
@@ -2705,7 +2713,7 @@ fn do_test_drop_messages_peer_disconnect(messages_delivered: u8, simulate_broken
 		get_route_and_payment_hash!(nodes[0], nodes[1], 1_000_000);
 
 	let payment_event = {
-		let onion = RecipientOnionFields::secret_only(payment_secret_1);
+		let onion = RecipientOnionFields::secret_only(payment_secret_1, 1_000_000);
 		let id = PaymentId(payment_hash_1.0);
 		nodes[0].node.send_payment_with_route(route, payment_hash_1, onion, id).unwrap();
 		check_added_monitors(&nodes[0], 1);
@@ -3120,7 +3128,7 @@ pub fn test_drop_messages_peer_disconnect_dual_htlc() {
 	// Now try to send a second payment which will fail to send
 	let (route, payment_hash_2, payment_preimage_2, payment_secret_2) =
 		get_route_and_payment_hash!(nodes[0], nodes[1], 1000000);
-	let onion = RecipientOnionFields::secret_only(payment_secret_2);
+	let onion = RecipientOnionFields::secret_only(payment_secret_2, 1000000);
 	let id = PaymentId(payment_hash_2.0);
 	nodes[0].node.send_payment_with_route(route, payment_hash_2, onion, id).unwrap();
 	check_added_monitors(&nodes[0], 1);
@@ -3309,7 +3317,7 @@ fn do_test_htlc_timeout(send_partial_mpp: bool) {
 		// indicates there are more HTLCs coming.
 		let cur_height = CHAN_CONFIRM_DEPTH + 1; // route_payment calls send_payment, which adds 1 to the current height. So we do the same here to match.
 		let payment_id = PaymentId([42; 32]);
-		let onion = RecipientOnionFields::secret_only(payment_secret);
+		let onion = RecipientOnionFields::secret_only(payment_secret, 100000);
 		let session_privs = nodes[0]
 			.node
 			.test_add_new_pending_payment(our_payment_hash, onion, payment_id, &route)
@@ -3320,8 +3328,7 @@ fn do_test_htlc_timeout(send_partial_mpp: bool) {
 			.test_send_payment_along_path(
 				&route.paths[0],
 				&our_payment_hash,
-				RecipientOnionFields::secret_only(payment_secret),
-				200_000,
+				RecipientOnionFields::secret_only(payment_secret, 200_000),
 				cur_height,
 				payment_id,
 				&None,
@@ -3409,7 +3416,7 @@ fn do_test_holding_cell_htlc_add_timeouts(forwarded_htlc: bool) {
 	// Route a first payment to get the 1 -> 2 channel in awaiting_raa...
 	let (route, first_payment_hash, _, first_payment_secret) =
 		get_route_and_payment_hash!(nodes[1], nodes[2], 100000);
-	let onion = RecipientOnionFields::secret_only(first_payment_secret);
+	let onion = RecipientOnionFields::secret_only(first_payment_secret, 100000);
 	let id = PaymentId(first_payment_hash.0);
 	nodes[1].node.send_payment_with_route(route, first_payment_hash, onion, id).unwrap();
 	assert_eq!(nodes[1].node.get_and_clear_pending_msg_events().len(), 1);
@@ -3419,7 +3426,8 @@ fn do_test_holding_cell_htlc_add_timeouts(forwarded_htlc: bool) {
 	let sending_node = if forwarded_htlc { &nodes[0] } else { &nodes[1] };
 	let (route, second_payment_hash, _, second_payment_secret) =
 		get_route_and_payment_hash!(sending_node, nodes[2], 100000);
-	let onion = RecipientOnionFields::secret_only(second_payment_secret);
+	assert_ne!(second_payment_hash, first_payment_hash);
+	let onion = RecipientOnionFields::secret_only(second_payment_secret, 100000);
 	let id = PaymentId(second_payment_hash.0);
 	sending_node.node.send_payment_with_route(route, second_payment_hash, onion, id).unwrap();
 
@@ -3433,6 +3441,30 @@ fn do_test_holding_cell_htlc_add_timeouts(forwarded_htlc: bool) {
 		expect_and_process_pending_htlcs(&nodes[1], false);
 	}
 	check_added_monitors(&nodes[1], 0);
+	if forwarded_htlc {
+		let channels = nodes[1].node.list_channels();
+		let inbound_channel =
+			channels.iter().find(|details| details.counterparty.node_id == node_a_id).unwrap();
+		let outbound_channel =
+			channels.iter().find(|details| details.counterparty.node_id == node_c_id).unwrap();
+		let inbound_htlc = inbound_channel
+			.pending_inbound_htlcs
+			.iter()
+			.find(|details| details.payment_hash == second_payment_hash)
+			.unwrap();
+		let outbound_htlc = outbound_channel
+			.pending_outbound_htlcs
+			.iter()
+			.find(|details| details.payment_hash == second_payment_hash)
+			.unwrap();
+		assert_eq!(outbound_htlc.htlc_id, None);
+		let inbound_reference = match &outbound_htlc.source {
+			Some(OutboundHTLCSource::Forwarded { inbound_htlc }) => inbound_htlc,
+			_ => panic!("Unexpected outbound HTLC source"),
+		};
+		assert_eq!(inbound_reference.channel_id, inbound_channel.channel_id);
+		assert_eq!(inbound_reference.htlc_id, inbound_htlc.htlc_id);
+	}
 
 	connect_blocks(&nodes[1], TEST_FINAL_CLTV - LATENCY_GRACE_PERIOD_BLOCKS);
 	assert!(nodes[1].node.get_and_clear_pending_msg_events().is_empty());
@@ -3530,7 +3562,7 @@ pub fn test_claim_sizeable_push_msat() {
 		.node
 		.force_close_broadcasting_latest_txn(&chan.2, &node_a_id, message.clone())
 		.unwrap();
-	check_closed_broadcast!(nodes[1], true);
+	check_closed_broadcast(&nodes[1], 1, true);
 	check_added_monitors(&nodes[1], 1);
 	let reason = ClosureReason::HolderForceClosed { broadcasted_latest_txn: Some(true), message };
 	check_closed_event(&nodes[1], 1, reason, &[node_a_id], 100000);
@@ -3571,7 +3603,7 @@ pub fn test_claim_on_remote_sizeable_push_msat() {
 		.node
 		.force_close_broadcasting_latest_txn(&chan.2, &node_b_id, message.clone())
 		.unwrap();
-	check_closed_broadcast!(nodes[0], true);
+	check_closed_broadcast(&nodes[0], 1, true);
 	check_added_monitors(&nodes[0], 1);
 	let reason = ClosureReason::HolderForceClosed { broadcasted_latest_txn: Some(true), message };
 	check_closed_event(&nodes[0], 1, reason, &[node_b_id], 100000);
@@ -3582,7 +3614,7 @@ pub fn test_claim_on_remote_sizeable_push_msat() {
 	assert_eq!(node_txn[0].output.len(), 2); // We can't force trimming of to_remote output as channel_reserve_satoshis block us to do so at channel opening
 
 	mine_transaction(&nodes[1], &node_txn[0]);
-	check_closed_broadcast!(nodes[1], true);
+	check_closed_broadcast(&nodes[1], 1, true);
 	check_added_monitors(&nodes[1], 1);
 	let reason = ClosureReason::CommitmentTxConfirmed;
 	check_closed_event(&nodes[1], 1, reason, &[node_a_id], 100000);
@@ -3615,7 +3647,7 @@ pub fn test_claim_on_remote_revoked_sizeable_push_msat() {
 
 	claim_payment(&nodes[0], &[&nodes[1]], payment_preimage);
 	mine_transaction(&nodes[1], &revoked_local_txn[0]);
-	check_closed_broadcast!(nodes[1], true);
+	check_closed_broadcast(&nodes[1], 1, true);
 	check_added_monitors(&nodes[1], 1);
 	let reason = ClosureReason::CommitmentTxConfirmed;
 	check_closed_event(&nodes[1], 1, reason, &[node_a_id], 100000);
@@ -3762,7 +3794,7 @@ fn do_test_static_spendable_outputs_justice_tx_revoked_commitment_tx(split_tx: b
 	}
 
 	mine_transaction(&nodes[1], &revoked_local_txn[0]);
-	check_closed_broadcast!(nodes[1], true);
+	check_closed_broadcast(&nodes[1], 1, true);
 	check_added_monitors(&nodes[1], 1);
 	let reason = ClosureReason::CommitmentTxConfirmed;
 	check_closed_event(&nodes[1], 1, reason, &[node_a_id], 100000);
@@ -3820,7 +3852,7 @@ pub fn test_static_spendable_outputs_justice_tx_revoked_htlc_timeout_tx() {
 
 	// A will generate HTLC-Timeout from revoked commitment tx
 	mine_transaction(&nodes[0], &revoked_local_txn[0]);
-	check_closed_broadcast!(nodes[0], true);
+	check_closed_broadcast(&nodes[0], 1, true);
 	check_added_monitors(&nodes[0], 1);
 	let reason = ClosureReason::CommitmentTxConfirmed;
 	check_closed_event(&nodes[0], 1, reason, &[node_b_id], 100000);
@@ -3843,7 +3875,7 @@ pub fn test_static_spendable_outputs_justice_tx_revoked_htlc_timeout_tx() {
 	// B will generate justice tx from A's revoked commitment/HTLC tx
 	let txn = vec![revoked_local_txn[0].clone(), revoked_htlc_txn[0].clone()];
 	connect_block(&nodes[1], &create_dummy_block(nodes[1].best_block_hash(), 42, txn));
-	check_closed_broadcast!(nodes[1], true);
+	check_closed_broadcast(&nodes[1], 1, true);
 	check_added_monitors(&nodes[1], 1);
 	let reason = ClosureReason::CommitmentTxConfirmed;
 	check_closed_event(&nodes[1], 1, reason, &[node_a_id], 100000);
@@ -3904,7 +3936,7 @@ pub fn test_static_spendable_outputs_justice_tx_revoked_htlc_success_tx() {
 
 	// B will generate HTLC-Success from revoked commitment tx
 	mine_transaction(&nodes[1], &revoked_local_txn[0]);
-	check_closed_broadcast!(nodes[1], true);
+	check_closed_broadcast(&nodes[1], 1, true);
 	check_added_monitors(&nodes[1], 1);
 	let reason = ClosureReason::CommitmentTxConfirmed;
 	check_closed_event(&nodes[1], 1, reason, &[node_a_id], 100000);
@@ -3925,7 +3957,7 @@ pub fn test_static_spendable_outputs_justice_tx_revoked_htlc_success_tx() {
 	// A will generate justice tx from B's revoked commitment/HTLC tx
 	let txn = vec![revoked_local_txn[0].clone(), revoked_htlc_txn[0].clone()];
 	connect_block(&nodes[0], &create_dummy_block(nodes[0].best_block_hash(), 42, txn));
-	check_closed_broadcast!(nodes[0], true);
+	check_closed_broadcast(&nodes[0], 1, true);
 	check_added_monitors(&nodes[0], 1);
 	let reason = ClosureReason::CommitmentTxConfirmed;
 	check_closed_event(&nodes[0], 1, reason, &[node_b_id], 100000);
@@ -4011,7 +4043,7 @@ pub fn test_onchain_to_onchain_claim() {
 	assert!(updates.update_fail_malformed_htlcs.is_empty());
 
 	mine_transaction(&nodes[2], &commitment_tx[0]);
-	check_closed_broadcast!(nodes[2], true);
+	check_closed_broadcast(&nodes[2], 1, true);
 	check_added_monitors(&nodes[2], 1);
 	let reason = ClosureReason::CommitmentTxConfirmed;
 	check_closed_event(&nodes[2], 1, reason, &[node_b_id], 100000);
@@ -4033,18 +4065,18 @@ pub fn test_onchain_to_onchain_claim() {
 	assert_eq!(events.len(), 2);
 	match events[0] {
 		Event::PaymentForwarded {
+			ref prev_htlcs,
+			ref next_htlcs,
 			total_fee_earned_msat,
-			prev_channel_id,
 			claim_from_onchain_tx,
-			next_channel_id,
 			outbound_amount_forwarded_msat,
 			..
 		} => {
 			assert_eq!(total_fee_earned_msat, Some(1000));
-			assert_eq!(prev_channel_id, Some(chan_1.2));
+			assert_eq!(prev_htlcs[0].channel_id, chan_1.2);
 			assert_eq!(claim_from_onchain_tx, true);
-			assert_eq!(next_channel_id, Some(chan_2.2));
-			assert_eq!(outbound_amount_forwarded_msat, Some(3000000));
+			assert_eq!(next_htlcs[0].channel_id, chan_2.2);
+			assert_eq!(outbound_amount_forwarded_msat, 3000000);
 		},
 		_ => panic!("Unexpected event"),
 	}
@@ -4107,7 +4139,7 @@ pub fn test_onchain_to_onchain_claim() {
 	assert!(b_txn[0].output[0].script_pubkey.is_p2wpkh()); // direct payment
 	assert_eq!(b_txn[0].lock_time.to_consensus_u32(), nodes[1].best_block_info().1); // Success tx
 
-	check_closed_broadcast!(nodes[1], true);
+	check_closed_broadcast(&nodes[1], 1, true);
 	check_added_monitors(&nodes[1], 1);
 }
 
@@ -4156,8 +4188,10 @@ pub fn test_duplicate_payment_hash_one_failure_one_success() {
 	let (our_payment_preimage, dup_payment_hash, ..) =
 		route_payment(&nodes[0], &[&nodes[1], &nodes[2], &nodes[3]], 900_000);
 
-	let payment_secret =
-		nodes[4].node.create_inbound_payment_for_hash(dup_payment_hash, None, 7200, None).unwrap();
+	let (payment_secret, _) = nodes[4]
+		.node
+		.create_inbound_payment_for_hash(dup_payment_hash, None, 7200, None, None)
+		.unwrap();
 	let payment_params = PaymentParameters::from_node_id(node_e_id, TEST_FINAL_CLTV)
 		.with_bolt11_features(nodes[4].node.bolt11_invoice_features())
 		.unwrap();
@@ -4173,7 +4207,7 @@ pub fn test_duplicate_payment_hash_one_failure_one_success() {
 	check_spends!(commitment_txn[0], chan_2.3);
 
 	mine_transaction(&nodes[1], &commitment_txn[0]);
-	check_closed_broadcast!(nodes[1], true);
+	check_closed_broadcast(&nodes[1], 1, true);
 	check_added_monitors(&nodes[1], 1);
 	let reason = ClosureReason::CommitmentTxConfirmed;
 	check_closed_event(&nodes[1], 1, reason, &[node_c_id], 100000);
@@ -4423,14 +4457,14 @@ fn do_test_fail_backwards_unrevoked_remote_announce(deliver_last_raa: bool, anno
 
 	// 2nd HTLC (not added - smaller than dust limit + HTLC tx fee):
 	let path_5: &[&[_]] = &[&[&nodes[2], &nodes[3], &nodes[5]]];
-	let payment_secret =
-		nodes[5].node.create_inbound_payment_for_hash(hash_1, None, 7200, None).unwrap();
+	let (payment_secret, _) =
+		nodes[5].node.create_inbound_payment_for_hash(hash_1, None, 7200, None, None).unwrap();
 	let route = route_to_5.clone();
 	send_along_route_with_secret(&nodes[1], route, path_5, dust_limit_msat, hash_1, payment_secret);
 
 	// 3rd HTLC (not added - smaller than dust limit + HTLC tx fee):
-	let payment_secret =
-		nodes[5].node.create_inbound_payment_for_hash(hash_2, None, 7200, None).unwrap();
+	let (payment_secret, _) =
+		nodes[5].node.create_inbound_payment_for_hash(hash_2, None, 7200, None, None).unwrap();
 	let route = route_to_5;
 	send_along_route_with_secret(&nodes[1], route, path_5, dust_limit_msat, hash_2, payment_secret);
 
@@ -4442,13 +4476,13 @@ fn do_test_fail_backwards_unrevoked_remote_announce(deliver_last_raa: bool, anno
 	let (route, _, _, _) = get_route_and_payment_hash!(nodes[1], nodes[5], 1000000);
 
 	// 6th HTLC:
-	let payment_secret =
-		nodes[5].node.create_inbound_payment_for_hash(hash_3, None, 7200, None).unwrap();
+	let (payment_secret, _) =
+		nodes[5].node.create_inbound_payment_for_hash(hash_3, None, 7200, None, None).unwrap();
 	send_along_route_with_secret(&nodes[1], route.clone(), path_5, 1000000, hash_3, payment_secret);
 
 	// 7th HTLC:
-	let payment_secret =
-		nodes[5].node.create_inbound_payment_for_hash(hash_4, None, 7200, None).unwrap();
+	let (payment_secret, _) =
+		nodes[5].node.create_inbound_payment_for_hash(hash_4, None, 7200, None, None).unwrap();
 	send_along_route_with_secret(&nodes[1], route, path_5, 1000000, hash_4, payment_secret);
 
 	// 8th HTLC:
@@ -4456,8 +4490,8 @@ fn do_test_fail_backwards_unrevoked_remote_announce(deliver_last_raa: bool, anno
 
 	// 9th HTLC (not added - smaller than dust limit + HTLC tx fee):
 	let (route, _, _, _) = get_route_and_payment_hash!(nodes[1], nodes[5], dust_limit_msat);
-	let payment_secret =
-		nodes[5].node.create_inbound_payment_for_hash(hash_5, None, 7200, None).unwrap();
+	let (payment_secret, _) =
+		nodes[5].node.create_inbound_payment_for_hash(hash_5, None, 7200, None, None).unwrap();
 	send_along_route_with_secret(&nodes[1], route, path_5, dust_limit_msat, hash_5, payment_secret);
 
 	// 10th HTLC (not added - smaller than dust limit + HTLC tx fee):
@@ -4465,8 +4499,8 @@ fn do_test_fail_backwards_unrevoked_remote_announce(deliver_last_raa: bool, anno
 
 	// 11th HTLC:
 	let (route, _, _, _) = get_route_and_payment_hash!(nodes[1], nodes[5], 1000000);
-	let payment_secret =
-		nodes[5].node.create_inbound_payment_for_hash(hash_6, None, 7200, None).unwrap();
+	let (payment_secret, _) =
+		nodes[5].node.create_inbound_payment_for_hash(hash_6, None, 7200, None, None).unwrap();
 	send_along_route_with_secret(&nodes[1], route, path_5, 1000000, hash_6, payment_secret);
 
 	// Double-check that six of the new HTLC were added
@@ -4576,7 +4610,7 @@ fn do_test_fail_backwards_unrevoked_remote_announce(deliver_last_raa: bool, anno
 	}
 
 	connect_blocks(&nodes[2], ANTI_REORG_DELAY - 1);
-	check_closed_broadcast!(nodes[2], true);
+	check_closed_broadcast(&nodes[2], 1, true);
 	if deliver_last_raa {
 		nodes[2].node.process_pending_htlc_forwards();
 
@@ -4808,7 +4842,7 @@ pub fn test_dynamic_spendable_outputs_local_htlc_timeout_tx() {
 
 	// Timeout HTLC on A's chain and so it can generate a HTLC-Timeout tx
 	mine_transaction(&nodes[0], &local_txn[0]);
-	check_closed_broadcast!(nodes[0], true);
+	check_closed_broadcast(&nodes[0], 1, true);
 	check_added_monitors(&nodes[0], 1);
 	let reason = ClosureReason::CommitmentTxConfirmed;
 	check_closed_event(&nodes[0], 1, reason, &[node_b_id], 100000);
@@ -4936,7 +4970,7 @@ pub fn test_key_derivation_params() {
 	// Timeout HTLC on A's chain and so it can generate a HTLC-Timeout tx
 	mine_transaction(&nodes[0], &local_txn_1[0]);
 	connect_blocks(&nodes[0], TEST_FINAL_CLTV); // Confirm blocks until the HTLC expires
-	check_closed_broadcast!(nodes[0], true);
+	check_closed_broadcast(&nodes[0], 1, true);
 	check_added_monitors(&nodes[0], 1);
 	let reason = ClosureReason::CommitmentTxConfirmed;
 	check_closed_event(&nodes[0], 1, reason, &[node_b_id], 100000);
@@ -5045,7 +5079,7 @@ fn do_htlc_claim_local_commitment_only(use_dust: bool) {
 	}
 	let htlc_type = if use_dust { HTLCType::NONE } else { HTLCType::SUCCESS };
 	test_txn_broadcast(&nodes[1], &chan, None, htlc_type);
-	check_closed_broadcast!(nodes[1], true);
+	check_closed_broadcast(&nodes[1], 1, true);
 	check_added_monitors(&nodes[1], 1);
 	let reason = ClosureReason::HTLCsTimedOut { payment_hash: Some(payment_hash) };
 	check_closed_event(&nodes[1], 1, reason, &[node_a_id], 100000);
@@ -5065,7 +5099,8 @@ fn do_htlc_claim_current_remote_commitment_only(use_dust: bool) {
 
 	let (route, payment_hash, _, payment_secret) =
 		get_route_and_payment_hash!(nodes[0], nodes[1], if use_dust { 50000 } else { 3000000 });
-	let onion = RecipientOnionFields::secret_only(payment_secret);
+	let onion =
+		RecipientOnionFields::secret_only(payment_secret, if use_dust { 50000 } else { 3000000 });
 	let id = PaymentId(payment_hash.0);
 	nodes[0].node.send_payment_with_route(route, payment_hash, onion, id).unwrap();
 	check_added_monitors(&nodes[0], 1);
@@ -5086,7 +5121,7 @@ fn do_htlc_claim_current_remote_commitment_only(use_dust: bool) {
 		block.header.prev_blockhash = block.block_hash();
 	}
 	test_txn_broadcast(&nodes[0], &chan, None, HTLCType::NONE);
-	check_closed_broadcast!(nodes[0], true);
+	check_closed_broadcast(&nodes[0], 1, true);
 	check_added_monitors(&nodes[0], 1);
 	let reason = ClosureReason::HTLCsTimedOut { payment_hash: Some(payment_hash) };
 	check_closed_event(&nodes[0], 1, reason, &[node_b_id], 100000);
@@ -5147,7 +5182,7 @@ fn do_htlc_claim_previous_remote_commitment_only(use_dust: bool, check_revoke_no
 	}
 	if !check_revoke_no_close {
 		test_txn_broadcast(&nodes[0], &chan, None, HTLCType::NONE);
-		check_closed_broadcast!(nodes[0], true);
+		check_closed_broadcast(&nodes[0], 1, true);
 		check_added_monitors(&nodes[0], 1);
 		let reason = ClosureReason::HTLCsTimedOut { payment_hash: Some(our_payment_hash) };
 		check_closed_event(&nodes[0], 1, reason, &[node_b_id], 100000);
@@ -5235,7 +5270,7 @@ pub fn test_fail_holding_cell_htlc_upon_free() {
 		get_route_and_payment_hash!(nodes[0], nodes[1], max_can_send);
 
 	// Send a payment which passes reserve checks but gets stuck in the holding cell.
-	let onion = RecipientOnionFields::secret_only(our_payment_secret);
+	let onion = RecipientOnionFields::secret_only(our_payment_secret, max_can_send);
 	let id = PaymentId(our_payment_hash.0);
 	nodes[0].node.send_payment_with_route(route.clone(), our_payment_hash, onion, id).unwrap();
 	chan_stat = get_channel_value_stat!(nodes[0], nodes[1], chan.2);
@@ -5341,14 +5376,14 @@ pub fn test_free_and_fail_holding_cell_htlcs() {
 		get_route_and_payment_hash!(nodes[0], nodes[1], amt_2);
 
 	// Send 2 payments which pass reserve checks but get stuck in the holding cell.
-	let onion = RecipientOnionFields::secret_only(payment_secret_1);
+	let onion = RecipientOnionFields::secret_only(payment_secret_1, amt_1);
 	let id_1 = PaymentId(payment_hash_1.0);
 	nodes[0].node.send_payment_with_route(route_1, payment_hash_1, onion, id_1).unwrap();
 	chan_stat = get_channel_value_stat!(nodes[0], nodes[1], chan.2);
 	assert_eq!(chan_stat.holding_cell_outbound_amount_msat, amt_1);
 
 	let id_2 = PaymentId(nodes[0].keys_manager.get_secure_random_bytes());
-	let onion = RecipientOnionFields::secret_only(payment_secret_2);
+	let onion = RecipientOnionFields::secret_only(payment_secret_2, amt_2);
 	nodes[0].node.send_payment_with_route(route_2.clone(), payment_hash_2, onion, id_2).unwrap();
 	chan_stat = get_channel_value_stat!(nodes[0], nodes[1], chan.2);
 	assert_eq!(chan_stat.holding_cell_outbound_amount_msat, amt_1 + amt_2);
@@ -5487,7 +5522,7 @@ pub fn test_fail_holding_cell_htlc_upon_free_multihop() {
 	let (route, our_payment_hash, _, our_payment_secret) =
 		get_route_and_payment_hash!(nodes[0], nodes[2], max_can_send);
 	let payment_event = {
-		let onion = RecipientOnionFields::secret_only(our_payment_secret);
+		let onion = RecipientOnionFields::secret_only(our_payment_secret, max_can_send);
 		let id = PaymentId(our_payment_hash.0);
 		nodes[0].node.send_payment_with_route(route, our_payment_hash, onion, id).unwrap();
 		check_added_monitors(&nodes[0], 1);
@@ -5595,7 +5630,7 @@ pub fn test_update_fulfill_htlc_bolt2_after_malformed_htlc_message_must_forward_
 
 	//First hop
 	let mut payment_event = {
-		let onion = RecipientOnionFields::secret_only(our_payment_secret);
+		let onion = RecipientOnionFields::secret_only(our_payment_secret, 100000);
 		let id = PaymentId(our_payment_hash.0);
 		nodes[0].node.send_payment_with_route(route, our_payment_hash, onion, id).unwrap();
 		check_added_monitors(&nodes[0], 1);
@@ -5708,7 +5743,7 @@ pub fn test_channel_failed_after_message_with_badonion_node_perm_bits_set() {
 
 	// First hop
 	let mut payment_event = {
-		let onion = RecipientOnionFields::secret_only(our_payment_secret);
+		let onion = RecipientOnionFields::secret_only(our_payment_secret, 100_000);
 		let id = PaymentId(our_payment_hash.0);
 		nodes[0].node.send_payment_with_route(route, our_payment_hash, onion, id).unwrap();
 		check_added_monitors(&nodes[0], 1);
@@ -5870,7 +5905,7 @@ fn do_test_failure_delay_dust_htlc_local_commitment(announce_latest: bool) {
 		mine_transaction(&nodes[0], &as_prev_commitment_tx[0]);
 	}
 
-	check_closed_broadcast!(nodes[0], true);
+	check_closed_broadcast(&nodes[0], 1, true);
 	check_added_monitors(&nodes[0], 1);
 	let reason = ClosureReason::CommitmentTxConfirmed;
 	check_closed_event(&nodes[0], 1, reason, &[node_b_id], 100000);
@@ -5954,7 +5989,7 @@ fn do_test_sweep_outbound_htlc_failure_update(revoked: bool, local: bool) {
 		mine_transaction(&nodes[0], &as_commitment_tx[0]);
 		let reason = ClosureReason::CommitmentTxConfirmed;
 		check_closed_event(&nodes[0], 1, reason, &[node_b_id], 100000);
-		check_closed_broadcast!(nodes[0], true);
+		check_closed_broadcast(&nodes[0], 1, true);
 		check_added_monitors(&nodes[0], 1);
 		connect_blocks(&nodes[0], ANTI_REORG_DELAY - 1);
 		let conditions = PaymentFailedConditions::new().from_mon_update();
@@ -5977,7 +6012,7 @@ fn do_test_sweep_outbound_htlc_failure_update(revoked: bool, local: bool) {
 	} else {
 		// We fail dust-HTLC 1 by broadcast of remote commitment tx. If revoked, fail also non-dust HTLC
 		mine_transaction(&nodes[0], &bs_commitment_tx[0]);
-		check_closed_broadcast!(nodes[0], true);
+		check_closed_broadcast(&nodes[0], 1, true);
 		check_added_monitors(&nodes[0], 1);
 		let reason = ClosureReason::CommitmentTxConfirmed;
 		check_closed_event(&nodes[0], 1, reason, &[node_b_id], 100000);
@@ -6057,12 +6092,12 @@ pub fn test_check_htlc_underpaying() {
 	)
 	.unwrap();
 
-	let (_, our_payment_hash, _) = get_payment_preimage_hash!(nodes[0]);
-	let our_payment_secret = nodes[1]
+	let (_, our_payment_hash, _) = get_payment_preimage_hash(&nodes[0], None, None);
+	let (our_payment_secret, _) = nodes[1]
 		.node
-		.create_inbound_payment_for_hash(our_payment_hash, Some(100_000), 7200, None)
+		.create_inbound_payment_for_hash(our_payment_hash, Some(100_000), 7200, None, None)
 		.unwrap();
-	let onion = RecipientOnionFields::secret_only(our_payment_secret);
+	let onion = RecipientOnionFields::secret_only(our_payment_secret, route.get_total_amount());
 	let id = PaymentId(our_payment_hash.0);
 	nodes[0].node.send_payment_with_route(route, our_payment_hash, onion, id).unwrap();
 	check_added_monitors(&nodes[0], 1);
@@ -6682,16 +6717,15 @@ pub fn test_counterparty_raa_skip_no_crash() {
 		const INITIAL_COMMITMENT_NUMBER: u64 = (1 << 48) - 1;
 
 		// Make signer believe we got a counterparty signature, so that it allows the revocation
-		keys.as_ecdsa().unwrap().get_enforcement_state().last_holder_commitment -= 1;
-		per_commitment_secret =
-			keys.as_ref().release_commitment_secret(INITIAL_COMMITMENT_NUMBER).unwrap();
+		keys.get_enforcement_state().last_holder_commitment -= 1;
+		per_commitment_secret = keys.release_commitment_secret(INITIAL_COMMITMENT_NUMBER).unwrap();
 
 		// Must revoke without gaps
-		keys.as_ecdsa().unwrap().get_enforcement_state().last_holder_commitment -= 1;
-		keys.as_ref().release_commitment_secret(INITIAL_COMMITMENT_NUMBER - 1).unwrap();
+		keys.get_enforcement_state().last_holder_commitment -= 1;
+		keys.release_commitment_secret(INITIAL_COMMITMENT_NUMBER - 1).unwrap();
 
-		keys.as_ecdsa().unwrap().get_enforcement_state().last_holder_commitment -= 1;
-		let sec = keys.as_ref().release_commitment_secret(INITIAL_COMMITMENT_NUMBER - 2).unwrap();
+		keys.get_enforcement_state().last_holder_commitment -= 1;
+		let sec = keys.release_commitment_secret(INITIAL_COMMITMENT_NUMBER - 2).unwrap();
 		let key = SecretKey::from_slice(&sec).unwrap();
 		next_per_commitment_point = PublicKey::from_secret_key(&Secp256k1::new(), &key);
 	}
@@ -6700,13 +6734,11 @@ pub fn test_counterparty_raa_skip_no_crash() {
 		channel_id,
 		per_commitment_secret,
 		next_per_commitment_point,
-		#[cfg(taproot)]
-		next_local_nonce: None,
 		release_htlc_message_paths: Vec::new(),
 	};
 	nodes[1].node.handle_revoke_and_ack(node_a_id, &raa);
 	assert_eq!(
-		check_closed_broadcast!(nodes[1], true).unwrap().data,
+		check_closed_broadcast(&nodes[1], 1, true).pop().unwrap().data,
 		"Received an unexpected revoke_and_ack"
 	);
 	check_added_monitors(&nodes[1], 1);
@@ -6748,7 +6780,7 @@ pub fn test_bump_txn_sanitize_tracking_maps() {
 	assert_eq!(nodes[0].tx_broadcaster.txn_broadcasted.lock().unwrap().len(), 0);
 
 	mine_transaction(&nodes[0], &revoked_local_txn[0]);
-	check_closed_broadcast!(nodes[0], true);
+	check_closed_broadcast(&nodes[0], 1, true);
 	check_added_monitors(&nodes[0], 1);
 	let reason = ClosureReason::CommitmentTxConfirmed;
 	check_closed_event(&nodes[0], 1, reason, &[node_b_id], 1000000);
@@ -6905,22 +6937,22 @@ pub fn test_channel_update_has_correct_htlc_maximum_msat() {
 	config_30_percent.channel_handshake_config.announce_for_forwarding = true;
 	config_30_percent
 		.channel_handshake_config
-		.max_inbound_htlc_value_in_flight_percent_of_channel = 30;
+		.announced_channel_max_inbound_htlc_value_in_flight_percentage = 30;
 	let mut config_50_percent = UserConfig::default();
 	config_50_percent.channel_handshake_config.announce_for_forwarding = true;
 	config_50_percent
 		.channel_handshake_config
-		.max_inbound_htlc_value_in_flight_percent_of_channel = 50;
+		.announced_channel_max_inbound_htlc_value_in_flight_percentage = 50;
 	let mut config_95_percent = UserConfig::default();
 	config_95_percent.channel_handshake_config.announce_for_forwarding = true;
 	config_95_percent
 		.channel_handshake_config
-		.max_inbound_htlc_value_in_flight_percent_of_channel = 95;
+		.announced_channel_max_inbound_htlc_value_in_flight_percentage = 95;
 	let mut config_100_percent = UserConfig::default();
 	config_100_percent.channel_handshake_config.announce_for_forwarding = true;
 	config_100_percent
 		.channel_handshake_config
-		.max_inbound_htlc_value_in_flight_percent_of_channel = 100;
+		.announced_channel_max_inbound_htlc_value_in_flight_percentage = 100;
 
 	let chanmon_cfgs = create_chanmon_cfgs(4);
 	let node_cfgs = create_node_cfgs(4, &chanmon_cfgs);
@@ -7007,13 +7039,12 @@ pub fn test_onion_value_mpp_set_calculation() {
 
 	// Send payment
 	let id = PaymentId(nodes[0].keys_manager.backing.get_secure_random_bytes());
-	let onion = RecipientOnionFields::secret_only(payment_secret);
+	let onion = RecipientOnionFields::secret_only(payment_secret, total_msat);
 	let onion_session_privs =
 		nodes[0].node.test_add_new_pending_payment(hash, onion.clone(), id, &route).unwrap();
-	let amt = Some(total_msat);
 	nodes[0]
 		.node
-		.test_send_payment_internal(&route, hash, onion, None, id, amt, onion_session_privs)
+		.test_send_payment_internal(&route, hash, onion, None, id, onion_session_privs)
 		.unwrap();
 	check_added_monitors(&nodes[0], expected_paths.len());
 
@@ -7040,10 +7071,9 @@ pub fn test_onion_value_mpp_set_calculation() {
 				&route.paths[0],
 				&session_priv,
 			);
-			let recipient_onion_fields = RecipientOnionFields::secret_only(payment_secret);
-			let (mut onion_payloads, _, _) = onion_utils::build_onion_payloads(
+			let recipient_onion_fields = RecipientOnionFields::secret_only(payment_secret, 100_000);
+			let (mut onion_payloads, _, _) = onion_utils::test_build_onion_payloads(
 				&route.paths[0],
-				100_000,
 				&recipient_onion_fields,
 				height + 1,
 				&None,
@@ -7145,14 +7175,13 @@ fn do_test_overshoot_mpp(msat_amounts: &[u64], total_msat: u64) {
 
 	// Send payment with manually set total_msat
 	let id = PaymentId(nodes[src_idx].keys_manager.backing.get_secure_random_bytes());
-	let onion = RecipientOnionFields::secret_only(payment_secret);
+	let onion = RecipientOnionFields::secret_only(payment_secret, total_msat);
 	let onion_session_privs =
 		nodes[src_idx].node.test_add_new_pending_payment(hash, onion, id, &route).unwrap();
-	let onion = RecipientOnionFields::secret_only(payment_secret);
-	let amt = Some(total_msat);
+	let onion = RecipientOnionFields::secret_only(payment_secret, total_msat);
 	nodes[src_idx]
 		.node
-		.test_send_payment_internal(&route, hash, onion, None, id, amt, onion_session_privs)
+		.test_send_payment_internal(&route, hash, onion, None, id, onion_session_privs)
 		.unwrap();
 	check_added_monitors(&nodes[src_idx], expected_paths.len());
 
@@ -7205,7 +7234,7 @@ pub fn test_simple_mpp() {
 	let chan_4_id = create_announced_chan_between_nodes(&nodes, 2, 3).0.contents.short_channel_id;
 
 	let (mut route, payment_hash, payment_preimage, payment_secret) =
-		get_route_and_payment_hash!(&nodes[0], nodes[3], 100000);
+		get_route_and_payment_hash!(&nodes[0], nodes[3], 100_000);
 	let path = route.paths[0].clone();
 	route.paths.push(path);
 	route.paths[0].hops[0].pubkey = node_b_id;
@@ -7214,8 +7243,52 @@ pub fn test_simple_mpp() {
 	route.paths[1].hops[0].pubkey = node_c_id;
 	route.paths[1].hops[0].short_channel_id = chan_2_id;
 	route.paths[1].hops[1].short_channel_id = chan_4_id;
+	route.route_params.final_value_msat = 200_000;
 	let paths: &[&[_]] = &[&[&nodes[1], &nodes[3]], &[&nodes[2], &nodes[3]]];
-	send_along_route_with_secret(&nodes[0], route, paths, 200_000, payment_hash, payment_secret);
+	let payment_id = send_along_route_with_secret(
+		&nodes[0],
+		route,
+		paths,
+		200_000,
+		payment_hash,
+		payment_secret,
+	);
+
+	let locally_originated = nodes[0]
+		.node
+		.list_channels()
+		.into_iter()
+		.flat_map(|channel| channel.pending_outbound_htlcs)
+		.collect::<Vec<_>>();
+	assert_eq!(locally_originated.len(), 2);
+	assert!(locally_originated
+		.iter()
+		.all(|details| { details.source == Some(OutboundHTLCSource::Local { payment_id }) }));
+
+	let node_a_id = nodes[0].node.get_our_node_id();
+	let node_d_id = nodes[3].node.get_our_node_id();
+	let mut inbound_references = Vec::new();
+	for forwarder in [&nodes[1], &nodes[2]] {
+		let channels = forwarder.node.list_channels();
+		let inbound_channel =
+			channels.iter().find(|details| details.counterparty.node_id == node_a_id).unwrap();
+		let outbound_channel =
+			channels.iter().find(|details| details.counterparty.node_id == node_d_id).unwrap();
+		assert_eq!(inbound_channel.pending_inbound_htlcs.len(), 1);
+		assert_eq!(outbound_channel.pending_outbound_htlcs.len(), 1);
+
+		let outbound_htlc = &outbound_channel.pending_outbound_htlcs[0];
+		assert_eq!(outbound_htlc.payment_hash, payment_hash);
+		let inbound_reference = match &outbound_htlc.source {
+			Some(OutboundHTLCSource::Forwarded { inbound_htlc }) => inbound_htlc,
+			_ => panic!("Unexpected outbound HTLC source"),
+		};
+		assert_eq!(inbound_reference.channel_id, inbound_channel.channel_id);
+		assert_eq!(inbound_reference.htlc_id, inbound_channel.pending_inbound_htlcs[0].htlc_id);
+		inbound_references.push(inbound_reference.clone());
+	}
+	assert_ne!(inbound_references[0], inbound_references[1]);
+
 	claim_payment_along_route(ClaimAlongRouteArgs::new(&nodes[0], paths, payment_preimage));
 }
 
@@ -7232,10 +7305,10 @@ pub fn test_preimage_storage() {
 	create_announced_chan_between_nodes(&nodes, 0, 1);
 
 	{
-		let (payment_hash, payment_secret) =
-			nodes[1].node.create_inbound_payment(Some(100_000), 7200, None).unwrap();
+		let (payment_hash, payment_secret, _) =
+			nodes[1].node.create_inbound_payment(Some(100_000), 7200, None, None).unwrap();
 		let (route, _, _, _) = get_route_and_payment_hash!(nodes[0], nodes[1], 100_000);
-		let onion = RecipientOnionFields::secret_only(payment_secret);
+		let onion = RecipientOnionFields::secret_only(payment_secret, 100_000);
 		let id = PaymentId(payment_hash.0);
 		nodes[0].node.send_payment_with_route(route, payment_hash, onion, id).unwrap();
 
@@ -7277,8 +7350,8 @@ pub fn test_bad_secret_hash() {
 
 	let random_hash = PaymentHash([42; 32]);
 	let random_secret = PaymentSecret([43; 32]);
-	let (our_payment_hash, our_payment_secret) =
-		nodes[1].node.create_inbound_payment(Some(100_000), 2, None).unwrap();
+	let (our_payment_hash, our_payment_secret, _) =
+		nodes[1].node.create_inbound_payment(Some(100_000), 2, None, None).unwrap();
 	let (route, _, _, _) = get_route_and_payment_hash!(nodes[0], nodes[1], 100_000);
 
 	// All the below cases should end up being handled exactly identically, so we macro the
@@ -7327,20 +7400,20 @@ pub fn test_bad_secret_hash() {
 	let expected_err_data = [0, 0, 0, 0, 0, 1, 0x86, 0xa0, 0, 0, 0, CHAN_CONFIRM_DEPTH as u8];
 
 	// Send a payment with the right payment hash but the wrong payment secret
-	let onion = RecipientOnionFields::secret_only(random_secret);
+	let onion = RecipientOnionFields::secret_only(random_secret, 100_000);
 	let id = PaymentId(our_payment_hash.0);
 	nodes[0].node.send_payment_with_route(route.clone(), our_payment_hash, onion, id).unwrap();
 	handle_unknown_invalid_payment_data!(our_payment_hash);
 	expect_payment_failed!(nodes[0], our_payment_hash, true, expected_err_code, expected_err_data);
 
 	// Send a payment with a random payment hash, but the right payment secret
-	let onion = RecipientOnionFields::secret_only(our_payment_secret);
+	let onion = RecipientOnionFields::secret_only(our_payment_secret, 100_000);
 	nodes[0].node.send_payment_with_route(route.clone(), random_hash, onion, id).unwrap();
 	handle_unknown_invalid_payment_data!(random_hash);
 	expect_payment_failed!(nodes[0], random_hash, true, expected_err_code, expected_err_data);
 
 	// Send a payment with a random payment hash and random payment secret
-	let onion = RecipientOnionFields::secret_only(random_secret);
+	let onion = RecipientOnionFields::secret_only(random_secret, 100_000);
 	nodes[0].node.send_payment_with_route(route, random_hash, onion, id).unwrap();
 	handle_unknown_invalid_payment_data!(random_hash);
 	expect_payment_failed!(nodes[0], random_hash, true, expected_err_code, expected_err_data);
@@ -7382,7 +7455,7 @@ pub fn test_update_err_monitor_lockdown() {
 		let new_monitor = {
 			let monitor = nodes[0].chain_monitor.chain_monitor.get_monitor(chan_1.2).unwrap();
 			let new_monitor =
-				<(BlockHash, channelmonitor::ChannelMonitor<TestChannelSigner>)>::read(
+				<(BlockLocator, channelmonitor::ChannelMonitor<TestChannelSigner>)>::read(
 					&mut io::Cursor::new(&monitor.encode()),
 					(nodes[0].keys_manager, nodes[0].keys_manager),
 				)
@@ -7490,7 +7563,7 @@ pub fn test_concurrent_monitor_claim() {
 		let new_monitor = {
 			let monitor = nodes[0].chain_monitor.chain_monitor.get_monitor(chan_1.2).unwrap();
 			let new_monitor =
-				<(BlockHash, channelmonitor::ChannelMonitor<TestChannelSigner>)>::read(
+				<(BlockLocator, channelmonitor::ChannelMonitor<TestChannelSigner>)>::read(
 					&mut io::Cursor::new(&monitor.encode()),
 					(nodes[0].keys_manager, nodes[0].keys_manager),
 				)
@@ -7540,7 +7613,7 @@ pub fn test_concurrent_monitor_claim() {
 		let new_monitor = {
 			let monitor = nodes[0].chain_monitor.chain_monitor.get_monitor(chan_1.2).unwrap();
 			let new_monitor =
-				<(BlockHash, channelmonitor::ChannelMonitor<TestChannelSigner>)>::read(
+				<(BlockLocator, channelmonitor::ChannelMonitor<TestChannelSigner>)>::read(
 					&mut io::Cursor::new(&monitor.encode()),
 					(nodes[0].keys_manager, nodes[0].keys_manager),
 				)
@@ -7569,7 +7642,7 @@ pub fn test_concurrent_monitor_claim() {
 	// Route another payment to generate another update with still previous HTLC pending
 	let (route, payment_hash, _, payment_secret) =
 		get_route_and_payment_hash!(nodes[1], nodes[0], 3000000);
-	let onion = RecipientOnionFields::secret_only(payment_secret);
+	let onion = RecipientOnionFields::secret_only(payment_secret, 3000000);
 	let id = PaymentId(payment_hash.0);
 	nodes[1].node.send_payment_with_route(route, payment_hash, onion, id).unwrap();
 	check_added_monitors(&nodes[1], 1);
@@ -7733,7 +7806,7 @@ pub fn test_htlc_no_detection() {
 		&block,
 		nodes[0].best_block_info().1 + 1,
 	);
-	check_closed_broadcast!(nodes[0], true);
+	check_closed_broadcast(&nodes[0], 1, true);
 	check_added_monitors(&nodes[0], 1);
 	let reason = ClosureReason::CommitmentTxConfirmed;
 	check_closed_event(&nodes[0], 1, reason, &[node_b_id], 100000);
@@ -7821,7 +7894,7 @@ fn do_test_onchain_htlc_settlement_after_close(
 		.node
 		.force_close_broadcasting_latest_txn(&chan_ab.2, &counterparty_node_id, message.clone())
 		.unwrap();
-	check_closed_broadcast!(nodes[force_closing_node], true);
+	check_closed_broadcast(&nodes[force_closing_node], 1, true);
 	check_added_monitors(&nodes[force_closing_node], 1);
 	let reason = ClosureReason::HolderForceClosed { broadcasted_latest_txn: Some(true), message };
 	check_closed_event(&nodes[force_closing_node], 1, reason, &[counterparty_node_id], 100000);
@@ -7836,7 +7909,7 @@ fn do_test_onchain_htlc_settlement_after_close(
 			&create_dummy_block(nodes[1].best_block_hash(), 42, vec![txn_to_broadcast[0].clone()]),
 		);
 		if broadcast_alice {
-			check_closed_broadcast!(nodes[1], true);
+			check_closed_broadcast(&nodes[1], 1, true);
 			check_added_monitors(&nodes[1], 1);
 			let reason = ClosureReason::CommitmentTxConfirmed;
 			check_closed_event(&nodes[1], 1, reason, &[node_a_id], 100000);
@@ -7925,7 +7998,7 @@ fn do_test_onchain_htlc_settlement_after_close(
 		);
 		// If Bob was the one to force-close, he will have already passed these checks earlier.
 		if broadcast_alice {
-			check_closed_broadcast!(nodes[1], true);
+			check_closed_broadcast(&nodes[1], 1, true);
 			check_added_monitors(&nodes[1], 1);
 			let reason = ClosureReason::CommitmentTxConfirmed;
 			check_closed_event(&nodes[1], 1, reason, &[node_a_id], 100000);
@@ -8120,7 +8193,7 @@ pub fn test_error_chans_closed() {
 		&msgs::ErrorMessage { channel_id: chan_2.2, data: "ERR".to_owned() },
 	);
 	check_added_monitors(&nodes[0], 1);
-	check_closed_broadcast!(nodes[0], false);
+	check_closed_broadcast(&nodes[0], 1, false);
 
 	let reason =
 		ClosureReason::CounterpartyForceClosed { peer_msg: UntrustedString("ERR".to_string()) };
@@ -8318,10 +8391,10 @@ fn do_test_dup_htlc_second_rejected(test_for_second_fail_panic: bool) {
 	let route = get_route!(nodes[0], payment_params, 10_000).unwrap();
 
 	let (our_payment_preimage, our_payment_hash, our_payment_secret) =
-		get_payment_preimage_hash!(&nodes[1]);
+		get_payment_preimage_hash(&nodes[1], None, None);
 
 	{
-		let onion = RecipientOnionFields::secret_only(our_payment_secret);
+		let onion = RecipientOnionFields::secret_only(our_payment_secret, 10_000);
 		let id = PaymentId(our_payment_hash.0);
 		nodes[0].node.send_payment_with_route(route.clone(), our_payment_hash, onion, id).unwrap();
 		check_added_monitors(&nodes[0], 1);
@@ -8337,7 +8410,7 @@ fn do_test_dup_htlc_second_rejected(test_for_second_fail_panic: bool) {
 
 	{
 		// Note that we use a different PaymentId here to allow us to duplicativly pay
-		let onion = RecipientOnionFields::secret_only(our_payment_secret);
+		let onion = RecipientOnionFields::secret_only(our_payment_secret, 10_000);
 		let id = PaymentId(our_payment_secret.0);
 		nodes[0].node.send_payment_with_route(route, our_payment_hash, onion, id).unwrap();
 		check_added_monitors(&nodes[0], 1);
@@ -8440,7 +8513,12 @@ pub fn test_inconsistent_mpp_params() {
 	// such HTLC and allow the second to stay.
 	let chanmon_cfgs = create_chanmon_cfgs(4);
 	let node_cfgs = create_node_cfgs(4, &chanmon_cfgs);
-	let node_chanmgrs = create_node_chanmgrs(4, &node_cfgs, &[None, None, None, None]);
+	let mut config = test_default_channel_config();
+	// Set the percentage to the default value at the time this test was written
+	config.channel_handshake_config.announced_channel_max_inbound_htlc_value_in_flight_percentage =
+		10;
+	let configs: [Option<UserConfig>; 4] = core::array::from_fn(|_| Some(config.clone()));
+	let node_chanmgrs = create_node_chanmgrs(4, &node_cfgs, &configs);
 	let nodes = create_network(4, &node_cfgs, &node_chanmgrs);
 
 	let node_a_id = nodes[0].node.get_our_node_id();
@@ -8467,7 +8545,7 @@ pub fn test_inconsistent_mpp_params() {
 		}
 	});
 
-	let (preimage, hash, payment_secret) = get_payment_preimage_hash!(&nodes[3]);
+	let (preimage, hash, payment_secret) = get_payment_preimage_hash(&nodes[3], None, None);
 
 	let cur_height = nodes[0].best_block_info().1;
 	let id = PaymentId([42; 32]);
@@ -8477,16 +8555,16 @@ pub fn test_inconsistent_mpp_params() {
 		// ultimately have, just not right away.
 		let mut dup_route = route.clone();
 		dup_route.paths.push(route.paths[1].clone());
-		let onion = RecipientOnionFields::secret_only(payment_secret);
+		let onion = RecipientOnionFields::secret_only(payment_secret, 15_000_000);
 		nodes[0].node.test_add_new_pending_payment(hash, onion, id, &dup_route).unwrap()
 	};
-	let onion = RecipientOnionFields::secret_only(payment_secret);
+	let onion = RecipientOnionFields::secret_only(payment_secret, 15_000_000);
 	let path_a = &route.paths[0];
 	let real_amt = 15_000_000;
 	let priv_a = session_privs[0];
 	nodes[0]
 		.node
-		.test_send_payment_along_path(path_a, &hash, onion, real_amt, cur_height, id, &None, priv_a)
+		.test_send_payment_along_path(path_a, &hash, onion, cur_height, id, &None, priv_a)
 		.unwrap();
 	check_added_monitors(&nodes[0], 1);
 
@@ -8498,12 +8576,11 @@ pub fn test_inconsistent_mpp_params() {
 	assert!(nodes[3].node.get_and_clear_pending_events().is_empty());
 
 	let path_b = &route.paths[1];
-	let onion = RecipientOnionFields::secret_only(payment_secret);
-	let amt_b = 14_000_000;
+	let onion = RecipientOnionFields::secret_only(payment_secret, 14_000_000);
 	let priv_b = session_privs[1];
 	nodes[0]
 		.node
-		.test_send_payment_along_path(path_b, &hash, onion, amt_b, cur_height, id, &None, priv_b)
+		.test_send_payment_along_path(path_b, &hash, onion, cur_height, id, &None, priv_b)
 		.unwrap();
 	check_added_monitors(&nodes[0], 1);
 
@@ -8558,12 +8635,12 @@ pub fn test_inconsistent_mpp_params() {
 	let conditions = PaymentFailedConditions::new().mpp_parts_remain();
 	expect_payment_failed_conditions(&nodes[0], hash, true, conditions);
 
-	let onion = RecipientOnionFields::secret_only(payment_secret);
+	let onion = RecipientOnionFields::secret_only(payment_secret, real_amt);
 	let path_b = &route.paths[1];
 	let priv_c = session_privs[2];
 	nodes[0]
 		.node
-		.test_send_payment_along_path(path_b, &hash, onion, real_amt, cur_height, id, &None, priv_c)
+		.test_send_payment_along_path(path_b, &hash, onion, cur_height, id, &None, priv_c)
 		.unwrap();
 	check_added_monitors(&nodes[0], 1);
 
@@ -8574,7 +8651,7 @@ pub fn test_inconsistent_mpp_params() {
 	pass_along_path(&nodes[0], path_b, real_amt, hash, Some(payment_secret), event, true, None);
 
 	do_claim_payment_along_route(ClaimAlongRouteArgs::new(&nodes[0], &[path_a, path_b], preimage));
-	expect_payment_sent(&nodes[0], preimage, Some(None), true, true);
+	expect_payment_sent(&nodes[0], preimage, Some(Some(2000)), true, true);
 }
 
 #[xtest(feature = "_externalize_tests")]
@@ -8585,7 +8662,12 @@ pub fn test_double_partial_claim() {
 	// amount.
 	let chanmon_cfgs = create_chanmon_cfgs(4);
 	let node_cfgs = create_node_cfgs(4, &chanmon_cfgs);
-	let node_chanmgrs = create_node_chanmgrs(4, &node_cfgs, &[None, None, None, None]);
+	let mut config = test_default_channel_config();
+	// Set the percentage to the default value at the time this test was written
+	config.channel_handshake_config.announced_channel_max_inbound_htlc_value_in_flight_percentage =
+		10;
+	let configs: [Option<UserConfig>; 4] = core::array::from_fn(|_| Some(config.clone()));
+	let node_chanmgrs = create_node_chanmgrs(4, &node_cfgs, &configs);
 	let nodes = create_network(4, &node_cfgs, &node_chanmgrs);
 
 	let node_b_id = nodes[1].node.get_our_node_id();
@@ -8626,7 +8708,7 @@ pub fn test_double_partial_claim() {
 	pass_failed_payment_back(&nodes[0], paths, false, hash, reason);
 
 	// nodes[1] now retries one of the two paths...
-	let onion = RecipientOnionFields::secret_only(payment_secret);
+	let onion = RecipientOnionFields::secret_only(payment_secret, 15_000_000);
 	let id = PaymentId(hash.0);
 	nodes[0].node.send_payment_with_route(route, hash, onion, id).unwrap();
 	check_added_monitors(&nodes[0], 2);
@@ -8858,12 +8940,18 @@ fn do_test_max_dust_htlc_exposure(
 		};
 		// With default dust exposure: 5000 sats
 		if on_holder_tx {
-			let onion = RecipientOnionFields::secret_only(payment_secret);
+			let onion = RecipientOnionFields::secret_only(
+				payment_secret,
+				dust_outbound_htlc_on_holder_tx_msat,
+			);
 			let id = PaymentId(payment_hash.0);
 			let res = nodes[0].node.send_payment_with_route(route, payment_hash, onion, id);
 			unwrap_send_err!(nodes[0], res, true, APIError::ChannelUnavailable { .. }, {});
 		} else {
-			let onion = RecipientOnionFields::secret_only(payment_secret);
+			let onion = RecipientOnionFields::secret_only(
+				payment_secret,
+				dust_htlc_on_counterparty_tx_msat + 1,
+			);
 			let id = PaymentId(payment_hash.0);
 			let res = nodes[0].node.send_payment_with_route(route, payment_hash, onion, id);
 			unwrap_send_err!(nodes[0], res, true, APIError::ChannelUnavailable { .. }, {});
@@ -8877,7 +8965,7 @@ fn do_test_max_dust_htlc_exposure(
 		let (route, payment_hash, _, payment_secret) =
 			get_route_and_payment_hash!(nodes[1], nodes[0], amount_msats);
 
-		let onion = RecipientOnionFields::secret_only(payment_secret);
+		let onion = RecipientOnionFields::secret_only(payment_secret, amount_msats);
 		let id = PaymentId(payment_hash.0);
 		nodes[1].node.send_payment_with_route(route, payment_hash, onion, id).unwrap();
 		check_added_monitors(&nodes[1], 1);
@@ -8916,7 +9004,7 @@ fn do_test_max_dust_htlc_exposure(
 		// to cross the threshold.
 		for _ in 0..AT_FEE_OUTBOUND_HTLCS {
 			let (_, hash, payment_secret) = get_payment_preimage_hash(&nodes[1], Some(1_000), None);
-			let onion = RecipientOnionFields::secret_only(payment_secret);
+			let onion = RecipientOnionFields::secret_only(payment_secret, route.get_total_amount());
 			let id = PaymentId(hash.0);
 			nodes[0].node.send_payment_with_route(route.clone(), hash, onion, id).unwrap();
 		}
@@ -9066,7 +9154,8 @@ pub fn test_nondust_htlc_excess_fees_are_dust() {
 	config.channel_handshake_limits.min_max_accepted_htlcs = chan_utils::max_htlcs(&chan_ty);
 	config.channel_handshake_config.our_max_accepted_htlcs = chan_utils::max_htlcs(&chan_ty);
 	config.channel_handshake_config.our_htlc_minimum_msat = 1;
-	config.channel_handshake_config.max_inbound_htlc_value_in_flight_percent_of_channel = 100;
+	config.channel_handshake_config.announced_channel_max_inbound_htlc_value_in_flight_percentage =
+		100;
 
 	let node_chanmgrs = create_node_chanmgrs(
 		3,
@@ -9146,7 +9235,7 @@ pub fn test_nondust_htlc_excess_fees_are_dust() {
 	// Send an additional non-dust htlc from 1 to 0, and check the complaint
 	let (route, payment_hash, _, payment_secret) =
 		get_route_and_payment_hash!(nodes[1], nodes[0], dust_limit * 2);
-	let onion = RecipientOnionFields::secret_only(payment_secret);
+	let onion = RecipientOnionFields::secret_only(payment_secret, route.get_total_amount());
 	let id = PaymentId(payment_hash.0);
 	nodes[1].node.send_payment_with_route(route, payment_hash, onion, id).unwrap();
 	check_added_monitors(&nodes[1], 1);
@@ -9182,7 +9271,7 @@ pub fn test_nondust_htlc_excess_fees_are_dust() {
 	assert_eq!(nodes[1].node.list_channels()[0].pending_outbound_htlcs.len(), 0);
 
 	// Send an additional non-dust htlc from 0 to 1 using the pre-calculated route above, and check the immediate complaint
-	let onion = RecipientOnionFields::secret_only(payment_secret_0_1);
+	let onion = RecipientOnionFields::secret_only(payment_secret_0_1, route_0_1.get_total_amount());
 	let id = PaymentId(payment_hash_0_1.0);
 	let res = nodes[0].node.send_payment_with_route(route_0_1, payment_hash_0_1, onion, id);
 	unwrap_send_err!(nodes[0], res, true, APIError::ChannelUnavailable { .. }, {});
@@ -9200,7 +9289,7 @@ pub fn test_nondust_htlc_excess_fees_are_dust() {
 	create_announced_chan_between_nodes(&nodes, 2, 0);
 	let (route, payment_hash, _, payment_secret) =
 		get_route_and_payment_hash!(nodes[2], nodes[1], dust_limit * 2);
-	let onion = RecipientOnionFields::secret_only(payment_secret);
+	let onion = RecipientOnionFields::secret_only(payment_secret, route.get_total_amount());
 	nodes[2].node.send_payment_with_route(route, payment_hash, onion, PaymentId([0; 32])).unwrap();
 	check_added_monitors(&nodes[2], 1);
 	let send = SendEvent::from_node(&nodes[2]);
@@ -9321,7 +9410,7 @@ fn do_test_nondust_htlc_fees_dust_exposure_delta(features: ChannelTypeFeatures) 
 	// Send an additional non-dust htlc from 0 to 1, and check the complaint
 	let (route, payment_hash, _, payment_secret) =
 		get_route_and_payment_hash!(nodes[0], nodes[1], NON_DUST_HTLC_MSAT);
-	let onion = RecipientOnionFields::secret_only(payment_secret);
+	let onion = RecipientOnionFields::secret_only(payment_secret, NON_DUST_HTLC_MSAT);
 	let id = PaymentId(payment_hash.0);
 	nodes[0].node.send_payment_with_route(route, payment_hash, onion, id).unwrap();
 	check_added_monitors(&nodes[0], 1);
@@ -9403,7 +9492,7 @@ fn do_test_nondust_htlc_fees_dust_exposure_delta(features: ChannelTypeFeatures) 
 	nodes[1].node.update_partial_channel_config(&node_a_id, &[chan_id], &update).unwrap();
 
 	// Send an additional non-dust htlc from 1 to 0 using the pre-calculated route above, and check the immediate complaint
-	let onion = RecipientOnionFields::secret_only(payment_secret_1_0);
+	let onion = RecipientOnionFields::secret_only(payment_secret_1_0, NON_DUST_HTLC_MSAT);
 	let id = PaymentId(payment_hash_1_0.0);
 	let res = nodes[1].node.send_payment_with_route(route_1_0, payment_hash_1_0, onion, id);
 	unwrap_send_err!(nodes[1], res, true, APIError::ChannelUnavailable { .. }, {});
@@ -9476,17 +9565,24 @@ fn do_payment_with_custom_min_final_cltv_expiry(valid_delta: bool, use_user_hash
 		PaymentParameters::from_node_id(node_b_id, final_cltv_expiry_delta as u32);
 	let (hash, payment_preimage, payment_secret) = if use_user_hash {
 		let (payment_preimage, hash, payment_secret) =
-			get_payment_preimage_hash!(nodes[1], Some(recv_value), Some(min_cltv_expiry_delta));
+			get_payment_preimage_hash(&nodes[1], Some(recv_value), Some(min_cltv_expiry_delta));
 		(hash, payment_preimage, payment_secret)
 	} else {
-		let (hash, payment_secret) = nodes[1]
+		let (hash, payment_secret, _) = nodes[1]
 			.node
-			.create_inbound_payment(Some(recv_value), 7200, Some(min_cltv_expiry_delta))
+			.create_inbound_payment(Some(recv_value), 7200, Some(min_cltv_expiry_delta), None)
 			.unwrap();
-		(hash, nodes[1].node.get_payment_preimage(hash, payment_secret).unwrap(), payment_secret)
+		(
+			hash,
+			nodes[1]
+				.node
+				.get_payment_preimage_decrypt_metadata(hash, payment_secret, None)
+				.unwrap(),
+			payment_secret,
+		)
 	};
 	let route = get_route!(nodes[0], payment_parameters, recv_value).unwrap();
-	let onion = RecipientOnionFields::secret_only(payment_secret);
+	let onion = RecipientOnionFields::secret_only(payment_secret, recv_value);
 	nodes[0].node.send_payment_with_route(route, hash, onion, PaymentId(hash.0)).unwrap();
 	check_added_monitors(&nodes[0], 1);
 	let mut events = nodes[0].node.get_and_clear_pending_msg_events();
@@ -9960,7 +10056,7 @@ fn do_test_multi_post_event_actions(do_reload: bool) {
 	let (route, payment_hash_3, _, payment_secret_3) =
 		get_route_and_payment_hash!(nodes[1], nodes[0], 100_000);
 	let payment_id = PaymentId(payment_hash_3.0);
-	let onion = RecipientOnionFields::secret_only(payment_secret_3);
+	let onion = RecipientOnionFields::secret_only(payment_secret_3, 100_000);
 	nodes[1].node.send_payment_with_route(route, payment_hash_3, onion, payment_id).unwrap();
 	check_added_monitors(&nodes[1], 1);
 
@@ -10038,7 +10134,8 @@ pub fn test_dust_exposure_holding_cell_assertion() {
 	// Use a fixed dust exposure limit to make the test simpler
 	const DUST_HTLC_VALUE_MSAT: u64 = 500_000;
 	config.channel_config.max_dust_htlc_exposure = MaxDustHTLCExposure::FixedLimitMsat(5_000_000);
-	config.channel_handshake_config.max_inbound_htlc_value_in_flight_percent_of_channel = 100;
+	config.channel_handshake_config.announced_channel_max_inbound_htlc_value_in_flight_percentage =
+		100;
 
 	let configs = [Some(config.clone()), Some(config.clone()), Some(config.clone())];
 	let node_chanmgrs = create_node_chanmgrs(3, &node_cfgs, &configs);
@@ -10071,7 +10168,7 @@ pub fn test_dust_exposure_holding_cell_assertion() {
 	// messages (leaving B waiting on C's RAA) the next HTLC will go into B's holding cell.
 	let (route_bc, payment_hash_bc, _payment_preimage_bc, payment_secret_bc) =
 		get_route_and_payment_hash!(nodes[1], nodes[2], DUST_HTLC_VALUE_MSAT);
-	let onion_bc = RecipientOnionFields::secret_only(payment_secret_bc);
+	let onion_bc = RecipientOnionFields::secret_only(payment_secret_bc, DUST_HTLC_VALUE_MSAT);
 	let id = PaymentId(payment_hash_bc.0);
 	nodes[1].node.send_payment_with_route(route_bc, payment_hash_bc, onion_bc, id).unwrap();
 	check_added_monitors(&nodes[1], 1);
@@ -10091,7 +10188,7 @@ pub fn test_dust_exposure_holding_cell_assertion() {
 		.unwrap();
 	let (route_ac, payment_hash_cell, _, payment_secret_ac) =
 		get_route_and_payment_hash!(nodes[0], nodes[2], payment_params_ac, DUST_HTLC_VALUE_MSAT);
-	let onion_ac = RecipientOnionFields::secret_only(payment_secret_ac);
+	let onion_ac = RecipientOnionFields::secret_only(payment_secret_ac, DUST_HTLC_VALUE_MSAT);
 	let id = PaymentId(payment_hash_cell.0);
 	nodes[0].node.send_payment_with_route(route_ac, payment_hash_cell, onion_ac, id).unwrap();
 	check_added_monitors(&nodes[0], 1);
@@ -10114,7 +10211,7 @@ pub fn test_dust_exposure_holding_cell_assertion() {
 	// its holding cell as it would be over-exposed to dust.
 	let (route_cb, payment_hash_cb, payment_preimage_cb, payment_secret_cb) =
 		get_route_and_payment_hash!(nodes[2], nodes[1], DUST_HTLC_VALUE_MSAT);
-	let onion_cb = RecipientOnionFields::secret_only(payment_secret_cb);
+	let onion_cb = RecipientOnionFields::secret_only(payment_secret_cb, DUST_HTLC_VALUE_MSAT);
 	let id = PaymentId(payment_hash_cb.0);
 	nodes[2].node.send_payment_with_route(route_cb, payment_hash_cb, onion_cb, id).unwrap();
 	check_added_monitors(&nodes[2], 1);
@@ -10166,4 +10263,70 @@ pub fn test_dust_exposure_holding_cell_assertion() {
 
 	// Now that everything has settled, make sure the channels still work with a simple claim.
 	claim_payment(&nodes[2], &[&nodes[1]], payment_preimage_cb);
+}
+
+#[test]
+fn test_dup_htlc_claim_onchain_and_offchain() {
+	// Tests what happens if we receive a claim first offchain, then see a counterparty broadcast
+	// their commitment transaction and re-claim the same HTLC on-chain. This was never broken, but
+	// the very specific ordering in this test did hit a debug assertion failure.
+	let chanmon_cfgs = create_chanmon_cfgs(3);
+	let node_cfgs = create_node_cfgs(3, &chanmon_cfgs);
+	let legacy_cfg = test_legacy_channel_config();
+	let node_chanmgrs = create_node_chanmgrs(
+		3,
+		&node_cfgs,
+		&[Some(legacy_cfg.clone()), Some(legacy_cfg.clone()), Some(legacy_cfg)],
+	);
+	let nodes = create_network(3, &node_cfgs, &node_chanmgrs);
+
+	let node_b_id = nodes[1].node.get_our_node_id();
+	let node_c_id = nodes[2].node.get_our_node_id();
+
+	create_announced_chan_between_nodes(&nodes, 0, 1);
+	let chan_bc = create_announced_chan_between_nodes(&nodes, 1, 2);
+
+	// Route payment A -> B -> C.
+	let (payment_preimage, payment_hash, _, _) =
+		route_payment(&nodes[0], &[&nodes[1], &nodes[2]], 1_000_000);
+
+	// C claims the payment.
+	nodes[2].node.claim_funds(payment_preimage);
+	expect_payment_claimed!(nodes[2], payment_hash, 1_000_000);
+	check_added_monitors(&nodes[2], 1);
+
+	// Deliver only C's update_fulfill_htlc to B (NOT the commitment_signed). B learns
+	// the preimage and claims from A (adding an RAA blocker on B-C via
+	// internal_update_fulfill_htlc, then removing it when the A-B monitor update completes
+	// and the EmitEventOptionAndFreeOtherChannel action runs).
+	let cs_updates = get_htlc_update_msgs(&nodes[2], &node_b_id);
+	nodes[1].node.handle_update_fulfill_htlc(node_c_id, cs_updates.update_fulfill_htlcs[0].clone());
+	check_added_monitors(&nodes[1], 1);
+
+	// Ignore B's attempts to claim the HTLC from A.
+	nodes[1].node.get_and_clear_pending_msg_events();
+
+	// Get C's commitment transactions. C's commitment includes the HTLC and C has
+	// an HTLC-success transaction (claiming with preimage). Mine both on B.
+	let cs_txn = get_local_commitment_txn!(nodes[2], chan_bc.2);
+	assert!(cs_txn.len() >= 2, "Expected commitment + HTLC-success tx, got {}", cs_txn.len());
+
+	// Mine C's commitment on B. B sees the counterparty commitment on-chain.
+	mine_transaction(&nodes[1], &cs_txn[0]);
+	check_closed_broadcast(&nodes[1], 1, true);
+	check_added_monitors(&nodes[1], 1);
+	let events = nodes[1].node.get_and_clear_pending_events();
+	assert!(
+		events.iter().any(|e| matches!(e, Event::ChannelClosed { .. })),
+		"Expected ChannelClosed event"
+	);
+
+	// Mine C's HTLC-success transaction. B's monitor sees the preimage being used on-chain
+	// and generates an HTLCEvent with the preimage.
+	mine_transaction(&nodes[1], &cs_txn[1]);
+
+	// Advance past ANTI_REORG_DELAY so the on-chain HTLC resolution matures. This triggers
+	// the monitor to generate an HTLCEvent with the preimage via process_pending_monitor_events,
+	// which calls claim_funds_internal a second time.
+	connect_blocks(&nodes[1], ANTI_REORG_DELAY);
 }

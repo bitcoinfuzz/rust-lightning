@@ -13,7 +13,7 @@
 //! [`ChannelManager`]: crate::ln::channelmanager::ChannelManager
 //! [`ChannelMonitor`]: crate::chain::channelmonitor::ChannelMonitor
 
-use crate::io::{self, BufRead, Read, Write};
+use crate::io::{self, Read, Write};
 use crate::io_extras::{copy, sink};
 use crate::ln::interactivetxs::{TxInMetadata, TxOutMetadata};
 use crate::ln::onion_utils::{HMAC_COUNT, HMAC_LEN, HOLD_TIME_LEN, MAX_HOPS};
@@ -22,10 +22,12 @@ use crate::sync::{Mutex, RwLock};
 use core::cmp;
 use core::hash::Hash;
 use core::ops::Deref;
+use core::str::FromStr;
 
 use alloc::collections::BTreeMap;
 
 use bitcoin::absolute::LockTime as AbsoluteLockTime;
+use bitcoin::address::Address;
 use bitcoin::amount::{Amount, SignedAmount};
 use bitcoin::consensus::Encodable;
 use bitcoin::constants::ChainHash;
@@ -41,13 +43,14 @@ use bitcoin::secp256k1::ecdsa;
 use bitcoin::secp256k1::schnorr;
 use bitcoin::secp256k1::{PublicKey, SecretKey};
 use bitcoin::transaction::{OutPoint, Transaction, TxOut};
+use bitcoin::FeeRate;
 use bitcoin::{consensus, Sequence, TxIn, Weight, Witness};
 
 use dnssec_prover::rr::Name;
 
+use lightning_invoice::Bolt11Invoice;
+
 use crate::chain::ClaimId;
-#[cfg(taproot)]
-use crate::ln::msgs::PartialSignatureWithNonce;
 use crate::ln::msgs::{DecodeError, SerialId};
 use crate::types::payment::{PaymentHash, PaymentPreimage, PaymentSecret};
 use crate::types::string::UntrustedString;
@@ -71,72 +74,6 @@ impl<W: Write> Writer for W {
 	#[inline]
 	fn write_all(&mut self, buf: &[u8]) -> Result<(), io::Error> {
 		<Self as io::Write>::write_all(self, buf)
-	}
-}
-
-// TODO: Drop this entirely if rust-bitcoin releases a version bump with https://github.com/rust-bitcoin/rust-bitcoin/pull/3173
-/// Wrap buffering support for implementations of Read.
-/// A [`Read`]er which keeps an internal buffer to avoid hitting the underlying stream directly for
-/// every read, implementing [`BufRead`].
-///
-/// In order to avoid reading bytes past the first object, and those bytes then ending up getting
-/// dropped, this BufReader operates in one-byte-increments.
-struct BufReader<'a, R: Read> {
-	inner: &'a mut R,
-	buf: [u8; 1],
-	is_consumed: bool,
-}
-
-impl<'a, R: Read> BufReader<'a, R> {
-	/// Creates a [`BufReader`] which will read from the given `inner`.
-	pub fn new(inner: &'a mut R) -> Self {
-		BufReader { inner, buf: [0; 1], is_consumed: true }
-	}
-}
-
-impl<'a, R: Read> Read for BufReader<'a, R> {
-	#[inline]
-	fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
-		if output.is_empty() {
-			return Ok(0);
-		}
-		let mut offset = 0;
-		if !self.is_consumed {
-			output[0] = self.buf[0];
-			self.is_consumed = true;
-			offset = 1;
-		}
-		self.inner.read(&mut output[offset..]).map(|len| len + offset)
-	}
-}
-
-impl<'a, R: Read> BufRead for BufReader<'a, R> {
-	#[inline]
-	fn fill_buf(&mut self) -> io::Result<&[u8]> {
-		debug_assert!(false, "rust-bitcoin doesn't actually use this");
-		if self.is_consumed {
-			let count = self.inner.read(&mut self.buf[..])?;
-			debug_assert!(count <= 1, "read gave us a garbage length");
-
-			// upon hitting EOF, assume the byte is already consumed
-			self.is_consumed = count == 0;
-		}
-
-		if self.is_consumed {
-			Ok(&[])
-		} else {
-			Ok(&self.buf[..])
-		}
-	}
-
-	#[inline]
-	fn consume(&mut self, amount: usize) {
-		debug_assert!(false, "rust-bitcoin doesn't actually use this");
-		if amount >= 1 {
-			debug_assert_eq!(amount, 1, "Can only consume one byte");
-			debug_assert!(!self.is_consumed, "Cannot consume more than had been read");
-			self.is_consumed = true;
-		}
 	}
 }
 
@@ -313,6 +250,11 @@ pub trait Writeable {
 impl<'a, T: Writeable> Writeable for &'a T {
 	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), io::Error> {
 		(*self).write(writer)
+	}
+
+	#[inline]
+	fn serialized_length(&self) -> usize {
+		(*self).serialized_length()
 	}
 }
 
@@ -607,6 +549,13 @@ macro_rules! impl_writeable_primitive {
 				writer.write_all(&self.0.to_be_bytes()[(self.0.leading_zeros() / 8) as usize..$len])
 			}
 		}
+		impl Writeable for HighZeroBytesDroppedBigSize<&$val_type> {
+			#[inline]
+			fn write<W: Writer>(&self, writer: &mut W) -> Result<(), io::Error> {
+				// Skip any full leading 0 bytes when writing (in BE):
+				writer.write_all(&self.0.to_be_bytes()[(self.0.leading_zeros() / 8) as usize..$len])
+			}
+		}
 		impl Readable for $val_type {
 			#[inline]
 			fn read<R: Read>(reader: &mut R) -> Result<$val_type, DecodeError> {
@@ -733,7 +682,6 @@ impl_array!(16, u8); // for IPv6
 impl_array!(32, u8); // for channel id & hmac
 impl_array!(PUBLIC_KEY_SIZE, u8); // for PublicKey
 impl_array!(64, u8); // for ecdsa::Signature and schnorr::Signature
-impl_array!(66, u8); // for MuSig2 nonces
 impl_array!(1300, u8); // for OnionPacket.hop_data
 
 impl_array!(8, u16);
@@ -749,12 +697,20 @@ impl_array!(HMAC_LEN * HMAC_COUNT, u8);
 /// This is not exported to bindings users as manual TLV building is not currently supported in bindings
 pub struct WithoutLength<T>(pub T);
 
+impl Writeable for WithoutLength<&&String> {
+	#[inline]
+	fn write<W: Writer>(&self, w: &mut W) -> Result<(), io::Error> {
+		w.write_all(self.0.as_bytes())
+	}
+}
+
 impl Writeable for WithoutLength<&String> {
 	#[inline]
 	fn write<W: Writer>(&self, w: &mut W) -> Result<(), io::Error> {
 		w.write_all(self.0.as_bytes())
 	}
 }
+
 impl LengthReadable for WithoutLength<String> {
 	#[inline]
 	fn read_from_fixed_length_buffer<R: LengthLimitedRead>(r: &mut R) -> Result<Self, DecodeError> {
@@ -806,6 +762,14 @@ impl<T: Writeable> AsWriteableSlice for &Vec<T> {
 		&self
 	}
 }
+
+impl<T: Writeable> AsWriteableSlice for &&Vec<T> {
+	type Inner = T;
+	fn as_slice(&self) -> &[T] {
+		&self
+	}
+}
+
 impl<T: Writeable> AsWriteableSlice for &[T] {
 	type Inner = T;
 	fn as_slice(&self) -> &[T] {
@@ -820,6 +784,11 @@ impl<S: AsWriteableSlice> Writeable for WithoutLength<S> {
 			v.write(writer)?;
 		}
 		Ok(())
+	}
+
+	#[inline]
+	fn serialized_length(&self) -> usize {
+		self.0.as_slice().iter().map(|v| v.serialized_length()).sum()
 	}
 }
 
@@ -925,7 +894,9 @@ macro_rules! impl_for_map {
 			#[inline]
 			fn read<R: Read>(r: &mut R) -> Result<Self, DecodeError> {
 				let len: CollectionLength = Readable::read(r)?;
-				let mut ret = $constr(len.0 as usize);
+				let entry_size = ::core::mem::size_of::<K>() + ::core::mem::size_of::<V>();
+				let max_alloc = MAX_BUF_SIZE / (entry_size + 1);
+				let mut ret = $constr(cmp::min(len.0 as usize, max_alloc));
 				for _ in 0..len.0 {
 					let k = K::read(r)?;
 					let v_opt = V::read(r)?;
@@ -943,6 +914,37 @@ macro_rules! impl_for_map {
 
 impl_for_map!(BTreeMap, Ord, |_| BTreeMap::new());
 impl_for_map!(HashMap, Hash, |len| hash_map_with_capacity(len));
+
+/// A wrapper used to serialize a `BTreeMap<u64, Vec<u8>>` with a few less bytes.
+pub(crate) struct BigSizeKeyedMap<T>(pub T);
+
+impl Writeable for BigSizeKeyedMap<&BTreeMap<u64, Vec<u8>>> {
+	#[inline]
+	fn write<W: Writer>(&self, w: &mut W) -> Result<(), io::Error> {
+		BigSize(self.0.len() as u64).write(w)?;
+		for (key, value) in self.0.iter() {
+			BigSize(*key).write(w)?;
+			value.write(w)?;
+		}
+		Ok(())
+	}
+}
+
+impl LengthReadable for BigSizeKeyedMap<BTreeMap<u64, Vec<u8>>> {
+	#[inline]
+	fn read_from_fixed_length_buffer<R: LengthLimitedRead>(r: &mut R) -> Result<Self, DecodeError> {
+		let len: BigSize = Readable::read(r)?;
+		let mut ret = BTreeMap::new();
+		for _ in 0..len.0 {
+			let key: BigSize = Readable::read(r)?;
+			let value: Vec<u8> = Readable::read(r)?;
+			if ret.insert(key.0, value).is_some() {
+				return Err(DecodeError::InvalidValue);
+			}
+		}
+		Ok(BigSizeKeyedMap(ret))
+	}
+}
 
 // HashSet
 impl<T> Writeable for HashSet<T>
@@ -1097,6 +1099,8 @@ impl_for_vec!(crate::ln::channelmanager::MonitorUpdateCompletionAction);
 impl_for_vec!(crate::ln::channelmanager::PaymentClaimDetails);
 impl_for_vec!(crate::ln::msgs::SocketAddress);
 impl_for_vec!((A, B), A, B);
+impl_for_vec!(OutPoint);
+impl_for_vec!(ScriptBuf);
 impl_for_vec!(SerialId);
 impl_for_vec!(TxInMetadata);
 impl_for_vec!(TxOutMetadata);
@@ -1108,6 +1112,8 @@ impl_for_vec!(crate::routing::router::TrampolineHop);
 impl_for_vec_with_element_length_prefix!(crate::ln::msgs::UpdateAddHTLC);
 impl_writeable_for_vec_with_element_length_prefix!(&crate::ln::msgs::UpdateAddHTLC);
 impl_for_vec!(u32);
+impl_for_vec!(crate::events::HTLCLocator);
+impl_for_vec!(crate::ln::types::ChannelId);
 
 impl Writeable for Vec<Witness> {
 	#[inline]
@@ -1201,37 +1207,18 @@ impl Readable for SecretKey {
 	}
 }
 
-#[cfg(taproot)]
-impl Writeable for musig2::types::PublicNonce {
+impl Writeable for Sha256 {
 	fn write<W: Writer>(&self, w: &mut W) -> Result<(), io::Error> {
-		self.serialize().write(w)
+		w.write_all(&self[..])
 	}
 }
 
-#[cfg(taproot)]
-impl Readable for musig2::types::PublicNonce {
+impl Readable for Sha256 {
 	fn read<R: Read>(r: &mut R) -> Result<Self, DecodeError> {
-		let buf: [u8; PUBLIC_KEY_SIZE * 2] = Readable::read(r)?;
-		musig2::types::PublicNonce::from_slice(&buf).map_err(|_| DecodeError::InvalidValue)
-	}
-}
+		use bitcoin::hashes::Hash;
 
-#[cfg(taproot)]
-impl Writeable for PartialSignatureWithNonce {
-	fn write<W: Writer>(&self, w: &mut W) -> Result<(), io::Error> {
-		self.0.serialize().write(w)?;
-		self.1.write(w)
-	}
-}
-
-#[cfg(taproot)]
-impl Readable for PartialSignatureWithNonce {
-	fn read<R: Read>(r: &mut R) -> Result<Self, DecodeError> {
-		let partial_signature_buf: [u8; SECRET_KEY_SIZE] = Readable::read(r)?;
-		let partial_signature = musig2::types::PartialSignature::from_slice(&partial_signature_buf)
-			.map_err(|_| DecodeError::InvalidValue)?;
-		let public_nonce: musig2::types::PublicNonce = Readable::read(r)?;
-		Ok(PartialSignatureWithNonce(partial_signature, public_nonce))
+		let buf: [u8; 32] = Readable::read(r)?;
+		Ok(Sha256::from_byte_array(buf))
 	}
 }
 
@@ -1340,6 +1327,11 @@ impl<T: Writeable> Writeable for Box<T> {
 	fn write<W: Writer>(&self, w: &mut W) -> Result<(), io::Error> {
 		T::write(&**self, w)
 	}
+
+	#[inline]
+	fn serialized_length(&self) -> usize {
+		T::serialized_length(&**self)
+	}
 }
 
 impl<T: Readable> Readable for Box<T> {
@@ -1358,6 +1350,17 @@ impl<T: Writeable> Writeable for Option<T> {
 			},
 		}
 		Ok(())
+	}
+
+	#[inline]
+	fn serialized_length(&self) -> usize {
+		match *self {
+			None => 1,
+			Some(ref data) => {
+				let data_len = data.serialized_length();
+				BigSize(data_len as u64 + 1).serialized_length() + data_len
+			},
+		}
 	}
 }
 
@@ -1426,6 +1429,19 @@ impl Readable for Weight {
 	}
 }
 
+impl Writeable for FeeRate {
+	fn write<W: Writer>(&self, w: &mut W) -> Result<(), io::Error> {
+		self.to_sat_per_kwu().write(w)
+	}
+}
+
+impl Readable for FeeRate {
+	fn read<R: Read>(r: &mut R) -> Result<Self, DecodeError> {
+		let sat_kwu: u64 = Readable::read(r)?;
+		Ok(FeeRate::from_sat_per_kwu(sat_kwu))
+	}
+}
+
 impl Writeable for Txid {
 	fn write<W: Writer>(&self, w: &mut W) -> Result<(), io::Error> {
 		w.write_all(&self[..])
@@ -1453,6 +1469,33 @@ impl Readable for BlockHash {
 
 		let buf: [u8; 32] = Readable::read(r)?;
 		Ok(BlockHash::from_slice(&buf[..]).unwrap())
+	}
+}
+
+impl Writeable for [Option<BlockHash>; 12] {
+	fn write<W: Writer>(&self, w: &mut W) -> Result<(), io::Error> {
+		for hash_opt in self {
+			match hash_opt {
+				Some(hash) => hash.write(w)?,
+				None => ([0u8; 32]).write(w)?,
+			}
+		}
+		Ok(())
+	}
+}
+
+impl Readable for [Option<BlockHash>; 12] {
+	fn read<R: Read>(r: &mut R) -> Result<Self, DecodeError> {
+		use bitcoin::hashes::Hash;
+
+		let mut res = [None; 12];
+		for hash_opt in res.iter_mut() {
+			let buf: [u8; 32] = Readable::read(r)?;
+			if buf != [0; 32] {
+				*hash_opt = Some(BlockHash::from_slice(&buf[..]).unwrap());
+			}
+		}
+		Ok(res)
 	}
 }
 
@@ -1485,6 +1528,39 @@ impl Readable for OutPoint {
 	}
 }
 
+impl Writeable for Address {
+	fn write<W: Writer>(&self, w: &mut W) -> Result<(), io::Error> {
+		self.to_string().write(w)?;
+		Ok(())
+	}
+}
+
+impl Readable for Address {
+	fn read<R: Read>(r: &mut R) -> Result<Self, DecodeError> {
+		let addr_string: String = Readable::read(r)?;
+		let addr = Address::from_str(&addr_string)
+			.map_err(|_| DecodeError::InvalidValue)?
+			.assume_checked();
+		Ok(addr)
+	}
+}
+
+impl Writeable for Bolt11Invoice {
+	fn write<W: Writer>(&self, w: &mut W) -> Result<(), io::Error> {
+		self.to_string().write(w)?;
+		Ok(())
+	}
+}
+
+impl Readable for Bolt11Invoice {
+	fn read<R: Read>(r: &mut R) -> Result<Self, DecodeError> {
+		let invoice_string: String = Readable::read(r)?;
+		let invoice =
+			Bolt11Invoice::from_str(&invoice_string).map_err(|_| DecodeError::InvalidValue)?;
+		Ok(invoice)
+	}
+}
+
 macro_rules! impl_consensus_ser {
 	($bitcoin_type: ty) => {
 		impl Writeable for $bitcoin_type {
@@ -1498,8 +1574,7 @@ macro_rules! impl_consensus_ser {
 
 		impl Readable for $bitcoin_type {
 			fn read<R: Read>(r: &mut R) -> Result<Self, DecodeError> {
-				let mut reader = BufReader::<_>::new(r);
-				match consensus::encode::Decodable::consensus_decode(&mut reader) {
+				match consensus::encode::Decodable::consensus_decode(r) {
 					Ok(t) => Ok(t),
 					Err(consensus::encode::Error::Io(ref e))
 						if e.kind() == io::ErrorKind::UnexpectedEof =>
@@ -1588,6 +1663,13 @@ impl Readable for () {
 }
 
 impl Writeable for String {
+	#[inline]
+	fn write<W: Writer>(&self, w: &mut W) -> Result<(), io::Error> {
+		self.as_str().write(w)
+	}
+}
+
+impl Writeable for &str {
 	#[inline]
 	fn write<W: Writer>(&self, w: &mut W) -> Result<(), io::Error> {
 		CollectionLength(self.len() as u64).write(w)?;
@@ -1752,6 +1834,12 @@ mod tests {
 		let mut buf: Vec<u8> = Vec::new();
 		hostname.write(&mut buf).unwrap();
 		assert_eq!(Hostname::read(&mut buf.as_slice()).unwrap().as_str(), "test");
+	}
+
+	#[test]
+	fn str_serialization_matches_string() {
+		let s = "test";
+		assert_eq!(s.encode(), s.to_string().encode());
 	}
 
 	#[test]

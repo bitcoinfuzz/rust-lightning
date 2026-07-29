@@ -12,10 +12,13 @@
 use alloc::vec::Vec;
 
 use bitcoin::secp256k1::PublicKey;
+use bitcoin::Txid;
 
 use crate::chain::chaininterface::{FeeEstimator, LowerBoundedFeeEstimator};
 use crate::chain::transaction::OutPoint;
 use crate::ln::channel::Channel;
+use crate::ln::channelmanager::PaymentId;
+use crate::ln::funding::FundingContribution;
 use crate::ln::types::ChannelId;
 use crate::sign::SignerProvider;
 use crate::types::features::{ChannelTypeFeatures, InitFeatures};
@@ -106,7 +109,7 @@ pub struct InboundHTLCDetails {
 	pub is_dust: bool,
 }
 
-impl_writeable_tlv_based!(InboundHTLCDetails, {
+impl_ser_tlv_based!(InboundHTLCDetails, {
 	(0, htlc_id, required),
 	(2, amount_msat, required),
 	(4, cltv_expiry, required),
@@ -158,6 +161,52 @@ impl_writeable_tlv_based_enum_upgradable!(OutboundHTLCStateDetails,
 	(6, AwaitingRemoteRevokeToRemoveFailure) => {},
 );
 
+/// Identifies an inbound HTLC.
+#[derive(Clone, Debug, PartialEq)]
+pub struct InboundHTLCReference {
+	/// The channel on which the HTLC was received.
+	pub channel_id: ChannelId,
+	/// The HTLC ID assigned by the inbound channel.
+	pub htlc_id: u64,
+}
+
+impl_ser_tlv_based!(InboundHTLCReference, {
+	(0, channel_id, required),
+	(2, htlc_id, required),
+});
+
+/// Describes how an outbound HTLC originated.
+#[derive(Clone, Debug, PartialEq)]
+pub enum OutboundHTLCSource {
+	/// A locally initiated payment or probe.
+	Local {
+		/// The payment or probe identifier.
+		payment_id: PaymentId,
+	},
+	/// A forward of a single inbound HTLC.
+	Forwarded {
+		/// The inbound HTLC.
+		inbound_htlc: InboundHTLCReference,
+	},
+	/// A trampoline forward of one or more inbound HTLCs.
+	TrampolineForwarded {
+		/// The inbound HTLCs.
+		inbound_htlcs: Vec<InboundHTLCReference>,
+	},
+}
+
+impl_writeable_tlv_based_enum_upgradable!(OutboundHTLCSource,
+	(0, Local) => {
+		(0, payment_id, required),
+	},
+	(2, Forwarded) => {
+		(0, inbound_htlc, required),
+	},
+	(4, TrampolineForwarded) => {
+		(0, inbound_htlcs, required_vec),
+	},
+);
+
 /// Exposes details around pending outbound HTLCs.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OutboundHTLCDetails {
@@ -173,6 +222,10 @@ pub struct OutboundHTLCDetails {
 	/// The block height at which this HTLC expires.
 	pub cltv_expiry: u32,
 	/// The payment hash.
+	///
+	/// A payment hash is not sufficient to correlate HTLCs in a multipart payment because multiple
+	/// parts sharing a payment hash may traverse the same channel. Use [`Self::source`] to correlate
+	/// the HTLC with its locally initiated payment or inbound HTLCs.
 	pub payment_hash: PaymentHash,
 	/// The state of the HTLC in the state machine.
 	///
@@ -198,9 +251,15 @@ pub struct OutboundHTLCDetails {
 	/// Note that dust limits are specific to each party. An HTLC can be dust for the local
 	/// commitment transaction but not for the counterparty's commitment transaction and vice versa.
 	pub is_dust: bool,
+	/// The source of this outbound HTLC.
+	///
+	/// LDK will always fill this field in, but it will be `None` for objects serialized with LDK
+	/// versions prior to 0.4 or when downgrading to a version that does not understand the source
+	/// variant.
+	pub source: Option<OutboundHTLCSource>,
 }
 
-impl_writeable_tlv_based!(OutboundHTLCDetails, {
+impl_ser_tlv_based!(OutboundHTLCDetails, {
 	(0, htlc_id, required),
 	(2, amount_msat, required),
 	(4, cltv_expiry, required),
@@ -208,6 +267,7 @@ impl_writeable_tlv_based!(OutboundHTLCDetails, {
 	(7, state, upgradable_option),
 	(8, skimmed_fee_msat, required),
 	(10, is_dust, required),
+	(11, source, upgradable_option),
 });
 
 /// Information needed for constructing an invoice route hint for this channel.
@@ -223,7 +283,7 @@ pub struct CounterpartyForwardingInfo {
 	pub cltv_expiry_delta: u16,
 }
 
-impl_writeable_tlv_based!(CounterpartyForwardingInfo, {
+impl_ser_tlv_based!(CounterpartyForwardingInfo, {
 	(2, fee_base_msat, required),
 	(4, fee_proportional_millionths, required),
 	(6, cltv_expiry_delta, required),
@@ -258,7 +318,7 @@ pub struct ChannelCounterparty {
 	pub outbound_htlc_maximum_msat: Option<u64>,
 }
 
-impl_writeable_tlv_based!(ChannelCounterparty, {
+impl_ser_tlv_based!(ChannelCounterparty, {
 	(2, node_id, required),
 	(4, features, required),
 	(6, unspendable_punishment_reserve, required),
@@ -275,7 +335,8 @@ impl_writeable_tlv_based!(ChannelCounterparty, {
 ///
 /// When a channel is spliced, most fields continue to refer to the original pre-splice channel
 /// state until the splice transaction reaches sufficient confirmations to be locked (and we
-/// exchange `splice_locked` messages with our peer). See individual fields for details.
+/// exchange `splice_locked` messages with our peer). See individual fields for details, and
+/// [`SpliceDetails`] for how a splice is negotiated and locked.
 ///
 /// [`ChannelManager::list_channels`]: crate::ln::channelmanager::ChannelManager::list_channels
 /// [`ChannelManager::list_usable_channels`]: crate::ln::channelmanager::ChannelManager::list_usable_channels
@@ -312,8 +373,10 @@ pub struct ChannelDetails {
 	/// Note that if [`inbound_scid_alias`] is set, it must be used for invoices and inbound
 	/// payments instead of this. See [`get_inbound_payment_scid`].
 	///
-	/// For channels with [`confirmations_required`] set to `Some(0)`, [`outbound_scid_alias`] may
-	/// be used in place of this in outbound routes. See [`get_outbound_payment_scid`].
+	/// For routing outbound payments, this value should not be used if [`outbound_scid_alias`] is
+	/// set. [`outbound_scid_alias`] provides a stable routing identifier across splices, whereas
+	/// this value will change when a splice confirms.
+	/// Use [`get_outbound_payment_scid`] to pick the appropriate value.
 	///
 	/// When a channel is spliced, this continues to refer to the original pre-splice channel
 	/// state until the splice transaction reaches sufficient confirmations to be locked (and we
@@ -323,21 +386,17 @@ pub struct ChannelDetails {
 	/// [`outbound_scid_alias`]: Self::outbound_scid_alias
 	/// [`get_inbound_payment_scid`]: Self::get_inbound_payment_scid
 	/// [`get_outbound_payment_scid`]: Self::get_outbound_payment_scid
-	/// [`confirmations_required`]: Self::confirmations_required
 	pub short_channel_id: Option<u64>,
 	/// An optional [`short_channel_id`] alias for this channel, randomly generated by us and
-	/// usable in place of [`short_channel_id`] to reference the channel in outbound routes when
-	/// the channel has not yet been confirmed (as long as [`confirmations_required`] is
-	/// `Some(0)`).
+	/// usable in place of [`short_channel_id`] to route outbound payments. Because this alias is
+	/// assigned at channel open and remains stable across splices, it should be used for routing
+	/// instead of the real [`short_channel_id`] (which changes each time a splice confirms).
+	/// See [`get_outbound_payment_scid`].
 	///
 	/// This will be `None` as long as the channel is not available for routing outbound payments.
 	///
-	/// When a channel is spliced, this continues to refer to the original pre-splice channel
-	/// state until the splice transaction reaches sufficient confirmations to be locked (and we
-	/// exchange `splice_locked` messages with our peer).
-	///
 	/// [`short_channel_id`]: Self::short_channel_id
-	/// [`confirmations_required`]: Self::confirmations_required
+	/// [`get_outbound_payment_scid`]: Self::get_outbound_payment_scid
 	pub outbound_scid_alias: Option<u64>,
 	/// An optional [`short_channel_id`] alias for this channel, randomly generated by our
 	/// counterparty and usable in place of [`short_channel_id`] in invoice route hints. Our
@@ -399,6 +458,8 @@ pub struct ChannelDetails {
 	/// an upper-bound. This is intended for use when routing, allowing us to ensure we pick a
 	/// route which is valid.
 	pub next_outbound_htlc_minimum_msat: u64,
+	/// The maximum value of the next splice out from our channel balance.
+	pub next_splice_out_maximum_sat: u64,
 	/// The available inbound capacity for the remote peer to send HTLCs to us. This does not
 	/// include any pending HTLCs which are not yet fully resolved (and, thus, whose balance is not
 	/// available for inclusion in new inbound HTLCs).
@@ -479,6 +540,26 @@ pub struct ChannelDetails {
 	///
 	/// This field will be `None` for objects serialized with LDK versions prior to 0.2.0.
 	pub funding_redeem_script: Option<bitcoin::ScriptBuf>,
+	/// The current total dust exposure on this channel, in millisatoshis.
+	///
+	/// This is the maximum of the dust exposure on the holder and counterparty commitment
+	/// transactions, and includes both the value of all pending HTLCs that are below the dust
+	/// threshold as well as the portion of commitment transaction fees that contribute to dust
+	/// exposure.
+	///
+	/// The dust exposure is compared against
+	/// [`ChannelConfig::max_dust_htlc_exposure`] to determine whether new HTLCs can be
+	/// accepted or offered on this channel.
+	///
+	/// This field will be `None` for objects serialized with LDK versions prior to 0.3.
+	///
+	/// [`ChannelConfig::max_dust_htlc_exposure`]: crate::util::config::ChannelConfig::max_dust_htlc_exposure
+	pub current_dust_exposure_msat: Option<u64>,
+	/// Details of any pending splice attempts on this channel, or `None` if no splice is pending.
+	///
+	/// See [`SpliceDetails`] for what is included. This will be `None` for objects serialized with
+	/// LDK versions prior to 0.3.
+	pub splice_details: Option<SpliceDetails>,
 }
 
 impl ChannelDetails {
@@ -496,12 +577,16 @@ impl ChannelDetails {
 	/// This should be used in [`Route`]s to describe the first hop or in other contexts where
 	/// we're sending or forwarding a payment outbound over this channel.
 	///
-	/// This is either the [`ChannelDetails::short_channel_id`], if set, or the
-	/// [`ChannelDetails::outbound_scid_alias`]. See those for more information.
+	/// Returns [`outbound_scid_alias`] if set, otherwise [`short_channel_id`]. The alias is
+	/// preferred because when a splice confirms the real SCID changes, whereas the alias assigned
+	/// at channel open remains stable.
+	///
+	/// [`outbound_scid_alias`]: ChannelDetails::outbound_scid_alias
+	/// [`short_channel_id`]: ChannelDetails::short_channel_id
 	///
 	/// [`Route`]: crate::routing::router::Route
 	pub fn get_outbound_payment_scid(&self) -> Option<u64> {
-		self.short_channel_id.or(self.outbound_scid_alias)
+		self.outbound_scid_alias.or(self.short_channel_id)
 	}
 
 	/// Gets the funding output for this channel, if available.
@@ -525,7 +610,18 @@ impl ChannelDetails {
 	) -> Self {
 		let context = channel.context();
 		let funding = channel.funding();
-		let balance = channel.get_available_balances(fee_estimator);
+		let balance_result = channel.get_available_balances(fee_estimator);
+		let balance = balance_result.unwrap_or_else(|()| {
+			debug_assert!(false, "some channel balance has been overdrawn");
+			crate::ln::channel::AvailableBalances {
+				inbound_capacity_msat: 0,
+				outbound_capacity_msat: 0,
+				next_outbound_htlc_limit_msat: 0,
+				next_outbound_htlc_minimum_msat: u64::MAX,
+				dust_exposure_msat: 0,
+				next_splice_out_maximum_sat: 0,
+			}
+		});
 		let (to_remote_reserve_satoshis, to_self_reserve_satoshis) =
 			funding.get_holder_counterparty_selected_channel_reserve_satoshis();
 		#[allow(deprecated)] // TODO: Remove once balance_msat is removed.
@@ -573,6 +669,7 @@ impl ChannelDetails {
 			outbound_capacity_msat: balance.outbound_capacity_msat,
 			next_outbound_htlc_limit_msat: balance.next_outbound_htlc_limit_msat,
 			next_outbound_htlc_minimum_msat: balance.next_outbound_htlc_minimum_msat,
+			next_splice_out_maximum_sat: balance.next_splice_out_maximum_sat,
 			user_channel_id: context.get_user_id(),
 			confirmations_required: channel.minimum_depth(),
 			confirmations: Some(funding.get_funding_tx_confirmations(best_block_height)),
@@ -587,11 +684,15 @@ impl ChannelDetails {
 			channel_shutdown_state: Some(context.shutdown_state()),
 			pending_inbound_htlcs: context.get_pending_inbound_htlc_details(funding),
 			pending_outbound_htlcs: context.get_pending_outbound_htlc_details(funding),
+			current_dust_exposure_msat: Some(balance.dust_exposure_msat),
+			splice_details: channel
+				.as_funded()
+				.and_then(|chan| chan.pending_splice_details(best_block_height)),
 		}
 	}
 }
 
-impl_writeable_tlv_based!(ChannelDetails, {
+impl_ser_tlv_based!(ChannelDetails, {
 	(1, inbound_scid_alias, option),
 	(2, channel_id, required),
 	(3, channel_type, option),
@@ -612,6 +713,7 @@ impl_writeable_tlv_based!(ChannelDetails, {
 	(20, inbound_capacity_msat, required),
 	(21, next_outbound_htlc_minimum_msat, (default_value, 0)),
 	(22, confirmations_required, option),
+	(23, next_splice_out_maximum_sat, (default_value, u64::from(outbound_capacity_msat.0.unwrap()) / 1000)),
 	(24, force_close_spend_delay, option),
 	(26, is_outbound, required),
 	(28, is_channel_ready, required),
@@ -627,9 +729,229 @@ impl_writeable_tlv_based!(ChannelDetails, {
 	(43, pending_inbound_htlcs, optional_vec),
 	(45, pending_outbound_htlcs, optional_vec),
 	(47, funding_redeem_script, option),
+	(49, current_dust_exposure_msat, option),
+	(51, splice_details, option),
 	(_unused, user_channel_id, (static_value,
 		_user_channel_id_low.unwrap_or(0) as u128 | ((_user_channel_id_high.unwrap_or(0) as u128) << 64)
 	)),
+});
+
+/// Details of pending splice attempts on a channel, as returned in
+/// [`ChannelDetails::splice_details`].
+///
+/// Every splice or RBF round on the channel that has not yet locked is reported as a
+/// [`SpliceCandidateDetails`] in [`candidates`], from the moment a contribution is committed
+/// through negotiation, signing, and confirmation; see [`SpliceCandidateStatus`] for the stages.
+///
+/// A splice is initiated by calling [`ChannelManager::splice_channel`] to obtain a
+/// [`FundingTemplate`], building a [`FundingContribution`] from it, and committing that
+/// contribution with [`ChannelManager::funding_contributed`]. The contribution first appears as a
+/// candidate awaiting quiescence; once the channel is quiescent it is negotiated with the
+/// counterparty, and a completed negotiation produces a signed *candidate* splice transaction.
+/// While a candidate has been negotiated but not yet locked, calling
+/// [`ChannelManager::splice_channel`] again and contributing a higher-feerate replacement RBFs it,
+/// adding another candidate; the candidates all double-spend the same input, so at most one
+/// confirms. A node sends `splice_locked` for a candidate once it has sufficient confirmations
+/// (immediately, on a zero-conf channel), and considers the splice locked once it has both sent its
+/// own `splice_locked` and received the counterparty's, at which point that candidate is promoted
+/// to the channel's funding. The two sides may lock at different times, both because each counts
+/// confirmations from its own chain view and because they may require different numbers of
+/// confirmations.
+///
+/// The counterparty may also initiate a splice or RBF. Such a round is reported here as well, so a
+/// candidate may appear that we did not initiate; our [`contribution`] to it is `None` unless we
+/// added funds of our own.
+///
+/// [`ChannelManager::splice_channel`]: crate::ln::channelmanager::ChannelManager::splice_channel
+/// [`ChannelManager::funding_contributed`]: crate::ln::channelmanager::ChannelManager::funding_contributed
+/// [`FundingTemplate`]: crate::ln::funding::FundingTemplate
+/// [`candidates`]: Self::candidates
+/// [`contribution`]: SpliceCandidateDetails::contribution
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpliceDetails {
+	/// The splice and RBF rounds on this channel that have not yet locked, in order: any negotiated
+	/// candidates awaiting confirmation (oldest first), the round currently under negotiation (if
+	/// any), and a contribution we have committed but not yet begun negotiating (last).
+	///
+	/// More than one entry indicates an in-flight negotiation and/or RBF replacements alongside
+	/// negotiated candidates; the candidates all double-spend the same input, so at most one
+	/// ultimately confirms.
+	///
+	/// Note that entries before [`SpliceCandidateStatus::AwaitingSignatures`] do not survive a
+	/// restart, as they reflect in-memory negotiation state.
+	pub candidates: Vec<SpliceCandidateDetails>,
+	/// The negotiated candidate that has confirmed on-chain (or, on a zero-conf channel, that we
+	/// have locked at zero confirmations), if any, along with its confirmation progress.
+	///
+	/// At most one candidate can confirm, as the candidates all double-spend the same input, so
+	/// this identifies the single confirming candidate rather than tracking confirmations on each.
+	pub confirmed_candidate: Option<ConfirmedSpliceCandidate>,
+	/// The txid announced in the `splice_locked` received from the counterparty, i.e., the
+	/// candidate that they consider to have sufficient confirmations.
+	///
+	/// Unlike the `splice_locked` we sent (see [`ConfirmedSpliceCandidate::splice_locked_sent`]),
+	/// this need not match [`confirmed_candidate`]: during a reorg, our counterparty may observe a
+	/// different candidate confirm.
+	///
+	/// [`confirmed_candidate`]: Self::confirmed_candidate
+	pub received_splice_locked_txid: Option<Txid>,
+}
+
+impl_ser_tlv_based!(SpliceDetails, {
+	(1, candidates, required_vec),
+	(3, confirmed_candidate, option),
+	(5, received_splice_locked_txid, option),
+});
+
+/// A single splice or RBF round on a channel, as reported in [`SpliceDetails::candidates`].
+///
+/// The stage this round has reached is given by [`status`]; the details it carries (initiator,
+/// feerate, value, txid) become available as it progresses and are accessed through the
+/// [`SpliceCandidateStatus`] variant rather than as separate optional fields.
+///
+/// [`status`]: Self::status
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpliceCandidateDetails {
+	/// Our contribution to this round, or `None` if we did not contribute (a counterparty-only
+	/// round).
+	///
+	/// Once a round includes our contribution, every later round does as well: RBF attempts carry
+	/// the contribution forward (possibly adjusted to a new feerate) rather than dropping it,
+	/// preserving the splice intention.
+	///
+	/// Note that [`FundingContribution::feerate`] is the feerate used when selecting the
+	/// contribution's inputs, which is not necessarily the exact feerate of the negotiated
+	/// transaction.
+	pub contribution: Option<FundingContribution>,
+	/// The stage this round has reached.
+	pub status: SpliceCandidateStatus,
+}
+
+impl_ser_tlv_based!(SpliceCandidateDetails, {
+	(1, contribution, option),
+	(3, status, required),
+});
+
+/// The stage a splice or RBF round has reached, as reported in [`SpliceCandidateDetails::status`].
+///
+/// A round committed via [`ChannelManager::funding_contributed`] begins in one of the `WaitingOn*`
+/// statuses, advances through the negotiation statuses once the channel is quiescent, and finally
+/// reaches [`Negotiated`] once signed.
+///
+/// [`ChannelManager::funding_contributed`]: crate::ln::channelmanager::ChannelManager::funding_contributed
+/// [`Negotiated`]: Self::Negotiated
+#[derive(Clone, Debug, PartialEq)]
+pub enum SpliceCandidateStatus {
+	/// We have committed a contribution and are awaiting quiescence before it begins negotiating —
+	/// the first splice on the channel if there are no other candidates, or an RBF replacing an
+	/// existing candidate otherwise. If the counterparty initiates a round first, the contribution
+	/// may instead be included in that round.
+	WaitingOnQuiescence,
+	/// We have committed a contribution but cannot replace the pending candidate via RBF (our
+	/// contribution's feerate is too low, the channel is zero-conf, or a candidate is already
+	/// locking). It will be spliced once the pending candidate locks or, when only the feerate
+	/// prevents the RBF, sooner if the counterparty initiates an RBF that the contribution can
+	/// be included in.
+	WaitingOnLock,
+	/// We have proposed this round to the counterparty and are awaiting their acknowledgement.
+	AwaitingAck {
+		/// Whether we are the initiator of this round. When both sides want to splice, a tie-break at
+		/// quiescence decides which is the initiator and which is the acceptor. The initiator pays the
+		/// fees for the transaction's common fields and for the shared input and output (the previous
+		/// and new channel funding).
+		is_initiator: bool,
+		/// The feerate of the splice transaction under negotiation, denominated in satoshi per 1000
+		/// weight units.
+		funding_feerate_sat_per_1000_weight: u32,
+	},
+	/// The splice transaction is being interactively constructed.
+	ConstructingTransaction {
+		/// Whether we are the initiator of this round. When both sides want to splice, a tie-break at
+		/// quiescence decides which is the initiator and which is the acceptor. The initiator pays the
+		/// fees for the transaction's common fields and for the shared input and output (the previous
+		/// and new channel funding).
+		is_initiator: bool,
+		/// The feerate of the splice transaction under negotiation, denominated in satoshi per 1000
+		/// weight units.
+		funding_feerate_sat_per_1000_weight: u32,
+		/// The value, in satoshis, of the channel once this round confirms and is promoted.
+		new_channel_value_satoshis: u64,
+	},
+	/// The splice transaction has been negotiated and is awaiting signatures from both
+	/// counterparties.
+	AwaitingSignatures {
+		/// Whether we are the initiator of this round. When both sides want to splice, a tie-break at
+		/// quiescence decides which is the initiator and which is the acceptor. The initiator pays the
+		/// fees for the transaction's common fields and for the shared input and output (the previous
+		/// and new channel funding).
+		is_initiator: bool,
+		/// The feerate of the splice transaction under negotiation, denominated in satoshi per 1000
+		/// weight units.
+		funding_feerate_sat_per_1000_weight: u32,
+		/// The value, in satoshis, of the channel once this round confirms and is promoted.
+		new_channel_value_satoshis: u64,
+		/// The txid of the splice transaction.
+		txid: Txid,
+	},
+	/// The splice transaction has been signed and is awaiting sufficient on-chain confirmations for
+	/// both counterparties to exchange `splice_locked`.
+	Negotiated {
+		/// The txid of the splice transaction.
+		txid: Txid,
+		/// The value, in satoshis, of the channel once this candidate confirms and is promoted.
+		new_channel_value_satoshis: u64,
+	},
+}
+
+impl_ser_tlv_based_enum!(SpliceCandidateStatus,
+	(1, WaitingOnQuiescence) => {},
+	(3, WaitingOnLock) => {},
+	(5, AwaitingAck) => {
+		(1, is_initiator, required),
+		(3, funding_feerate_sat_per_1000_weight, required),
+	},
+	(7, ConstructingTransaction) => {
+		(1, is_initiator, required),
+		(3, funding_feerate_sat_per_1000_weight, required),
+		(5, new_channel_value_satoshis, required),
+	},
+	(9, AwaitingSignatures) => {
+		(1, is_initiator, required),
+		(3, funding_feerate_sat_per_1000_weight, required),
+		(5, new_channel_value_satoshis, required),
+		(7, txid, required),
+	},
+	(11, Negotiated) => {
+		(1, txid, required),
+		(3, new_channel_value_satoshis, required),
+	},
+);
+
+/// The confirmation progress of the negotiated splice candidate that has confirmed on-chain, as
+/// exposed in [`SpliceDetails::confirmed_candidate`].
+///
+/// At most one candidate can confirm, as the candidates all double-spend the same input, so this
+/// identifies the single confirming candidate by its txid.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConfirmedSpliceCandidate {
+	/// The txid of the candidate that has confirmed on-chain. This matches the txid of the
+	/// [`SpliceCandidateStatus::Negotiated`] entry in [`SpliceDetails::candidates`] that confirmed.
+	pub txid: Txid,
+	/// The current number of confirmations of the candidate's transaction.
+	pub confirmations: u32,
+	/// The number of confirmations required before `splice_locked` can be sent for the candidate.
+	pub confirmations_required: u32,
+	/// Whether we have sent `splice_locked` for this candidate, i.e., we consider it to have
+	/// sufficient confirmations. The `splice_locked` we sent always refers to this confirmed
+	/// candidate, so it is tracked here rather than as a separate txid.
+	pub splice_locked_sent: bool,
+}
+
+impl_ser_tlv_based!(ConfirmedSpliceCandidate, {
+	(1, txid, required),
+	(3, confirmations, required),
+	(5, confirmations_required, required),
+	(7, splice_locked_sent, required),
 });
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -654,7 +976,7 @@ pub enum ChannelShutdownState {
 	ShutdownComplete,
 }
 
-impl_writeable_tlv_based_enum!(ChannelShutdownState,
+impl_ser_tlv_based_enum!(ChannelShutdownState,
 	(0, NotShuttingDown) => {},
 	(2, ShutdownInitiated) => {},
 	(4, ResolvingHTLCs) => {},
@@ -673,8 +995,8 @@ mod tests {
 		ln::{
 			chan_utils::make_funding_redeemscript,
 			channel_state::{
-				InboundHTLCDetails, InboundHTLCStateDetails, OutboundHTLCDetails,
-				OutboundHTLCStateDetails,
+				InboundHTLCDetails, InboundHTLCReference, InboundHTLCStateDetails,
+				OutboundHTLCDetails, OutboundHTLCSource, OutboundHTLCStateDetails,
 			},
 			types::ChannelId,
 		},
@@ -684,7 +1006,10 @@ mod tests {
 		},
 	};
 
-	use super::{ChannelCounterparty, ChannelDetails, ChannelShutdownState};
+	use super::{
+		ChannelCounterparty, ChannelDetails, ChannelShutdownState, ConfirmedSpliceCandidate,
+		SpliceCandidateDetails, SpliceCandidateStatus, SpliceDetails,
+	};
 
 	#[test]
 	fn test_channel_details_serialization() {
@@ -716,6 +1041,7 @@ mod tests {
 			outbound_capacity_msat: 24_300,
 			next_outbound_htlc_limit_msat: 20_000,
 			next_outbound_htlc_minimum_msat: 132,
+			next_splice_out_maximum_sat: 20,
 			inbound_capacity_msat: 42,
 			unspendable_punishment_reserve: Some(8273),
 			confirmations_required: Some(5),
@@ -746,7 +1072,40 @@ mod tests {
 				state: Some(OutboundHTLCStateDetails::AwaitingRemoteRevokeToAdd),
 				skimmed_fee_msat: Some(42),
 				is_dust: false,
+				source: Some(OutboundHTLCSource::TrampolineForwarded {
+					inbound_htlcs: vec![
+						InboundHTLCReference { channel_id: ChannelId([5; 32]), htlc_id: 11 },
+						InboundHTLCReference { channel_id: ChannelId([6; 32]), htlc_id: 12 },
+					],
+				}),
 			}],
+			current_dust_exposure_msat: Some(150_000),
+			splice_details: Some(SpliceDetails {
+				// A reachable arrangement: a negotiated candidate we have confirmed and sent
+				// `splice_locked` for, followed by a committed contribution that cannot yet be spliced
+				// (that candidate is locking) and so waits. There is at most one in-flight round and at
+				// most one `WaitingOn*` entry, which is always last.
+				candidates: vec![
+					SpliceCandidateDetails {
+						contribution: None,
+						status: SpliceCandidateStatus::Negotiated {
+							txid: bitcoin::Txid::from_slice(&[7; 32]).unwrap(),
+							new_channel_value_satoshis: 60_000,
+						},
+					},
+					SpliceCandidateDetails {
+						contribution: None,
+						status: SpliceCandidateStatus::WaitingOnLock,
+					},
+				],
+				confirmed_candidate: Some(ConfirmedSpliceCandidate {
+					txid: bitcoin::Txid::from_slice(&[7; 32]).unwrap(),
+					confirmations: 6,
+					confirmations_required: 6,
+					splice_locked_sent: true,
+				}),
+				received_splice_locked_txid: None,
+			}),
 		};
 		let mut buffer = Vec::new();
 		channel_details.write(&mut buffer).unwrap();

@@ -9,12 +9,12 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use dnssec_prover::query::build_txt_proof_async;
+use dnssec_prover::query::{build_txt_proof_async, ProofBuildingError};
 
 use lightning::blinded_path::message::DNSResolverContext;
 use lightning::ln::peer_handler::IgnoringMessageHandler;
 use lightning::onion_message::dns_resolution::{
-	DNSResolverMessage, DNSResolverMessageHandler, DNSSECProof, DNSSECQuery,
+	DNSResolverMessage, DNSResolverMessageHandler, DNSSECError, DNSSECProof, DNSSECQuery,
 };
 use lightning::onion_message::messenger::{
 	MessageSendInstructions, Responder, ResponseInstruction,
@@ -103,6 +103,12 @@ impl<PH: DNSResolverMessageHandler> DNSResolverMessageHandler for OMDomainResolv
 		}
 	}
 
+	fn handle_dnssec_error(&self, error: DNSSECError, context: DNSResolverContext) {
+		if let Some(proof_handler) = &self.proof_handler {
+			proof_handler.handle_dnssec_error(error, context);
+		}
+	}
+
 	fn handle_dnssec_query(
 		&self, q: DNSSECQuery, responder_opt: Option<Responder>,
 	) -> Option<(DNSResolverMessage, ResponseInstruction)> {
@@ -121,12 +127,26 @@ impl<PH: DNSResolverMessageHandler> DNSResolverMessageHandler for OMDomainResolv
 		}
 		let us = Arc::clone(&self.state);
 		runtime.spawn(async move {
-			if let Ok((proof, _ttl)) = build_txt_proof_async(us.resolver, &q.0).await {
-				let contents = DNSResolverMessage::DNSSECProof(DNSSECProof { name: q.0, proof });
-				let instructions = responder.respond().into_instructions();
-				us.pending_replies.lock().unwrap().push((contents, instructions));
-				us.pending_query_count.fetch_sub(1, Ordering::Relaxed);
-			}
+			let contents = match build_txt_proof_async(us.resolver, &q.0).await {
+				Ok((proof, _ttl)) => {
+					DNSResolverMessage::DNSSECProof(DNSSECProof { name: q.0, proof })
+				},
+				Err(e) => {
+					// We might get an Unauthenticated error if the DNS resolver does not support
+					// DNSSEC, so we only set `definitely_unresolvable` if we get an NXDOMAIN.
+					let definitely_unresolvable = matches!(
+						e.get_ref().and_then(|e| e.downcast_ref::<ProofBuildingError>()),
+						Some(ProofBuildingError::NoSuchName)
+					);
+					DNSResolverMessage::DNSSECError(DNSSECError {
+						name: q.0,
+						definitely_unresolvable,
+					})
+				},
+			};
+			let instructions = responder.respond().into_instructions();
+			us.pending_replies.lock().unwrap().push((contents, instructions));
+			us.pending_query_count.fetch_sub(1, Ordering::Relaxed);
 		});
 		None
 	}
@@ -147,31 +167,20 @@ mod test {
 	use super::*;
 
 	use bitcoin::secp256k1::{self, PublicKey, Secp256k1};
-	use bitcoin::Block;
 
 	use lightning::blinded_path::message::{
 		BlindedMessagePath, MessageContext, MessageForwardNode,
 	};
 	use lightning::blinded_path::NodeIdLookUp;
-	use lightning::events::{Event, PaymentPurpose};
-	use lightning::ln::channelmanager::{OptionalOfferPaymentParams, PaymentId};
-	use lightning::ln::functional_test_utils::*;
-	use lightning::ln::msgs::{
-		BaseMessageHandler, ChannelMessageHandler, Init, OnionMessageHandler,
-	};
-	use lightning::offers::offer::Offer;
+	use lightning::ln::channelmanager::PaymentId;
+	use lightning::ln::msgs::{BaseMessageHandler, Init, OnionMessageHandler};
 	use lightning::onion_message::dns_resolution::{HumanReadableName, OMNameResolver};
 	use lightning::onion_message::messenger::{
 		AOnionMessenger, Destination, MessageRouter, OnionMessagePath, OnionMessenger,
 	};
-	use lightning::routing::router::DEFAULT_PAYMENT_DUMMY_HOPS;
 	use lightning::sign::{KeysManager, NodeSigner, ReceiveAuthKey, Recipient};
 	use lightning::types::features::InitFeatures;
-	use lightning::types::payment::PaymentHash;
 	use lightning::util::logger::Logger;
-
-	use lightning::expect_payment_claimed;
-	use lightning_types::string::UntrustedString;
 
 	use std::sync::Mutex;
 	use std::time::{Duration, Instant, SystemTime};
@@ -222,6 +231,7 @@ mod test {
 
 	struct URIResolver {
 		resolved_uri: Mutex<Option<(HumanReadableName, PaymentId, String)>>,
+		resolved_error: Mutex<Option<(HumanReadableName, PaymentId, bool)>>,
 		resolver: OMNameResolver,
 		pending_messages: Mutex<Vec<(DNSResolverMessage, MessageSendInstructions)>>,
 	}
@@ -238,6 +248,15 @@ mod test {
 			let payment = proof.0.pop().unwrap();
 			let mut result = Some((payment.0, payment.1, proof.1));
 			core::mem::swap(&mut *self.resolved_uri.lock().unwrap(), &mut result);
+			assert!(result.is_none());
+		}
+		fn handle_dnssec_error(&self, msg: DNSSECError, context: DNSResolverContext) {
+			let definitely_unresolvable = msg.definitely_unresolvable;
+			let mut failed = self.resolver.handle_dnssec_error(msg, context);
+			assert_eq!(failed.len(), 1);
+			let (name, payment_id) = failed.pop().unwrap();
+			let mut result = Some((name, payment_id, definitely_unresolvable));
+			core::mem::swap(&mut *self.resolved_error.lock().unwrap(), &mut result);
 			assert!(result.is_none());
 		}
 		fn release_pending_messages(&self) -> Vec<(DNSResolverMessage, MessageSendInstructions)> {
@@ -275,8 +294,6 @@ mod test {
 
 	#[tokio::test]
 	async fn resolution_test() {
-		let secp_ctx = Secp256k1::new();
-
 		let (resolver_messenger, resolver_id) = create_resolver();
 
 		let resolver_dest = Destination::Node(resolver_id);
@@ -290,6 +307,7 @@ mod test {
 		let payer_id = payer_keys.get_node_id(Recipient::Node).unwrap();
 		let payer = Arc::new(URIResolver {
 			resolved_uri: Mutex::new(None),
+			resolved_error: Mutex::new(None),
 			resolver: OMNameResolver::new(now as u32, 1),
 			pending_messages: Mutex::new(Vec::new()),
 		});
@@ -309,25 +327,11 @@ mod test {
 		payer_messenger.peer_connected(resolver_id, &init_msg, true).unwrap();
 		resolver_messenger.get_om().peer_connected(payer_id, &init_msg, false).unwrap();
 
-		let (msg, context) =
-			payer.resolver.resolve_name(payment_id, name.clone(), &*payer_keys).unwrap();
-		let query_context = MessageContext::DNSResolver(context);
-		let receive_key = payer_keys.get_receive_auth_key();
-		let reply_path = BlindedMessagePath::one_hop(
-			payer_id,
-			receive_key,
-			query_context,
-			false,
-			&*payer_keys,
-			&secp_ctx,
-		);
-		payer.pending_messages.lock().unwrap().push((
-			DNSResolverMessage::DNSSECQuery(msg),
-			MessageSendInstructions::WithSpecifiedReplyPath {
-				destination: resolver_dest,
-				reply_path,
-			},
-		));
+		let messages = payer
+			.resolver
+			.initiate_resolution(payment_id, name.clone(), vec![resolver_dest], &*payer_keys)
+			.unwrap();
+		payer.pending_messages.lock().unwrap().extend(messages);
 
 		let query = payer_messenger.next_onion_message_for_peer(resolver_id).unwrap();
 		resolver_messenger.get_om().handle_onion_message(payer_id, &query);
@@ -349,25 +353,54 @@ mod test {
 		assert!(resolution.2[.."bitcoin:".len()].eq_ignore_ascii_case("bitcoin:"));
 	}
 
-	async fn pay_offer_flow<'a, 'b, 'c>(
-		nodes: &[Node<'a, 'b, 'c>], resolver_messenger: &impl AOnionMessenger,
-		resolver_id: PublicKey, payer_id: PublicKey, payee_id: PublicKey, offer: Offer,
-		name: HumanReadableName, payment_id: PaymentId, payer_note: Option<String>,
-		resolvers: Vec<Destination>,
-	) {
-		// Override contents to offer provided
-		let proof_override = &nodes[0].node.testing_dnssec_proof_offer_resolution_override;
-		proof_override.lock().unwrap().insert(name.clone(), offer);
-		let amt = 42_000;
-		let mut opts = OptionalOfferPaymentParams::default();
-		opts.payer_note = payer_note.clone();
-		#[allow(deprecated)]
-		nodes[0]
-			.node
-			.pay_for_offer_from_human_readable_name(name, amt, payment_id, opts, resolvers)
-			.unwrap();
+	#[tokio::test]
+	async fn resolution_failure_test() {
+		// Test that querying for a name which does not exist results in a `DNSSECError` with
+		// `definitely_unresolvable` set being returned (rather than a `DNSSECProof`).
 
-		let query = nodes[0].onion_messenger.next_onion_message_for_peer(resolver_id).unwrap();
+		let (resolver_messenger, resolver_id) = create_resolver();
+
+		let resolver_dest = Destination::Node(resolver_id);
+		let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs();
+
+		let payment_id = PaymentId([43; 32]);
+		// `mattcorallo.com` is DNSSEC-signed, so a name which does not exist under it will result in
+		// an authenticated NXDOMAIN, i.e. a definitely-unresolvable name.
+		let name =
+			HumanReadableName::from_encoded("nonexistent-user-ldk-test@mattcorallo.com").unwrap();
+
+		let payer_keys = Arc::new(KeysManager::new(&[3; 32], 42, 43, true));
+		let payer_logger = TestLogger { node: "payer" };
+		let payer_id = payer_keys.get_node_id(Recipient::Node).unwrap();
+		let payer = Arc::new(URIResolver {
+			resolved_uri: Mutex::new(None),
+			resolved_error: Mutex::new(None),
+			resolver: OMNameResolver::new(now as u32, 1),
+			pending_messages: Mutex::new(Vec::new()),
+		});
+		let payer_messenger = Arc::new(OnionMessenger::new(
+			Arc::clone(&payer_keys),
+			Arc::clone(&payer_keys),
+			payer_logger,
+			DummyNodeLookup {},
+			DirectlyConnectedRouter {},
+			IgnoringMessageHandler {},
+			IgnoringMessageHandler {},
+			Arc::clone(&payer),
+			IgnoringMessageHandler {},
+		));
+
+		let init_msg = get_om_init();
+		payer_messenger.peer_connected(resolver_id, &init_msg, true).unwrap();
+		resolver_messenger.get_om().peer_connected(payer_id, &init_msg, false).unwrap();
+
+		let messages = payer
+			.resolver
+			.initiate_resolution(payment_id, name.clone(), vec![resolver_dest], &*payer_keys)
+			.unwrap();
+		payer.pending_messages.lock().unwrap().extend(messages);
+
+		let query = payer_messenger.next_onion_message_for_peer(resolver_id).unwrap();
 		resolver_messenger.get_om().handle_onion_message(payer_id, &query);
 
 		assert!(resolver_messenger.get_om().next_onion_message_for_peer(payer_id).is_none());
@@ -380,121 +413,88 @@ mod test {
 			assert!(start.elapsed() < Duration::from_secs(10), "Resolution took too long");
 		};
 
-		nodes[0].onion_messenger.handle_onion_message(resolver_id, &response);
-
-		let invreq = nodes[0].onion_messenger.next_onion_message_for_peer(payee_id).unwrap();
-		nodes[1].onion_messenger.handle_onion_message(payer_id, &invreq);
-
-		let inv = nodes[1].onion_messenger.next_onion_message_for_peer(payer_id).unwrap();
-		nodes[0].onion_messenger.handle_onion_message(payee_id, &inv);
-
-		check_added_monitors(&nodes[0], 1);
-		let updates = get_htlc_update_msgs(&nodes[0], &payee_id);
-		nodes[1].node.handle_update_add_htlc(payer_id, &updates.update_add_htlcs[0]);
-		do_commitment_signed_dance(&nodes[1], &nodes[0], &updates.commitment_signed, false, false);
-
-		for _ in 0..DEFAULT_PAYMENT_DUMMY_HOPS {
-			assert!(nodes[1].node.needs_pending_htlc_processing());
-			nodes[1].node.process_pending_htlc_forwards();
-		}
-
-		expect_and_process_pending_htlcs(&nodes[1], false);
-
-		let claimable_events = nodes[1].node.get_and_clear_pending_events();
-		assert_eq!(claimable_events.len(), 1);
-		let our_payment_preimage;
-		if let Event::PaymentClaimable { purpose, amount_msat, .. } = &claimable_events[0] {
-			assert_eq!(*amount_msat, amt);
-			if let PaymentPurpose::Bolt12OfferPayment {
-				payment_preimage, payment_context, ..
-			} = purpose
-			{
-				our_payment_preimage = payment_preimage.unwrap();
-				nodes[1].node.claim_funds(our_payment_preimage);
-				let payment_hash: PaymentHash = our_payment_preimage.into();
-				expect_payment_claimed!(nodes[1], payment_hash, amt);
-				if let Some(note) = payer_note {
-					assert_eq!(
-						payment_context.invoice_request.payer_note_truncated,
-						Some(UntrustedString(note.into()))
-					);
-				} else {
-					assert_eq!(payment_context.invoice_request.payer_note_truncated, None);
-				}
-			} else {
-				panic!();
-			}
-		} else {
-			panic!();
-		}
-
-		check_added_monitors(&nodes[1], 1);
-		let mut updates = get_htlc_update_msgs(&nodes[1], &payer_id);
-		nodes[0].node.handle_update_fulfill_htlc(payee_id, updates.update_fulfill_htlcs.remove(0));
-		do_commitment_signed_dance(&nodes[0], &nodes[1], &updates.commitment_signed, false, false);
-
-		expect_payment_sent(&nodes[0], our_payment_preimage, None, true, true);
+		payer_messenger.handle_onion_message(resolver_id, &response);
+		let (failed_name, failed_payment_id, definitely_unresolvable) =
+			payer.resolved_error.lock().unwrap().take().unwrap();
+		assert_eq!(failed_name, name);
+		assert_eq!(failed_payment_id, payment_id);
+		assert!(definitely_unresolvable);
+		assert!(payer.resolved_uri.lock().unwrap().is_none());
 	}
 
 	#[tokio::test]
-	async fn end_to_end_test() {
-		let chanmon_cfgs = create_chanmon_cfgs(2);
-		let node_cfgs = create_node_cfgs_with_node_id_message_router(2, &chanmon_cfgs);
-		let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
-		let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	async fn failed_query_does_not_leak_pending_counter() {
+		use std::sync::atomic::Ordering;
 
-		create_announced_chan_between_nodes(&nodes, 0, 1);
+		// Resolver points at a port that should refuse TCP, so build_txt_proof_async
+		// returns Err quickly.
+		let resolver_keys = Arc::new(KeysManager::new(&[99; 32], 42, 43, true));
+		let resolver_logger = TestLogger { node: "resolver" };
+		let resolver =
+			Arc::new(OMDomainResolver::<IgnoringMessageHandler>::ignoring_incoming_proofs(
+				"127.0.0.1:1".parse().unwrap(),
+			));
+		let resolver_state = Arc::clone(&resolver.state);
+		let resolver_messenger = OnionMessenger::new(
+			Arc::clone(&resolver_keys),
+			Arc::clone(&resolver_keys),
+			resolver_logger,
+			DummyNodeLookup {},
+			DirectlyConnectedRouter {},
+			IgnoringMessageHandler {},
+			IgnoringMessageHandler {},
+			Arc::clone(&resolver),
+			IgnoringMessageHandler {},
+		);
+		let resolver_id = resolver_keys.get_node_id(Recipient::Node).unwrap();
 
-		// The DNSSEC validation will only work with the current time, so set the time on the
-		// resolver.
+		let resolver_dest = Destination::Node(resolver_id);
 		let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs();
-		let block = Block {
-			header: create_dummy_header(nodes[0].best_block_hash(), now as u32),
-			txdata: Vec::new(),
-		};
-		connect_block(&nodes[0], &block);
-		connect_block(&nodes[1], &block);
 
-		let payer_id = nodes[0].node.get_our_node_id();
-		let payee_id = nodes[1].node.get_our_node_id();
-
-		let (resolver_messenger, resolver_id) = create_resolver();
-		let init_msg = get_om_init();
-		nodes[0].onion_messenger.peer_connected(resolver_id, &init_msg, true).unwrap();
-		resolver_messenger.get_om().peer_connected(payer_id, &init_msg, false).unwrap();
-
+		let payment_id = PaymentId([42; 32]);
 		let name = HumanReadableName::from_encoded("matt@mattcorallo.com").unwrap();
 
-		let bs_offer = nodes[1].node.create_offer_builder().unwrap().build().unwrap();
-		let resolvers = vec![Destination::Node(resolver_id)];
+		let payer_keys = Arc::new(KeysManager::new(&[2; 32], 42, 43, true));
+		let payer_logger = TestLogger { node: "payer" };
+		let payer_id = payer_keys.get_node_id(Recipient::Node).unwrap();
+		let payer = Arc::new(URIResolver {
+			resolved_uri: Mutex::new(None),
+			resolved_error: Mutex::new(None),
+			resolver: OMNameResolver::new(now as u32, 1),
+			pending_messages: Mutex::new(Vec::new()),
+		});
+		let payer_messenger = Arc::new(OnionMessenger::new(
+			Arc::clone(&payer_keys),
+			Arc::clone(&payer_keys),
+			payer_logger,
+			DummyNodeLookup {},
+			DirectlyConnectedRouter {},
+			IgnoringMessageHandler {},
+			IgnoringMessageHandler {},
+			Arc::clone(&payer),
+			IgnoringMessageHandler {},
+		));
 
-		pay_offer_flow(
-			&nodes,
-			&resolver_messenger,
-			resolver_id,
-			payer_id,
-			payee_id,
-			bs_offer.clone(),
-			name.clone(),
-			PaymentId([42; 32]),
-			None,
-			resolvers.clone(),
-		)
-		.await;
+		let init_msg = get_om_init();
+		payer_messenger.peer_connected(resolver_id, &init_msg, true).unwrap();
+		resolver_messenger.peer_connected(payer_id, &init_msg, false).unwrap();
 
-		// Pay offer with payer_note
-		pay_offer_flow(
-			&nodes,
-			&resolver_messenger,
-			resolver_id,
-			payer_id,
-			payee_id,
-			bs_offer,
-			name,
-			PaymentId([21; 32]),
-			Some("foo".into()),
-			resolvers,
-		)
-		.await;
+		let messages = payer
+			.resolver
+			.initiate_resolution(payment_id, name.clone(), vec![resolver_dest], &*payer_keys)
+			.unwrap();
+		payer.pending_messages.lock().unwrap().extend(messages);
+
+		let query = payer_messenger.next_onion_message_for_peer(resolver_id).unwrap();
+		resolver_messenger.handle_onion_message(payer_id, &query);
+
+		let start = Instant::now();
+		while resolver_state.pending_query_count.load(Ordering::Relaxed) != 0 {
+			tokio::time::sleep(Duration::from_millis(50)).await;
+			assert!(
+				start.elapsed() < Duration::from_secs(10),
+				"pending_query_count not decremented after failed proof: counter leaks"
+			);
+		}
 	}
 }

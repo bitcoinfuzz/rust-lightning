@@ -7,9 +7,11 @@
 // You may not use this file except in accordance with one or both of these
 // licenses.
 
+use alloc::collections::BTreeMap;
+
 use crate::blinded_path::message::MessageContext;
 use crate::blinded_path::message::{BlindedMessagePath, MessageForwardNode};
-use crate::blinded_path::payment::{BlindedPaymentPath, ReceiveTlvs};
+use crate::blinded_path::payment::{BlindedPaymentPath, PaymentContext, ReceiveTlvs};
 use crate::chain;
 use crate::chain::chaininterface;
 #[cfg(any(test, feature = "_externalize_tests"))]
@@ -20,9 +22,8 @@ use crate::chain::channelmonitor::{
 	ChannelMonitor, ChannelMonitorUpdate, ChannelMonitorUpdateStep, MonitorEvent,
 };
 use crate::chain::transaction::OutPoint;
+use crate::chain::BlockLocator;
 use crate::chain::WatchedOutput;
-use crate::events::bump_transaction::sync::WalletSourceSync;
-use crate::events::bump_transaction::Utxo;
 #[cfg(any(test, feature = "_externalize_tests"))]
 use crate::ln::chan_utils::CommitmentTransaction;
 use crate::ln::channel_state::ChannelDetails;
@@ -50,7 +51,6 @@ use crate::sign::{self, ReceiveAuthKey};
 use crate::sign::{ChannelSigner, PeerStorageKey};
 use crate::sync::RwLock;
 use crate::types::features::{ChannelFeatures, InitFeatures, NodeFeatures};
-use crate::util::async_poll::MaybeSend;
 use crate::util::config::UserConfig;
 use crate::util::dyn_signer::{
 	DynKeysInterface, DynKeysInterfaceTrait, DynPhantomKeysInterface, DynSigner,
@@ -58,16 +58,18 @@ use crate::util::dyn_signer::{
 use crate::util::logger::{Logger, Record};
 #[cfg(feature = "std")]
 use crate::util::mut_global::MutGlobal;
+use crate::util::native_async::MaybeSend;
 use crate::util::persist::{KVStore, KVStoreSync, MonitorName};
 use crate::util::ser::{Readable, ReadableArgs, Writeable, Writer};
 use crate::util::test_channel_signer::{EnforcementState, TestChannelSigner};
 use crate::util::wakers::Notifier;
+use crate::util::wallet_utils::{ConfirmedUtxo, Utxo, WalletSourceSync};
 
 use bitcoin::amount::Amount;
 use bitcoin::block::Block;
 use bitcoin::constants::genesis_block;
 use bitcoin::constants::ChainHash;
-use bitcoin::hash_types::{BlockHash, Txid};
+use bitcoin::hash_types::Txid;
 use bitcoin::hashes::{hex::FromHex, Hash};
 use bitcoin::network::Network;
 use bitcoin::script::{Builder, Script, ScriptBuf};
@@ -178,6 +180,7 @@ pub struct TestRouter<'a> {
 	pub network_graph: Arc<NetworkGraph<&'a TestLogger>>,
 	pub next_routes: Mutex<VecDeque<(RouteParameters, Option<Result<Route, &'static str>>)>>,
 	pub next_blinded_payment_paths: Mutex<Vec<BlindedPaymentPath>>,
+	pub next_payment_context_metadata: Mutex<Option<BTreeMap<u64, Vec<u8>>>>,
 	pub scorer: &'a RwLock<TestScorer>,
 }
 
@@ -189,6 +192,7 @@ impl<'a> TestRouter<'a> {
 		let entropy_source = Arc::new(RandomBytes::new([42; 32]));
 		let next_routes = Mutex::new(VecDeque::new());
 		let next_blinded_payment_paths = Mutex::new(Vec::new());
+		let next_payment_context_metadata = Mutex::new(None);
 		Self {
 			router: DefaultRouter::new(
 				Arc::clone(&network_graph),
@@ -200,8 +204,13 @@ impl<'a> TestRouter<'a> {
 			network_graph,
 			next_routes,
 			next_blinded_payment_paths,
+			next_payment_context_metadata,
 			scorer,
 		}
+	}
+
+	pub fn set_next_payment_context_metadata(&self, metadata: BTreeMap<u64, Vec<u8>>) {
+		*self.next_payment_context_metadata.lock().unwrap() = Some(metadata);
 	}
 
 	pub fn expect_find_route(&self, query: RouteParameters, result: Result<Route, &'static str>) {
@@ -231,7 +240,7 @@ impl<'a> Router for TestRouter<'a> {
 			assert_eq!(find_route_query, *params);
 			if let Some(res) = find_route_res {
 				if let Ok(ref route) = res {
-					assert_eq!(route.route_params, Some(find_route_query));
+					assert_eq!(route.route_params, find_route_query);
 					let scorer = self.scorer.read().unwrap();
 					let scorer = ScorerAccountingForInFlightHtlcs::new(scorer, &inflight_htlcs);
 					for path in &route.paths {
@@ -319,9 +328,16 @@ impl<'a> Router for TestRouter<'a> {
 
 	fn create_blinded_payment_paths<T: secp256k1::Signing + secp256k1::Verification>(
 		&self, recipient: PublicKey, local_node_receive_key: ReceiveAuthKey,
-		first_hops: Vec<ChannelDetails>, tlvs: ReceiveTlvs, amount_msats: Option<u64>,
+		first_hops: Vec<ChannelDetails>, mut tlvs: ReceiveTlvs, amount_msats: Option<u64>,
 		secp_ctx: &Secp256k1<T>,
 	) -> Result<Vec<BlindedPaymentPath>, ()> {
+		if let Some(metadata) = self.next_payment_context_metadata.lock().unwrap().take() {
+			match &mut tlvs.payment_context {
+				PaymentContext::Bolt12Offer(ctx) => ctx.payment_metadata = Some(metadata),
+				PaymentContext::AsyncBolt12Offer(ctx) => ctx.payment_metadata = Some(metadata),
+				PaymentContext::Bolt12Refund(ctx) => ctx.payment_metadata = Some(metadata),
+			}
+		}
 		let mut expected_paths = self.next_blinded_payment_paths.lock().unwrap();
 		if expected_paths.is_empty() {
 			self.router.create_blinded_payment_paths(
@@ -458,8 +474,6 @@ impl EntropySource for OnlyReadsKeysInterface {
 
 impl SignerProvider for OnlyReadsKeysInterface {
 	type EcdsaSigner = TestChannelSigner;
-	#[cfg(taproot)]
-	type TaprootSigner = TestChannelSigner;
 
 	fn generate_channel_keys_id(&self, _inbound: bool, _user_channel_id: u128) -> [u8; 32] {
 		unreachable!();
@@ -509,6 +523,7 @@ pub struct TestChainMonitor<'a> {
 		&'a TestKeysInterface,
 	>,
 	pub keys_manager: &'a TestKeysInterface,
+	pub logger: &'a TestLogger,
 	/// If this is set to Some(), the next update_channel call (not watch_channel) must be a
 	/// ChannelForceClosed event for the given channel_id with should_broadcast set to the given
 	/// boolean.
@@ -518,12 +533,48 @@ pub struct TestChainMonitor<'a> {
 	pub expect_monitor_round_trip_fail: Mutex<Option<ChannelId>>,
 	#[cfg(feature = "std")]
 	pub write_blocker: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+	/// When set to `true`, `release_pending_monitor_events` will not auto-flush pending
+	/// deferred operations. This allows tests to control exactly when queued monitor updates
+	/// are applied to the in-memory monitor.
+	pub pause_flush: AtomicBool,
 }
 impl<'a> TestChainMonitor<'a> {
 	pub fn new(
 		chain_source: Option<&'a TestChainSource>, broadcaster: &'a dyn SyncBroadcaster,
 		logger: &'a TestLogger, fee_estimator: &'a TestFeeEstimator,
 		persister: &'a dyn SyncPersist, keys_manager: &'a TestKeysInterface,
+	) -> Self {
+		Self::with_deferred(
+			chain_source,
+			broadcaster,
+			logger,
+			fee_estimator,
+			persister,
+			keys_manager,
+			false,
+		)
+	}
+
+	pub fn new_deferred(
+		chain_source: Option<&'a TestChainSource>, broadcaster: &'a dyn SyncBroadcaster,
+		logger: &'a TestLogger, fee_estimator: &'a TestFeeEstimator,
+		persister: &'a dyn SyncPersist, keys_manager: &'a TestKeysInterface,
+	) -> Self {
+		Self::with_deferred(
+			chain_source,
+			broadcaster,
+			logger,
+			fee_estimator,
+			persister,
+			keys_manager,
+			true,
+		)
+	}
+
+	fn with_deferred(
+		chain_source: Option<&'a TestChainSource>, broadcaster: &'a dyn SyncBroadcaster,
+		logger: &'a TestLogger, fee_estimator: &'a TestFeeEstimator,
+		persister: &'a dyn SyncPersist, keys_manager: &'a TestKeysInterface, deferred: bool,
 	) -> Self {
 		Self {
 			added_monitors: Mutex::new(Vec::new()),
@@ -537,13 +588,20 @@ impl<'a> TestChainMonitor<'a> {
 				persister,
 				keys_manager,
 				keys_manager.get_peer_storage_key(),
+				deferred,
 			),
 			keys_manager,
+			logger,
 			expect_channel_force_closed: Mutex::new(None),
 			expect_monitor_round_trip_fail: Mutex::new(None),
 			#[cfg(feature = "std")]
 			write_blocker: Mutex::new(None),
+			pause_flush: AtomicBool::new(false),
 		}
+	}
+
+	pub fn pending_operation_count(&self) -> usize {
+		self.chain_monitor.pending_operation_count()
 	}
 
 	pub fn complete_sole_pending_chan_update(&self, channel_id: &ChannelId) {
@@ -564,7 +622,7 @@ impl<'a> TestChainMonitor<'a> {
 		// underlying `ChainMonitor`.
 		let mut w = TestVecWriter(Vec::new());
 		monitor.write(&mut w).unwrap();
-		let new_monitor = <(BlockHash, ChannelMonitor<TestChannelSigner>)>::read(
+		let new_monitor = <(BlockLocator, ChannelMonitor<TestChannelSigner>)>::read(
 			&mut io::Cursor::new(&w.0),
 			(self.keys_manager, self.keys_manager),
 		)
@@ -601,7 +659,7 @@ impl<'a> chain::Watch<TestChannelSigner> for TestChainMonitor<'a> {
 		// monitor to a serialized copy and get he same one back.
 		let mut w = TestVecWriter(Vec::new());
 		monitor.write(&mut w).unwrap();
-		let new_monitor = <(BlockHash, ChannelMonitor<TestChannelSigner>)>::read(
+		let new_monitor = <(BlockLocator, ChannelMonitor<TestChannelSigner>)>::read(
 			&mut io::Cursor::new(&w.0),
 			(self.keys_manager, self.keys_manager),
 		)
@@ -657,18 +715,24 @@ impl<'a> chain::Watch<TestChannelSigner> for TestChainMonitor<'a> {
 		let monitor = self.chain_monitor.get_monitor(channel_id).unwrap();
 		w.0.clear();
 		monitor.write(&mut w).unwrap();
-		let new_monitor = <(BlockHash, ChannelMonitor<TestChannelSigner>)>::read(
+		let new_monitor = <(BlockLocator, ChannelMonitor<TestChannelSigner>)>::read(
 			&mut io::Cursor::new(&w.0),
 			(self.keys_manager, self.keys_manager),
 		)
 		.unwrap()
 		.1;
+		// failed_back_htlc_ids is an in-memory-only dedup guard that is intentionally not
+		// serialized. Copy it to the deserialized monitor for the comparison, then clear
+		// it so it doesn't leak into the rest of the test.
+		let failed_back = monitor.inner.lock().unwrap().failed_back_htlc_ids.clone();
+		new_monitor.inner.lock().unwrap().failed_back_htlc_ids = failed_back;
 		if let Some(chan_id) = self.expect_monitor_round_trip_fail.lock().unwrap().take() {
 			assert_eq!(chan_id, channel_id);
 			assert!(new_monitor != *monitor);
 		} else {
 			assert!(new_monitor == *monitor);
 		}
+		new_monitor.inner.lock().unwrap().failed_back_htlc_ids.clear();
 		self.added_monitors.lock().unwrap().push((channel_id, new_monitor));
 		update_res
 	}
@@ -676,6 +740,14 @@ impl<'a> chain::Watch<TestChannelSigner> for TestChainMonitor<'a> {
 	fn release_pending_monitor_events(
 		&self,
 	) -> Vec<(OutPoint, ChannelId, Vec<MonitorEvent>, PublicKey)> {
+		// Auto-flush pending operations so that the ChannelManager can pick up monitor
+		// completion events. When not in deferred mode the queue is empty so this only
+		// costs a lock acquisition. It ensures standard test helpers (route_payment, etc.)
+		// work with deferred chain monitors.
+		if !self.pause_flush.load(Ordering::Acquire) {
+			let count = self.chain_monitor.pending_operation_count();
+			self.chain_monitor.flush(count, &self.logger);
+		}
 		return self.chain_monitor.release_pending_monitor_events();
 	}
 }
@@ -835,6 +907,8 @@ pub struct TestPersister {
 	/// The queue of update statuses we'll return. If none are queued, ::Completed will always be
 	/// returned.
 	pub update_rets: Mutex<VecDeque<chain::ChannelMonitorUpdateStatus>>,
+	/// When we get a persist_new_channel call, we push the monitor name here.
+	pub new_channel_persistences: Mutex<Vec<MonitorName>>,
 	/// When we get an update_persisted_channel call *with* a ChannelMonitorUpdate, we insert the
 	/// [`ChannelMonitor::get_latest_update_id`] here.
 	pub offchain_monitor_updates: Mutex<HashMap<MonitorName, HashSet<u64>>>,
@@ -845,9 +919,15 @@ pub struct TestPersister {
 impl TestPersister {
 	pub fn new() -> Self {
 		let update_rets = Mutex::new(VecDeque::new());
+		let new_channel_persistences = Mutex::new(Vec::new());
 		let offchain_monitor_updates = Mutex::new(new_hash_map());
 		let chain_sync_monitor_persistences = Mutex::new(VecDeque::new());
-		Self { update_rets, offchain_monitor_updates, chain_sync_monitor_persistences }
+		Self {
+			update_rets,
+			new_channel_persistences,
+			offchain_monitor_updates,
+			chain_sync_monitor_persistences,
+		}
 	}
 
 	/// Queue an update status to return.
@@ -857,8 +937,9 @@ impl TestPersister {
 }
 impl<Signer: sign::ecdsa::EcdsaChannelSigner> Persist<Signer> for TestPersister {
 	fn persist_new_channel(
-		&self, _monitor_name: MonitorName, _data: &ChannelMonitor<Signer>,
+		&self, monitor_name: MonitorName, _data: &ChannelMonitor<Signer>,
 	) -> chain::ChannelMonitorUpdateStatus {
+		self.new_channel_persistences.lock().unwrap().push(monitor_name);
 		if let Some(update_ret) = self.update_rets.lock().unwrap().pop_front() {
 			return update_ret;
 		}
@@ -1801,7 +1882,7 @@ impl TestNodeSigner {
 
 impl NodeSigner for TestNodeSigner {
 	fn get_expanded_key(&self) -> ExpandedKey {
-		unreachable!()
+		ExpandedKey::new([42; 32])
 	}
 
 	fn get_peer_storage_key(&self) -> PeerStorageKey {
@@ -1927,8 +2008,6 @@ impl NodeSigner for TestKeysInterface {
 
 impl SignerProvider for TestKeysInterface {
 	type EcdsaSigner = TestChannelSigner;
-	#[cfg(taproot)]
-	type TaprootSigner = TestChannelSigner;
 
 	fn generate_channel_keys_id(&self, inbound: bool, user_channel_id: u128) -> [u8; 32] {
 		let mut override_keys = self.override_next_keys_id.lock().unwrap();
@@ -1983,6 +2062,7 @@ pub trait TestSignerFactory: Send + Sync {
 	/// Make a dynamic signer
 	fn make_signer(
 		&self, seed: &[u8; 32], now: Duration, v2_remote_key_derivation: bool,
+		phantom_seed: Option<&[u8; 32]>,
 	) -> Box<dyn DynKeysInterfaceTrait<EcdsaSigner = DynSigner>>;
 }
 
@@ -1992,12 +2072,13 @@ struct DefaultSignerFactory();
 impl TestSignerFactory for DefaultSignerFactory {
 	fn make_signer(
 		&self, seed: &[u8; 32], now: Duration, v2_remote_key_derivation: bool,
+		phantom_seed: Option<&[u8; 32]>,
 	) -> Box<dyn DynKeysInterfaceTrait<EcdsaSigner = DynSigner>> {
 		let phantom = sign::PhantomKeysManager::new(
 			seed,
 			now.as_secs(),
 			now.subsec_nanos(),
-			seed,
+			if let Some(provided_seed) = phantom_seed { provided_seed } else { seed },
 			v2_remote_key_derivation,
 		);
 		let dphantom = DynPhantomKeysInterface::new(phantom);
@@ -2029,7 +2110,7 @@ impl TestKeysInterface {
 		let factory = DefaultSignerFactory();
 
 		let now = Duration::from_secs(genesis_block(network).header.time as u64);
-		let backing = factory.make_signer(seed, now, true);
+		let backing = factory.make_signer(seed, now, true, None);
 		Self::build(backing)
 	}
 
@@ -2041,7 +2122,21 @@ impl TestKeysInterface {
 		let factory = DefaultSignerFactory();
 
 		let now = Duration::from_secs(genesis_block(network).header.time as u64);
-		let backing = factory.make_signer(seed, now, false);
+		let backing = factory.make_signer(seed, now, false, None);
+		Self::build(backing)
+	}
+
+	pub fn with_settings(
+		seed: &[u8; 32], network: Network, v1_derivation: bool, phantom_seed: Option<&[u8; 32]>,
+	) -> Self {
+		#[cfg(feature = "std")]
+		let factory = SIGNER_FACTORY.get();
+
+		#[cfg(not(feature = "std"))]
+		let factory = DefaultSignerFactory();
+
+		let now = Duration::from_secs(genesis_block(network).header.time as u64);
+		let backing = factory.make_signer(seed, now, !v1_derivation, phantom_seed);
 		Self::build(backing)
 	}
 
@@ -2127,6 +2222,10 @@ impl TestChainSource {
 	pub fn remove_watched_txn_and_outputs(&self, outpoint: OutPoint, script_pubkey: ScriptBuf) {
 		self.watched_outputs.lock().unwrap().remove(&(outpoint, script_pubkey.clone()));
 		self.watched_txn.lock().unwrap().remove(&(outpoint.txid, script_pubkey));
+	}
+	pub fn remove_watched_by_txid(&self, txid: Txid) {
+		self.watched_outputs.lock().unwrap().retain(|(op, _)| op.txid != txid);
+		self.watched_txn.lock().unwrap().retain(|(tid, _)| *tid != txid);
 	}
 }
 
@@ -2240,7 +2339,7 @@ impl Drop for TestScorer {
 
 pub struct TestWalletSource {
 	secret_key: SecretKey,
-	utxos: Mutex<Vec<Utxo>>,
+	utxos: Mutex<Vec<ConfirmedUtxo>>,
 	secp: Secp256k1<bitcoin::secp256k1::All>,
 }
 
@@ -2249,21 +2348,13 @@ impl TestWalletSource {
 		Self { secret_key, utxos: Mutex::new(Vec::new()), secp: Secp256k1::new() }
 	}
 
-	pub fn add_utxo(&self, outpoint: bitcoin::OutPoint, value: Amount) -> TxOut {
-		let public_key = bitcoin::PublicKey::new(self.secret_key.public_key(&self.secp));
-		let utxo = Utxo::new_v0_p2wpkh(outpoint, value, &public_key.wpubkey_hash().unwrap());
-		self.utxos.lock().unwrap().push(utxo.clone());
-		utxo.output
-	}
-
-	pub fn add_custom_utxo(&self, utxo: Utxo) -> TxOut {
-		let output = utxo.output.clone();
+	pub fn add_utxo(&self, prevtx: Transaction, vout: u32) {
+		let utxo = ConfirmedUtxo::new_p2wpkh(prevtx, vout).unwrap();
 		self.utxos.lock().unwrap().push(utxo);
-		output
 	}
 
 	pub fn remove_utxo(&self, outpoint: bitcoin::OutPoint) {
-		self.utxos.lock().unwrap().retain(|utxo| utxo.outpoint != outpoint);
+		self.utxos.lock().unwrap().retain(|utxo| utxo.outpoint() != outpoint);
 	}
 
 	pub fn clear_utxos(&self) {
@@ -2276,12 +2367,12 @@ impl TestWalletSource {
 		let utxos = self.utxos.lock().unwrap();
 		for i in 0..tx.input.len() {
 			if let Some(utxo) =
-				utxos.iter().find(|utxo| utxo.outpoint == tx.input[i].previous_output)
+				utxos.iter().find(|utxo| utxo.outpoint() == tx.input[i].previous_output)
 			{
 				let sighash = SighashCache::new(&tx).p2wpkh_signature_hash(
 					i,
-					&utxo.output.script_pubkey,
-					utxo.output.value,
+					&utxo.output().script_pubkey,
+					utxo.output().value,
 					EcdsaSighashType::All,
 				)?;
 				#[cfg(not(feature = "grind_signatures"))]
@@ -2306,7 +2397,17 @@ impl TestWalletSource {
 
 impl WalletSourceSync for TestWalletSource {
 	fn list_confirmed_utxos(&self) -> Result<Vec<Utxo>, ()> {
-		Ok(self.utxos.lock().unwrap().clone())
+		let utxos = self.utxos.lock().unwrap();
+		Ok(utxos.iter().map(|ConfirmedUtxo { utxo, .. }| utxo.clone()).collect())
+	}
+
+	fn get_prevtx(&self, outpoint: bitcoin::OutPoint) -> Result<Transaction, ()> {
+		let utxos = self.utxos.lock().unwrap();
+		utxos
+			.iter()
+			.find(|confirmed_utxo| confirmed_utxo.utxo.outpoint == outpoint)
+			.map(|ConfirmedUtxo { prevtx, .. }| prevtx.clone())
+			.ok_or(())
 	}
 
 	fn get_change_script(&self) -> Result<ScriptBuf, ()> {

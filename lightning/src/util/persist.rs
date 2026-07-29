@@ -14,9 +14,10 @@
 use alloc::sync::Arc;
 
 use bitcoin::hashes::hex::FromHex;
-use bitcoin::{BlockHash, Txid};
+use bitcoin::Txid;
 
 use core::convert::Infallible;
+use core::fmt;
 use core::future::Future;
 use core::mem;
 use core::ops::Deref;
@@ -32,14 +33,15 @@ use crate::chain::chaininterface::{BroadcasterInterface, FeeEstimator};
 use crate::chain::chainmonitor::Persist;
 use crate::chain::channelmonitor::{ChannelMonitor, ChannelMonitorUpdate};
 use crate::chain::transaction::OutPoint;
+use crate::chain::BlockLocator;
 use crate::ln::types::ChannelId;
 use crate::sign::{ecdsa::EcdsaChannelSigner, EntropySource, SignerProvider};
 use crate::sync::Mutex;
 use crate::util::async_poll::{
-	dummy_waker, MaybeSend, MaybeSync, MultiResultFuturePoller, ResultFuture, TwoFutureJoiner,
+	dummy_waker, MultiResultFuturePoller, ResultFuture, TwoFutureJoiner,
 };
 use crate::util::logger::Logger;
-use crate::util::native_async::FutureSpawner;
+use crate::util::native_async::{FutureSpawner, MaybeSend, MaybeSync};
 use crate::util::ser::{Readable, ReadableArgs, Writeable};
 use crate::util::wakers::Notifier;
 
@@ -367,9 +369,194 @@ where
 	}
 }
 
-/// Provides additional interface methods that are required for [`KVStore`]-to-[`KVStore`]
+/// An opaque token used for paginated listing operations.
+///
+/// This token should be treated as an opaque value by callers. Pass the token returned from
+/// one `list_paginated` call to the next call to continue pagination. The internal format
+/// is implementation-defined and may change between versions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageToken(String);
+
+impl PageToken {
+	/// Creates a new `PageToken` from the given string.
+	pub fn new(token: String) -> Self {
+		PageToken(token)
+	}
+
+	/// Returns the inner string representation of the `PageToken`.
+	pub fn as_str(&self) -> &str {
+		&self.0
+	}
+}
+
+impl fmt::Display for PageToken {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		self.0.fmt(f)
+	}
+}
+
+/// Represents the response from a paginated `list` operation.
+///
+/// Contains the list of keys and a token for retrieving the next page of results.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaginatedListResponse {
+	/// A vector of keys, ordered from most recently created to least recently created.
+	pub keys: Vec<String>,
+
+	/// A token that can be passed to the next call to continue pagination.
+	///
+	/// Is `None` if there are no more pages to retrieve.
+	pub next_page_token: Option<PageToken>,
+}
+
+/// Extends [`KVStoreSync`] with paginated key listing in reverse creation order.
+///
+/// While [`KVStoreSync::list`] returns all keys at once in arbitrary order, this trait adds a
+/// [`list_paginated`] method that returns keys in pages ordered from newest to oldest. This is
+/// useful when a namespace may contain a large number of keys that would be expensive to retrieve
+/// in a single call.
+///
+/// Namespace and key requirements are inherited from [`KVStoreSync`].
+///
+/// For an asynchronous version of this trait, see [`PaginatedKVStore`].
+///
+/// [`list_paginated`]: Self::list_paginated
+pub trait PaginatedKVStoreSync: KVStoreSync {
+	/// Returns a paginated list of keys that are stored under the given `secondary_namespace` in
+	/// `primary_namespace`, ordered from most recently created to least recently created.
+	///
+	/// Implementations must return keys in reverse creation order (newest first). How creation
+	/// order is tracked is implementation-defined (e.g., storing creation timestamps, using an
+	/// incrementing ID, or another mechanism). Creation order (not last-updated order) is used
+	/// to prevent race conditions during pagination: if keys were ordered by update time, a key
+	/// updated mid-pagination could shift position, causing it to be skipped or returned twice
+	/// across pages.
+	///
+	/// If `page_token` is provided, listing continues from where the previous page left off.
+	/// If `None`, listing starts from the most recently created entry. The `next_page_token`
+	/// in the returned [`PaginatedListResponse`] can be passed to subsequent calls to fetch
+	/// the next page.
+	///
+	/// Implementations must generate a [`PageToken`] that encodes enough information to resume
+	/// listing from the correct position. Tokens must remain valid across  multiple calls within
+	/// a reasonable timeframe. If the entry referenced by a token has been  deleted,
+	/// implementations should resume from the next valid position rather than failing.
+	/// Tokens are scoped to a specific `(primary_namespace, secondary_namespace)` pair and should
+	/// not be used across different namespace pairs.
+	///
+	/// Returns an empty list if `primary_namespace` or `secondary_namespace` is unknown or if
+	/// there are no more keys to return.
+	fn list_paginated(
+		&self, primary_namespace: &str, secondary_namespace: &str, page_token: Option<PageToken>,
+	) -> Result<PaginatedListResponse, io::Error>;
+}
+
+/// A wrapper around a [`PaginatedKVStoreSync`] that implements the [`PaginatedKVStore`] trait.
+/// It is not necessary to use this type directly.
+#[derive(Clone)]
+pub struct PaginatedKVStoreSyncWrapper<K: Deref>(pub K)
+where
+	K::Target: PaginatedKVStoreSync;
+
+/// This is not exported to bindings users as async is only supported in Rust.
+impl<K: Deref> KVStore for PaginatedKVStoreSyncWrapper<K>
+where
+	K::Target: PaginatedKVStoreSync,
+{
+	fn read(
+		&self, primary_namespace: &str, secondary_namespace: &str, key: &str,
+	) -> impl Future<Output = Result<Vec<u8>, io::Error>> + 'static + MaybeSend {
+		let res = self.0.read(primary_namespace, secondary_namespace, key);
+
+		async move { res }
+	}
+
+	fn write(
+		&self, primary_namespace: &str, secondary_namespace: &str, key: &str, buf: Vec<u8>,
+	) -> impl Future<Output = Result<(), io::Error>> + 'static + MaybeSend {
+		let res = self.0.write(primary_namespace, secondary_namespace, key, buf);
+
+		async move { res }
+	}
+
+	fn remove(
+		&self, primary_namespace: &str, secondary_namespace: &str, key: &str, lazy: bool,
+	) -> impl Future<Output = Result<(), io::Error>> + 'static + MaybeSend {
+		let res = self.0.remove(primary_namespace, secondary_namespace, key, lazy);
+
+		async move { res }
+	}
+
+	fn list(
+		&self, primary_namespace: &str, secondary_namespace: &str,
+	) -> impl Future<Output = Result<Vec<String>, io::Error>> + 'static + MaybeSend {
+		let res = self.0.list(primary_namespace, secondary_namespace);
+
+		async move { res }
+	}
+}
+
+/// This is not exported to bindings users as async is only supported in Rust.
+impl<K: Deref> PaginatedKVStore for PaginatedKVStoreSyncWrapper<K>
+where
+	K::Target: PaginatedKVStoreSync,
+{
+	fn list_paginated(
+		&self, primary_namespace: &str, secondary_namespace: &str, page_token: Option<PageToken>,
+	) -> impl Future<Output = Result<PaginatedListResponse, io::Error>> + 'static + MaybeSend {
+		let res = self.0.list_paginated(primary_namespace, secondary_namespace, page_token);
+
+		async move { res }
+	}
+}
+
+/// Extends [`KVStore`] with paginated key listing in reverse creation order.
+///
+/// While [`KVStore::list`] returns all keys at once in arbitrary order, this trait adds a
+/// [`list_paginated`] method that returns keys in pages ordered from newest to oldest. This is
+/// useful when a namespace may contain a large number of keys that would be expensive to retrieve
+/// in a single call.
+///
+/// Namespace and key requirements are inherited from [`KVStore`].
+///
+/// For a synchronous version of this trait, see [`PaginatedKVStoreSync`].
+///
+/// [`list_paginated`]: Self::list_paginated
+///
+/// This is not exported to bindings users as async is only supported in Rust.
+pub trait PaginatedKVStore: KVStore {
+	/// Returns a paginated list of keys that are stored under the given `secondary_namespace` in
+	/// `primary_namespace`, ordered from most recently created to least recently created.
+	///
+	/// Implementations must return keys in reverse creation order (newest first). How creation
+	/// order is tracked is implementation-defined (e.g., storing creation timestamps, using an
+	/// incrementing ID, or another mechanism). Creation order (not last-updated order) is used
+	/// to prevent race conditions during pagination: if keys were ordered by update time, a key
+	/// updated mid-pagination could shift position, causing it to be skipped or returned twice
+	/// across pages.
+	///
+	/// If `page_token` is provided, listing continues from where the previous page left off.
+	/// If `None`, listing starts from the most recently created entry. The `next_page_token`
+	/// in the returned [`PaginatedListResponse`] can be passed to subsequent calls to fetch
+	/// the next page.
+	///
+	/// Implementations must generate a [`PageToken`] that encodes enough information to resume
+	/// listing from the correct position. Tokens must remain valid across  multiple calls within
+	/// a reasonable timeframe. If the entry referenced by a token has been  deleted,
+	/// implementations should resume from the next valid position rather than failing.
+	/// Tokens are scoped to a specific `(primary_namespace, secondary_namespace)` pair and should
+	/// not be used across different namespace pairs.
+	///
+	/// Returns an empty list if `primary_namespace` or `secondary_namespace` is unknown or if
+	/// there are no more keys to return.
+	fn list_paginated(
+		&self, primary_namespace: &str, secondary_namespace: &str, page_token: Option<PageToken>,
+	) -> impl Future<Output = Result<PaginatedListResponse, io::Error>> + 'static + MaybeSend;
+}
+
+/// Provides additional interface methods that are required for [`KVStoreSync`]-to-[`KVStoreSync`]
 /// data migration.
-pub trait MigratableKVStore: KVStoreSync {
+pub trait MigratableKVStoreSync: KVStoreSync {
 	/// Returns *all* known keys as a list of `primary_namespace`, `secondary_namespace`, `key` tuples.
 	///
 	/// This is useful for migrating data from [`KVStoreSync`] implementation to [`KVStoreSync`]
@@ -380,6 +567,128 @@ pub trait MigratableKVStore: KVStoreSync {
 	fn list_all_keys(&self) -> Result<Vec<(String, String, String)>, io::Error>;
 }
 
+/// Provides additional interface methods that are required for [`KVStore`]-to-[`KVStore`]
+/// data migration.
+///
+/// This is not exported to bindings users as async is only supported in Rust.
+pub trait MigratableKVStore: KVStore {
+	/// Returns *all* known keys as a list of `primary_namespace`, `secondary_namespace`, `key` tuples.
+	///
+	/// This is useful for migrating data from [`KVStore`] implementation to [`KVStore`]
+	/// implementation.
+	///
+	/// Must exhaustively return all entries known to the store to ensure no data is missed, but
+	/// may return the items in arbitrary order.
+	fn list_all_keys(
+		&self,
+	) -> impl Future<Output = Result<Vec<(String, String, String)>, io::Error>> + 'static + MaybeSend;
+}
+
+impl<K> MigratableKVStore for K
+where
+	K: Deref,
+	K::Target: MigratableKVStore,
+{
+	fn list_all_keys(
+		&self,
+	) -> impl Future<Output = Result<Vec<(String, String, String)>, io::Error>> + 'static + MaybeSend
+	{
+		self.deref().list_all_keys()
+	}
+}
+
+/// This is not exported to bindings users as async is only supported in Rust.
+impl<K: Deref> MigratableKVStore for KVStoreSyncWrapper<K>
+where
+	K::Target: MigratableKVStoreSync,
+{
+	fn list_all_keys(
+		&self,
+	) -> impl Future<Output = Result<Vec<(String, String, String)>, io::Error>> + 'static + MaybeSend
+	{
+		let res = self.0.list_all_keys();
+
+		async move { res }
+	}
+}
+
+type MigrationKey = (String, String, String);
+
+trait MigrationKVStore {
+	fn list_all_keys(
+		&self,
+	) -> impl Future<Output = Result<Vec<MigrationKey>, io::Error>> + MaybeSend;
+	fn read(
+		&self, primary_namespace: &str, secondary_namespace: &str, key: &str,
+	) -> impl Future<Output = Result<Vec<u8>, io::Error>> + MaybeSend;
+	fn write(
+		&self, primary_namespace: &str, secondary_namespace: &str, key: &str, buf: Vec<u8>,
+	) -> impl Future<Output = Result<(), io::Error>> + MaybeSend;
+}
+
+struct MigrationKVStoreSyncAdapter<'a, K: ?Sized>(&'a K);
+
+impl<K: MigratableKVStoreSync + ?Sized> MigrationKVStore for MigrationKVStoreSyncAdapter<'_, K> {
+	fn list_all_keys(
+		&self,
+	) -> impl Future<Output = Result<Vec<MigrationKey>, io::Error>> + MaybeSend {
+		let res = MigratableKVStoreSync::list_all_keys(self.0);
+
+		async move { res }
+	}
+
+	fn read(
+		&self, primary_namespace: &str, secondary_namespace: &str, key: &str,
+	) -> impl Future<Output = Result<Vec<u8>, io::Error>> + MaybeSend {
+		let res = KVStoreSync::read(self.0, primary_namespace, secondary_namespace, key);
+
+		async move { res }
+	}
+
+	fn write(
+		&self, primary_namespace: &str, secondary_namespace: &str, key: &str, buf: Vec<u8>,
+	) -> impl Future<Output = Result<(), io::Error>> + MaybeSend {
+		let res = KVStoreSync::write(self.0, primary_namespace, secondary_namespace, key, buf);
+
+		async move { res }
+	}
+}
+
+struct MigrationKVStoreAsyncAdapter<'a, K: ?Sized>(&'a K);
+
+impl<K: MigratableKVStore + ?Sized> MigrationKVStore for MigrationKVStoreAsyncAdapter<'_, K> {
+	fn list_all_keys(
+		&self,
+	) -> impl Future<Output = Result<Vec<MigrationKey>, io::Error>> + MaybeSend {
+		MigratableKVStore::list_all_keys(self.0)
+	}
+
+	fn read(
+		&self, primary_namespace: &str, secondary_namespace: &str, key: &str,
+	) -> impl Future<Output = Result<Vec<u8>, io::Error>> + MaybeSend {
+		KVStore::read(self.0, primary_namespace, secondary_namespace, key)
+	}
+
+	fn write(
+		&self, primary_namespace: &str, secondary_namespace: &str, key: &str, buf: Vec<u8>,
+	) -> impl Future<Output = Result<(), io::Error>> + MaybeSend {
+		KVStore::write(self.0, primary_namespace, secondary_namespace, key, buf)
+	}
+}
+
+async fn migrate_kv_store_data_inner<S: MigrationKVStore, T: MigrationKVStore>(
+	source_store: S, target_store: T,
+) -> Result<(), io::Error> {
+	let keys_to_migrate = source_store.list_all_keys().await?;
+
+	for (primary_namespace, secondary_namespace, key) in &keys_to_migrate {
+		let data = source_store.read(primary_namespace, secondary_namespace, key).await?;
+		target_store.write(primary_namespace, secondary_namespace, key, data).await?;
+	}
+
+	Ok(())
+}
+
 /// Migrates all data from one store to another.
 ///
 /// This operation assumes that `target_store` is empty, i.e., any data present under copied keys
@@ -388,17 +697,31 @@ pub trait MigratableKVStore: KVStoreSync {
 ///
 /// Will abort and return an error if any IO operation fails. Note that in this case the
 /// `target_store` might get left in an intermediate state.
-pub fn migrate_kv_store_data<S: MigratableKVStore, T: MigratableKVStore>(
+pub fn migrate_kv_store_data<S: MigratableKVStoreSync, T: MigratableKVStoreSync>(
 	source_store: &mut S, target_store: &mut T,
 ) -> Result<(), io::Error> {
-	let keys_to_migrate = source_store.list_all_keys()?;
+	poll_sync_future(migrate_kv_store_data_inner(
+		MigrationKVStoreSyncAdapter(source_store),
+		MigrationKVStoreSyncAdapter(target_store),
+	))
+}
 
-	for (primary_namespace, secondary_namespace, key) in &keys_to_migrate {
-		let data = source_store.read(primary_namespace, secondary_namespace, key)?;
-		target_store.write(primary_namespace, secondary_namespace, key, data)?;
-	}
-
-	Ok(())
+/// Migrates all data from one asynchronous store to another.
+///
+/// This operation assumes that `target_store` is empty, i.e., any data present under copied keys
+/// might get overriden. User must ensure `source_store` is not modified during operation,
+/// otherwise no consistency guarantees can be given.
+///
+/// Will abort and return an error if any IO operation fails. Note that in this case the
+/// `target_store` might get left in an intermediate state.
+pub async fn migrate_kv_store_data_async<S: MigratableKVStore, T: MigratableKVStore>(
+	source_store: &S, target_store: &T,
+) -> Result<(), io::Error> {
+	migrate_kv_store_data_inner(
+		MigrationKVStoreAsyncAdapter(source_store),
+		MigrationKVStoreAsyncAdapter(target_store),
+	)
+	.await
 }
 
 impl<ChannelSigner: EcdsaChannelSigner, K: KVStoreSync + ?Sized> Persist<ChannelSigner> for K {
@@ -467,7 +790,7 @@ impl<ChannelSigner: EcdsaChannelSigner, K: KVStoreSync + ?Sized> Persist<Channel
 /// Read previously persisted [`ChannelMonitor`]s from the store.
 pub fn read_channel_monitors<K: Deref, ES: EntropySource, SP: SignerProvider>(
 	kv_store: K, entropy_source: ES, signer_provider: SP,
-) -> Result<Vec<(BlockHash, ChannelMonitor<SP::EcdsaSigner>)>, io::Error>
+) -> Result<Vec<(BlockLocator, ChannelMonitor<SP::EcdsaSigner>)>, io::Error>
 where
 	K::Target: KVStoreSync,
 {
@@ -477,7 +800,7 @@ where
 		CHANNEL_MONITOR_PERSISTENCE_PRIMARY_NAMESPACE,
 		CHANNEL_MONITOR_PERSISTENCE_SECONDARY_NAMESPACE,
 	)? {
-		match <Option<(BlockHash, ChannelMonitor<SP::EcdsaSigner>)>>::read(
+		match <Option<(BlockLocator, ChannelMonitor<SP::EcdsaSigner>)>>::read(
 			&mut io::Cursor::new(kv_store.read(
 				CHANNEL_MONITOR_PERSISTENCE_PRIMARY_NAMESPACE,
 				CHANNEL_MONITOR_PERSISTENCE_SECONDARY_NAMESPACE,
@@ -485,7 +808,7 @@ where
 			)?),
 			(&entropy_source, &signer_provider),
 		) {
-			Ok(Some((block_hash, channel_monitor))) => {
+			Ok(Some((best_block, channel_monitor))) => {
 				let monitor_name = MonitorName::from_str(&stored_key)?;
 				if channel_monitor.persistence_key() != monitor_name {
 					return Err(io::Error::new(
@@ -494,7 +817,7 @@ where
 					));
 				}
 
-				res.push((block_hash, channel_monitor));
+				res.push((best_block, channel_monitor));
 			},
 			Ok(None) => {},
 			Err(_) => {
@@ -670,7 +993,7 @@ where
 	/// Reads all stored channel monitors, along with any stored updates for them.
 	pub fn read_all_channel_monitors_with_updates(
 		&self,
-	) -> Result<Vec<(BlockHash, ChannelMonitor<SP::EcdsaSigner>)>, io::Error> {
+	) -> Result<Vec<(BlockLocator, ChannelMonitor<SP::EcdsaSigner>)>, io::Error> {
 		poll_sync_future(self.0.read_all_channel_monitors_with_updates())
 	}
 
@@ -691,7 +1014,7 @@ where
 	/// function to accomplish this. Take care to limit the number of parallel readers.
 	pub fn read_channel_monitor_with_updates(
 		&self, monitor_key: &str,
-	) -> Result<(BlockHash, ChannelMonitor<SP::EcdsaSigner>), io::Error> {
+	) -> Result<(BlockLocator, ChannelMonitor<SP::EcdsaSigner>), io::Error> {
 		poll_sync_future(self.0.read_channel_monitor_with_updates(monitor_key))
 	}
 
@@ -858,7 +1181,7 @@ impl<
 	/// deserialization as well.
 	pub async fn read_all_channel_monitors_with_updates(
 		&self,
-	) -> Result<Vec<(BlockHash, ChannelMonitor<SP::EcdsaSigner>)>, io::Error> {
+	) -> Result<Vec<(BlockLocator, ChannelMonitor<SP::EcdsaSigner>)>, io::Error> {
 		let primary = CHANNEL_MONITOR_PERSISTENCE_PRIMARY_NAMESPACE;
 		let secondary = CHANNEL_MONITOR_PERSISTENCE_SECONDARY_NAMESPACE;
 		let monitor_list = self.0.kv_store.list(primary, secondary).await?;
@@ -889,7 +1212,7 @@ impl<
 	/// `Arc` that can live for `'static` and be sent and accessed across threads.
 	pub async fn read_all_channel_monitors_with_updates_parallel(
 		self: &Arc<Self>,
-	) -> Result<Vec<(BlockHash, ChannelMonitor<SP::EcdsaSigner>)>, io::Error>
+	) -> Result<Vec<(BlockLocator, ChannelMonitor<SP::EcdsaSigner>)>, io::Error>
 	where
 		K: MaybeSend + MaybeSync + 'static,
 		L: MaybeSend + MaybeSync + 'static,
@@ -939,7 +1262,7 @@ impl<
 	/// function to accomplish this. Take care to limit the number of parallel readers.
 	pub async fn read_channel_monitor_with_updates(
 		&self, monitor_key: &str,
-	) -> Result<(BlockHash, ChannelMonitor<SP::EcdsaSigner>), io::Error> {
+	) -> Result<(BlockLocator, ChannelMonitor<SP::EcdsaSigner>), io::Error> {
 		self.0.read_channel_monitor_with_updates(monitor_key).await
 	}
 
@@ -1050,7 +1373,7 @@ impl<
 {
 	pub async fn read_channel_monitor_with_updates(
 		&self, monitor_key: &str,
-	) -> Result<(BlockHash, ChannelMonitor<SP::EcdsaSigner>), io::Error> {
+	) -> Result<(BlockLocator, ChannelMonitor<SP::EcdsaSigner>), io::Error> {
 		match self.maybe_read_channel_monitor_with_updates(monitor_key).await? {
 			Some(res) => Ok(res),
 			None => Err(io::Error::new(
@@ -1067,14 +1390,14 @@ impl<
 
 	async fn maybe_read_channel_monitor_with_updates(
 		&self, monitor_key: &str,
-	) -> Result<Option<(BlockHash, ChannelMonitor<SP::EcdsaSigner>)>, io::Error> {
+	) -> Result<Option<(BlockLocator, ChannelMonitor<SP::EcdsaSigner>)>, io::Error> {
 		let monitor_name = MonitorName::from_str(monitor_key)?;
 		let read_future = pin!(self.maybe_read_monitor(&monitor_name, monitor_key));
 		let list_future = pin!(self
 			.kv_store
 			.list(CHANNEL_MONITOR_UPDATE_PERSISTENCE_PRIMARY_NAMESPACE, monitor_key));
 		let (read_res, list_res) = TwoFutureJoiner::new(read_future, list_future).await;
-		let (block_hash, monitor) = match read_res? {
+		let (best_block, monitor) = match read_res? {
 			Some(res) => res,
 			None => return Ok(None),
 		};
@@ -1105,13 +1428,13 @@ impl<
 				io::Error::new(io::ErrorKind::Other, "Monitor update failed")
 			})?;
 		}
-		Ok(Some((block_hash, monitor)))
+		Ok(Some((best_block, monitor)))
 	}
 
 	/// Read a channel monitor.
 	async fn maybe_read_monitor(
 		&self, monitor_name: &MonitorName, monitor_key: &str,
-	) -> Result<Option<(BlockHash, ChannelMonitor<SP::EcdsaSigner>)>, io::Error> {
+	) -> Result<Option<(BlockLocator, ChannelMonitor<SP::EcdsaSigner>)>, io::Error> {
 		let primary = CHANNEL_MONITOR_PERSISTENCE_PRIMARY_NAMESPACE;
 		let secondary = CHANNEL_MONITOR_PERSISTENCE_SECONDARY_NAMESPACE;
 		let monitor_bytes = self.kv_store.read(primary, secondary, monitor_key).await?;
@@ -1120,12 +1443,12 @@ impl<
 		if monitor_cursor.get_ref().starts_with(MONITOR_UPDATING_PERSISTER_PREPEND_SENTINEL) {
 			monitor_cursor.set_position(MONITOR_UPDATING_PERSISTER_PREPEND_SENTINEL.len() as u64);
 		}
-		match <Option<(BlockHash, ChannelMonitor<SP::EcdsaSigner>)>>::read(
+		match <Option<(BlockLocator, ChannelMonitor<SP::EcdsaSigner>)>>::read(
 			&mut monitor_cursor,
 			(&self.entropy_source, &self.signer_provider),
 		) {
 			Ok(None) => Ok(None),
-			Ok(Some((blockhash, channel_monitor))) => {
+			Ok(Some((best_block, channel_monitor))) => {
 				if channel_monitor.persistence_key() != *monitor_name {
 					log_error!(
 						self.logger,
@@ -1137,7 +1460,7 @@ impl<
 						"ChannelMonitor was stored under the wrong key",
 					))
 				} else {
-					Ok(Some((blockhash, channel_monitor)))
+					Ok(Some((best_block, channel_monitor)))
 				}
 			},
 			Err(e) => {
@@ -1316,7 +1639,7 @@ impl<
 	async fn archive_persisted_channel(&self, monitor_name: MonitorName) {
 		let monitor_key = monitor_name.to_string();
 		let monitor = match self.read_channel_monitor_with_updates(&monitor_key).await {
-			Ok((_block_hash, monitor)) => monitor,
+			Ok((_best_block, monitor)) => monitor,
 			Err(_) => return,
 		};
 		let primary = ARCHIVED_CHANNEL_MONITOR_PERSISTENCE_PRIMARY_NAMESPACE;
@@ -1532,8 +1855,8 @@ impl From<u64> for UpdateName {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::chain::channelmonitor::ChannelMonitorUpdateStep;
 	use crate::chain::ChannelMonitorUpdateStatus;
-	use crate::check_closed_broadcast;
 	use crate::events::ClosureReason;
 	use crate::ln::functional_test_utils::*;
 	use crate::ln::msgs::BaseMessageHandler;
@@ -1756,7 +2079,7 @@ mod tests {
 		let reason =
 			ClosureReason::HolderForceClosed { broadcasted_latest_txn: Some(true), message };
 		check_closed_event(&nodes[0], 1, reason, &[node_id_1], 100000);
-		check_closed_broadcast!(nodes[0], true);
+		check_closed_broadcast(&nodes[0], 1, true);
 		check_added_monitors(&nodes[0], 1);
 
 		let node_txn = nodes[0].tx_broadcaster.txn_broadcast();
@@ -1765,7 +2088,7 @@ mod tests {
 		let dummy_block = create_dummy_block(nodes[0].best_block_hash(), 42, txn);
 		connect_block(&nodes[1], &dummy_block);
 
-		check_closed_broadcast!(nodes[1], true);
+		check_closed_broadcast(&nodes[1], 1, true);
 		let reason = ClosureReason::CommitmentTxConfirmed;
 		let node_id_0 = nodes[0].node.get_our_node_id();
 		check_closed_event(&nodes[1], 1, reason, &[node_id_0], 100000);
@@ -1937,6 +2260,96 @@ mod tests {
 			UpdateName::from(1).as_str()
 		)
 		.is_err());
+	}
+
+	// Confirm we still handle the `u64::MAX` `update_id` that pre-0.1 LDK used for post-close
+	// `ChannelMonitorUpdate`s, both when reading a leftover update from disk and when one is handed
+	// to the persister to write.
+	#[test]
+	fn legacy_closed_channel_update() {
+		let max_pending_updates = 7;
+		let chanmon_cfgs = create_chanmon_cfgs(2);
+		let kv_store = TestStore::new(false);
+		let persister = MonitorUpdatingPersister::new(
+			&kv_store,
+			&chanmon_cfgs[0].logger,
+			max_pending_updates,
+			&chanmon_cfgs[0].keys_manager,
+			&chanmon_cfgs[0].keys_manager,
+			&chanmon_cfgs[0].tx_broadcaster,
+			&chanmon_cfgs[0].fee_estimator,
+		);
+		let mut node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+		let chain_mon_0 = test_utils::TestChainMonitor::new(
+			Some(&chanmon_cfgs[0].chain_source),
+			&chanmon_cfgs[0].tx_broadcaster,
+			&chanmon_cfgs[0].logger,
+			&chanmon_cfgs[0].fee_estimator,
+			&persister,
+			&chanmon_cfgs[0].keys_manager,
+		);
+		node_cfgs[0].chain_monitor = chain_mon_0;
+		let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+		let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+
+		let _ = create_announced_chan_between_nodes(&nodes, 0, 1);
+		send_payment(&nodes[0], &vec![&nodes[1]][..], 8_000_000);
+		send_payment(&nodes[1], &vec![&nodes[0]][..], 4_000_000);
+
+		let persisted_chan_data = persister.read_all_channel_monitors_with_updates().unwrap();
+		assert_eq!(persisted_chan_data.len(), 1);
+		let (_, monitor) = &persisted_chan_data[0];
+		let monitor_name = monitor.persistence_key();
+		let monitor_key = monitor_name.to_string();
+		assert_ne!(monitor.get_latest_update_id(), u64::MAX);
+
+		let legacy_update = ChannelMonitorUpdate {
+			update_id: u64::MAX,
+			updates: vec![ChannelMonitorUpdateStep::ChannelForceClosed { should_broadcast: true }],
+			channel_id: Some(monitor.channel_id()),
+		};
+
+		// Store the update as a standalone file, as a pre-0.1 persister would have, and check that
+		// reading the monitor back replays it.
+		KVStoreSync::write(
+			&kv_store,
+			CHANNEL_MONITOR_UPDATE_PERSISTENCE_PRIMARY_NAMESPACE,
+			&monitor_key,
+			UpdateName::from(u64::MAX).as_str(),
+			legacy_update.encode(),
+		)
+		.unwrap();
+
+		let persisted_chan_data = persister.read_all_channel_monitors_with_updates().unwrap();
+		assert_eq!(persisted_chan_data.len(), 1);
+		let (_, closed_monitor) = &persisted_chan_data[0];
+		assert_eq!(closed_monitor.get_latest_update_id(), u64::MAX);
+
+		let update_list = KVStoreSync::list(
+			&kv_store,
+			CHANNEL_MONITOR_UPDATE_PERSISTENCE_PRIMARY_NAMESPACE,
+			&monitor_key,
+		)
+		.unwrap();
+		assert!(!update_list.is_empty());
+
+		// Writing a sentinel-id update should do a full monitor write rather than a standalone
+		// update file, and purge all stale update files.
+		let status =
+			persister.update_persisted_channel(monitor_name, Some(&legacy_update), closed_monitor);
+		assert_eq!(status, ChannelMonitorUpdateStatus::Completed);
+
+		let update_list = KVStoreSync::list(
+			&kv_store,
+			CHANNEL_MONITOR_UPDATE_PERSISTENCE_PRIMARY_NAMESPACE,
+			&monitor_key,
+		)
+		.unwrap();
+		assert!(update_list.is_empty());
+
+		let persisted_chan_data = persister.read_all_channel_monitors_with_updates().unwrap();
+		assert_eq!(persisted_chan_data.len(), 1);
+		assert_eq!(persisted_chan_data[0].1.get_latest_update_id(), u64::MAX);
 	}
 
 	fn persist_fn<P: Deref, ChannelSigner: EcdsaChannelSigner>(_persist: P) -> bool

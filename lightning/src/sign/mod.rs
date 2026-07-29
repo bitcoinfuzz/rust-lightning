@@ -38,7 +38,7 @@ use bitcoin::{secp256k1, Psbt, Sequence, Txid, WPubkeyHash, Witness};
 use lightning_invoice::RawBolt11Invoice;
 
 use crate::chain::transaction::OutPoint;
-use crate::crypto::utils::{hkdf_extract_expand_twice, sign, sign_with_aux_rand};
+use crate::crypto::utils::{apply_chacha20, hkdf_extract_expand_twice, sign, sign_with_aux_rand};
 use crate::ln::chan_utils;
 use crate::ln::chan_utils::{
 	get_countersigner_payment_script, get_revokeable_redeemscript, make_funding_redeemscript,
@@ -51,36 +51,25 @@ use crate::ln::channel_keys::{
 	RevocationBasepoint, RevocationKey,
 };
 use crate::ln::inbound_payment::ExpandedKey;
-#[cfg(taproot)]
-use crate::ln::msgs::PartialSignatureWithNonce;
 use crate::ln::msgs::{UnsignedChannelAnnouncement, UnsignedGossipMessage};
 use crate::ln::script::ShutdownScript;
 use crate::offers::invoice::UnsignedBolt12Invoice;
 use crate::types::features::ChannelTypeFeatures;
 use crate::types::payment::PaymentPreimage;
-use crate::util::async_poll::MaybeSend;
+use crate::util::native_async::MaybeSend;
 use crate::util::ser::{ReadableArgs, Writeable};
 use crate::util::transaction_utils;
 
-use crate::crypto::chacha20::ChaCha20;
 use crate::prelude::*;
 use crate::sign::ecdsa::EcdsaChannelSigner;
-#[cfg(taproot)]
-use crate::sign::taproot::TaprootChannelSigner;
 use crate::util::atomic_counter::AtomicCounter;
 
 use core::convert::TryInto;
 use core::future::Future;
 use core::ops::Deref;
 use core::sync::atomic::{AtomicUsize, Ordering};
-#[cfg(taproot)]
-use musig2::types::{PartialSignature, PublicNonce};
-
-pub(crate) mod type_resolver;
 
 pub mod ecdsa;
-#[cfg(taproot)]
-pub mod taproot;
 pub mod tx_builder;
 
 pub(crate) const COMPRESSED_PUBLIC_KEY_SIZE: usize = bitcoin::secp256k1::constants::PUBLIC_KEY_SIZE;
@@ -120,17 +109,24 @@ pub struct DelayedPaymentOutputDescriptor {
 impl DelayedPaymentOutputDescriptor {
 	/// The maximum length a well-formed witness spending one of these should have.
 	///
+	/// This depends on the descriptor's [`to_self_delay`], whose `OP_CSV` push in the revocable
+	/// redeemscript varies in length.
+	///
 	/// Note: If you have the `grind_signatures` feature enabled, this will be at least 1 byte
 	/// shorter.
-	pub const MAX_WITNESS_LENGTH: u64 = (1 /* witness items */
-		+ 1 /* sig push */
-		+ MAX_STANDARD_SIGNATURE_SIZE
-		+ 1 /* empty vec push */
-		+ 1 /* redeemscript push */
-		+ chan_utils::REVOKEABLE_REDEEMSCRIPT_MAX_LENGTH) as u64;
+	///
+	/// [`to_self_delay`]: Self::to_self_delay
+	pub fn max_witness_length(&self) -> u64 {
+		(1 /* witness items */
+			+ 1 /* sig push */
+			+ MAX_STANDARD_SIGNATURE_SIZE
+			+ 1 /* empty vec push */
+			+ 1 /* redeemscript push */
+			+ chan_utils::revokeable_redeemscript_len(self.to_self_delay)) as u64
+	}
 }
 
-impl_writeable_tlv_based!(DelayedPaymentOutputDescriptor, {
+impl_ser_tlv_based!(DelayedPaymentOutputDescriptor, {
 	(0, outpoint, required),
 	(2, per_commitment_point, required),
 	(4, to_self_delay, required),
@@ -228,7 +224,7 @@ impl StaticPaymentOutputDescriptor {
 		chan_params.is_some_and(|p| p.channel_type_features.supports_anchors_zero_fee_htlc_tx())
 	}
 }
-impl_writeable_tlv_based!(StaticPaymentOutputDescriptor, {
+impl_ser_tlv_based!(StaticPaymentOutputDescriptor, {
 	(0, outpoint, required),
 	(2, output, required),
 	(4, channel_keys_id, required),
@@ -331,7 +327,7 @@ pub enum SpendableOutputDescriptor {
 	StaticPaymentOutput(StaticPaymentOutputDescriptor),
 }
 
-impl_writeable_tlv_based_enum_legacy!(SpendableOutputDescriptor,
+impl_ser_tlv_based_enum_legacy!(SpendableOutputDescriptor,
 	(0, StaticOutput) => {
 		(0, outpoint, required),
 		(1, channel_keys_id, option),
@@ -513,7 +509,7 @@ impl SpendableOutputDescriptor {
 						sequence: Sequence(descriptor.to_self_delay as u32),
 						witness: Witness::new(),
 					});
-					witness_weight += DelayedPaymentOutputDescriptor::MAX_WITNESS_LENGTH;
+					witness_weight += descriptor.max_witness_length();
 					#[cfg(feature = "grind_signatures")]
 					{
 						// Guarantees a low R signature
@@ -593,7 +589,7 @@ pub struct ChannelDerivationParameters {
 	pub transaction_parameters: ChannelTransactionParameters,
 }
 
-impl_writeable_tlv_based!(ChannelDerivationParameters, {
+impl_ser_tlv_based!(ChannelDerivationParameters, {
 	(0, value_satoshis, required),
 	(2, keys_id, required),
 	(4, transaction_parameters, (required: ReadableArgs, Some(value_satoshis.0.unwrap()))),
@@ -627,7 +623,7 @@ pub struct HTLCDescriptor {
 	pub counterparty_sig: Signature,
 }
 
-impl_writeable_tlv_based!(HTLCDescriptor, {
+impl_ser_tlv_based!(HTLCDescriptor, {
 	(0, channel_derivation_parameters, required),
 	(1, feerate_per_kw, (default_value, 0)),
 	(2, commitment_txid, required),
@@ -757,9 +753,12 @@ pub trait ChannelSigner {
 	///
 	/// Note that the commitment number starts at `(1 << 48) - 1` and counts backwards.
 	///
-	/// This method is *not* asynchronous. This method is expected to always return `Ok`
-	/// immediately after we reconnect to peers, and returning an `Err` may lead to an immediate
-	/// `panic`. This method will be made asynchronous in a future release.
+	/// An `Err` can be returned to signal that the signer is unavailable/cannot produce a new
+	/// commitment point and should be retried later. Once the signer is ready to provide a new
+	/// commitment point after previously returning an `Err`, [`ChannelManager::signer_unblocked`]
+	/// must be called.
+	///
+	/// [`ChannelManager::signer_unblocked`]: crate::ln::channelmanager::ChannelManager::signer_unblocked
 	fn get_per_commitment_point(
 		&self, idx: u64, secp_ctx: &Secp256k1<secp256k1::All>,
 	) -> Result<PublicKey, ()>;
@@ -1084,18 +1083,7 @@ impl<T: OutputSpender + ?Sized, O: Deref<Target = T>> OutputSpender for O {
 /// A dynamic [`SignerProvider`] temporarily needed for doc tests.
 ///
 /// This is not exported to bindings users as it is not intended for public consumption.
-#[cfg(taproot)]
 #[doc(hidden)]
-#[deprecated(note = "Remove once taproot cfg is removed")]
-pub type DynSignerProvider =
-	dyn SignerProvider<EcdsaSigner = InMemorySigner, TaprootSigner = InMemorySigner>;
-
-/// A dynamic [`SignerProvider`] temporarily needed for doc tests.
-///
-/// This is not exported to bindings users as it is not intended for public consumption.
-#[cfg(not(taproot))]
-#[doc(hidden)]
-#[deprecated(note = "Remove once taproot cfg is removed")]
 pub type DynSignerProvider = dyn SignerProvider<EcdsaSigner = InMemorySigner>;
 
 /// A trait that can return signer instances for individual channels.
@@ -1107,11 +1095,9 @@ pub type DynSignerProvider = dyn SignerProvider<EcdsaSigner = InMemorySigner>;
 /// [`ChannelManager`]: crate::ln::channelmanager::ChannelManager
 /// [`MonitorUpdatingPersister`]: crate::util::persist::MonitorUpdatingPersister
 pub trait SignerProvider {
-	/// A type which implements [`EcdsaChannelSigner`] which will be returned by [`Self::derive_channel_signer`].
+	/// A type which implements [`EcdsaChannelSigner`] which will be returned by
+	/// [`Self::derive_channel_signer`].
 	type EcdsaSigner: EcdsaChannelSigner;
-	#[cfg(taproot)]
-	/// A type which implements [`TaprootChannelSigner`]
-	type TaprootSigner: TaprootChannelSigner;
 
 	/// Generates a unique `channel_keys_id` that can be used to obtain a [`Self::EcdsaSigner`] through
 	/// [`SignerProvider::derive_channel_signer`]. The `user_channel_id` is provided to allow
@@ -1151,8 +1137,6 @@ pub trait SignerProvider {
 
 impl<T: SignerProvider + ?Sized, SP: Deref<Target = T>> SignerProvider for SP {
 	type EcdsaSigner = T::EcdsaSigner;
-	#[cfg(taproot)]
-	type TaprootSigner = T::TaprootSigner;
 
 	fn generate_channel_keys_id(&self, inbound: bool, user_channel_id: u128) -> [u8; 32] {
 		self.deref().generate_channel_keys_id(inbound, user_channel_id)
@@ -1953,7 +1937,7 @@ impl EcdsaChannelSigner for InMemorySigner {
 	fn sign_splice_shared_input(
 		&self, channel_parameters: &ChannelTransactionParameters, tx: &Transaction,
 		input_index: usize, secp_ctx: &Secp256k1<secp256k1::All>,
-	) -> Signature {
+	) -> Result<Signature, ()> {
 		assert!(channel_parameters.is_populated(), "Channel parameters must be fully populated");
 		assert_eq!(
 			tx.input[input_index].previous_output,
@@ -1979,66 +1963,7 @@ impl EcdsaChannelSigner for InMemorySigner {
 			)
 			.unwrap()[..];
 		let msg = hash_to_message!(sighash);
-		sign(secp_ctx, &msg, &funding_key)
-	}
-}
-
-#[cfg(taproot)]
-#[allow(unused)]
-impl TaprootChannelSigner for InMemorySigner {
-	fn generate_local_nonce_pair(
-		&self, commitment_number: u64, secp_ctx: &Secp256k1<All>,
-	) -> PublicNonce {
-		todo!()
-	}
-
-	fn partially_sign_counterparty_commitment(
-		&self, counterparty_nonce: PublicNonce, commitment_tx: &CommitmentTransaction,
-		inbound_htlc_preimages: Vec<PaymentPreimage>,
-		outbound_htlc_preimages: Vec<PaymentPreimage>, secp_ctx: &Secp256k1<All>,
-	) -> Result<(PartialSignatureWithNonce, Vec<schnorr::Signature>), ()> {
-		todo!()
-	}
-
-	fn finalize_holder_commitment(
-		&self, commitment_tx: &HolderCommitmentTransaction,
-		counterparty_partial_signature: PartialSignatureWithNonce, secp_ctx: &Secp256k1<All>,
-	) -> Result<PartialSignature, ()> {
-		todo!()
-	}
-
-	fn sign_justice_revoked_output(
-		&self, justice_tx: &Transaction, input: usize, amount: u64, per_commitment_key: &SecretKey,
-		secp_ctx: &Secp256k1<All>,
-	) -> Result<schnorr::Signature, ()> {
-		todo!()
-	}
-
-	fn sign_justice_revoked_htlc(
-		&self, justice_tx: &Transaction, input: usize, amount: u64, per_commitment_key: &SecretKey,
-		htlc: &HTLCOutputInCommitment, secp_ctx: &Secp256k1<All>,
-	) -> Result<schnorr::Signature, ()> {
-		todo!()
-	}
-
-	fn sign_holder_htlc_transaction(
-		&self, htlc_tx: &Transaction, input: usize, htlc_descriptor: &HTLCDescriptor,
-		secp_ctx: &Secp256k1<All>,
-	) -> Result<schnorr::Signature, ()> {
-		todo!()
-	}
-
-	fn sign_counterparty_htlc_transaction(
-		&self, htlc_tx: &Transaction, input: usize, amount: u64, per_commitment_point: &PublicKey,
-		htlc: &HTLCOutputInCommitment, secp_ctx: &Secp256k1<All>,
-	) -> Result<schnorr::Signature, ()> {
-		todo!()
-	}
-
-	fn partially_sign_closing_transaction(
-		&self, closing_tx: &ClosingTransaction, secp_ctx: &Secp256k1<All>,
-	) -> Result<PartialSignature, ()> {
-		todo!()
+		Ok(sign(secp_ctx, &msg, &funding_key))
 	}
 }
 
@@ -2548,8 +2473,6 @@ impl OutputSpender for KeysManager {
 
 impl SignerProvider for KeysManager {
 	type EcdsaSigner = InMemorySigner;
-	#[cfg(taproot)]
-	type TaprootSigner = InMemorySigner;
 
 	fn generate_channel_keys_id(&self, _inbound: bool, user_channel_id: u128) -> [u8; 32] {
 		let child_idx = self.channel_child_index.fetch_add(1, Ordering::AcqRel);
@@ -2697,8 +2620,6 @@ impl OutputSpender for PhantomKeysManager {
 
 impl SignerProvider for PhantomKeysManager {
 	type EcdsaSigner = InMemorySigner;
-	#[cfg(taproot)]
-	type TaprootSigner = InMemorySigner;
 
 	fn generate_channel_keys_id(&self, inbound: bool, user_channel_id: u128) -> [u8; 32] {
 		self.inner.generate_channel_keys_id(inbound, user_channel_id)
@@ -2791,7 +2712,9 @@ impl EntropySource for RandomBytes {
 		let index = self.index.next();
 		let mut nonce = [0u8; 16];
 		nonce[..8].copy_from_slice(&index.to_be_bytes());
-		ChaCha20::get_single_block(&self.seed, &nonce)
+		let mut chacha_bytes = [0; 32];
+		apply_chacha20(self.seed, nonce, &mut chacha_bytes);
+		chacha_bytes
 	}
 }
 
@@ -2799,6 +2722,71 @@ impl EntropySource for RandomBytes {
 #[test]
 pub fn dyn_sign() {
 	let _signer: Box<dyn EcdsaChannelSigner>;
+}
+
+// Regression test: the sweep-weight estimate for a `to_local` (`DelayedPaymentOutput`) output must
+// reflect the channel's `to_self_delay`.
+//
+// The revocable redeemscript encodes `to_self_delay` with an `OP_CSV` push that can vary in size
+// from 1 byte (for `to_self_delay <= 16`) up to 4 bytes. `create_spendable_outputs_psbt` used to
+// estimate every such output with the maximum 4-byte push, overshooting the real sweep weight by up
+// to 3 WU for a small `to_self_delay`. If this occurred along with a short signature, an assertion
+// would fail in `KeysManager::spend_spendable_outputs`.
+#[test]
+fn sweep_weight_estimate_accounts_for_to_self_delay() {
+	let secp_ctx = Secp256k1::new();
+	let per_commitment_point =
+		PublicKey::from_secret_key(&secp_ctx, &SecretKey::from_slice(&[1u8; 32]).unwrap());
+	let delayed_payment_key = DelayedPaymentKey(PublicKey::from_secret_key(
+		&secp_ctx,
+		&SecretKey::from_slice(&[3u8; 32]).unwrap(),
+	));
+	let revocation_pubkey = RevocationKey(PublicKey::from_secret_key(
+		&secp_ctx,
+		&SecretKey::from_slice(&[2u8; 32]).unwrap(),
+	));
+	let change_script = ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array([7u8; 20]));
+
+	let estimate = |to_self_delay: u16| {
+		let witness_script =
+			get_revokeable_redeemscript(&revocation_pubkey, to_self_delay, &delayed_payment_key);
+		let descriptor =
+			SpendableOutputDescriptor::DelayedPaymentOutput(DelayedPaymentOutputDescriptor {
+				outpoint: OutPoint { txid: Txid::from_byte_array([1u8; 32]), index: 0 },
+				per_commitment_point,
+				to_self_delay,
+				output: TxOut {
+					value: Amount::from_sat(1_000_000),
+					script_pubkey: witness_script.to_p2wsh(),
+				},
+				revocation_pubkey,
+				channel_keys_id: [1u8; 32],
+				channel_value_satoshis: 1_000_000,
+				channel_transaction_parameters: None,
+			});
+		SpendableOutputDescriptor::create_spendable_outputs_psbt(
+			&secp_ctx,
+			&[&descriptor],
+			vec![],
+			change_script.clone(),
+			253,
+			None,
+		)
+		.unwrap()
+		.1
+	};
+
+	// The estimate should adjust according to the `to_self_delay` push length.
+	let max_estimate = estimate(65_535); // 4-byte `OP_CSV` push
+	for (to_self_delay, push_len) in
+		[(0u16, 1u64), (16, 1), (17, 2), (127, 2), (128, 3), (32_767, 3), (32_768, 4), (65_535, 4)]
+	{
+		assert_eq!(
+			estimate(to_self_delay),
+			max_estimate - (4 - push_len),
+			"wrong sweep-weight estimate for to_self_delay={to_self_delay}",
+		);
+	}
 }
 
 #[cfg(ldk_bench)]

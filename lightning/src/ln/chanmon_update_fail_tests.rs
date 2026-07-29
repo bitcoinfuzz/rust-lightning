@@ -16,10 +16,10 @@ use crate::chain::chaininterface::LowerBoundedFeeEstimator;
 use crate::chain::chainmonitor::ChainMonitor;
 use crate::chain::channelmonitor::{ChannelMonitor, MonitorEvent, ANTI_REORG_DELAY};
 use crate::chain::transaction::OutPoint;
-use crate::chain::{ChannelMonitorUpdateStatus, Listen, Watch};
+use crate::chain::{BlockLocator, ChannelMonitorUpdateStatus, Confirm, Listen, Watch};
 use crate::events::{ClosureReason, Event, HTLCHandlingFailureType, PaymentPurpose};
 use crate::ln::channel::AnnouncementSigsState;
-use crate::ln::channelmanager::{PaymentId, RAACommitmentOrder};
+use crate::ln::channelmanager::{PaymentId, RAACommitmentOrder, TrustedChannelFeatures};
 use crate::ln::msgs;
 use crate::ln::msgs::{
 	BaseMessageHandler, ChannelMessageHandler, MessageSendEvent, RoutingMessageHandler,
@@ -48,6 +48,7 @@ use crate::util::test_utils;
 use crate::prelude::*;
 use crate::sync::{Arc, Mutex};
 use bitcoin::hashes::Hash;
+use core::sync::atomic::Ordering;
 
 #[test]
 fn test_monitor_and_persister_update_fail() {
@@ -89,7 +90,7 @@ fn test_monitor_and_persister_update_fail() {
 	let chain_mon = {
 		let new_monitor = {
 			let monitor = nodes[0].chain_monitor.chain_monitor.get_monitor(chan.2).unwrap();
-			let (_, new_monitor) = <(BlockHash, ChannelMonitor<TestChannelSigner>)>::read(
+			let (_, new_monitor) = <(BlockLocator, ChannelMonitor<TestChannelSigner>)>::read(
 				&mut &monitor.encode()[..],
 				(nodes[0].keys_manager, nodes[0].keys_manager),
 			)
@@ -175,6 +176,7 @@ fn do_test_simple_monitor_temporary_update_fail(disconnect: bool) {
 	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
 	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
 	let mut nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	nodes[0].disable_monitor_completeness_assertion();
 
 	let node_a_id = nodes[0].node.get_our_node_id();
 	let node_b_id = nodes[1].node.get_our_node_id();
@@ -187,7 +189,7 @@ fn do_test_simple_monitor_temporary_update_fail(disconnect: bool) {
 
 	chanmon_cfgs[0].persister.set_update_ret(ChannelMonitorUpdateStatus::InProgress);
 
-	let onion = RecipientOnionFields::secret_only(payment_secret_1);
+	let onion = RecipientOnionFields::secret_only(payment_secret_1, 1000000);
 	let id = PaymentId(payment_hash_1.0);
 	nodes[0].node.send_payment_with_route(route, payment_hash_1, onion, id).unwrap();
 	check_added_monitors(&nodes[0], 1);
@@ -254,7 +256,7 @@ fn do_test_simple_monitor_temporary_update_fail(disconnect: bool) {
 		get_route_and_payment_hash!(&nodes[0], nodes[1], 1000000);
 	chanmon_cfgs[0].persister.set_update_ret(ChannelMonitorUpdateStatus::InProgress);
 
-	let onion = RecipientOnionFields::secret_only(payment_secret_2);
+	let onion = RecipientOnionFields::secret_only(payment_secret_2, 1000000);
 	let id = PaymentId(payment_hash_2.0);
 	nodes[0].node.send_payment_with_route(route, payment_hash_2, onion, id).unwrap();
 	check_added_monitors(&nodes[0], 1);
@@ -277,7 +279,7 @@ fn do_test_simple_monitor_temporary_update_fail(disconnect: bool) {
 	};
 	nodes[0].node.force_close_broadcasting_latest_txn(&channel_id, &node_b_id, message).unwrap();
 	check_added_monitors(&nodes[0], 1);
-	check_closed_broadcast!(nodes[0], true);
+	check_closed_broadcast(&nodes[0], 1, true);
 
 	// TODO: Once we hit the chain with the failure transaction we should check that we get a
 	// PaymentPathFailed event
@@ -316,6 +318,7 @@ fn do_test_monitor_temporary_update_fail(disconnect_count: usize) {
 	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
 	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
 	let mut nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	nodes[0].disable_monitor_completeness_assertion();
 
 	let node_a_id = nodes[0].node.get_our_node_id();
 	let node_b_id = nodes[1].node.get_our_node_id();
@@ -330,7 +333,7 @@ fn do_test_monitor_temporary_update_fail(disconnect_count: usize) {
 	let (route, payment_hash_2, payment_preimage_2, payment_secret_2) =
 		get_route_and_payment_hash!(nodes[0], nodes[1], 1000000);
 	chanmon_cfgs[0].persister.set_update_ret(ChannelMonitorUpdateStatus::InProgress);
-	let onion = RecipientOnionFields::secret_only(payment_secret_2);
+	let onion = RecipientOnionFields::secret_only(payment_secret_2, 1000000);
 	let id = PaymentId(payment_hash_2.0);
 	nodes[0].node.send_payment_with_route(route, payment_hash_2, onion, id).unwrap();
 	check_added_monitors(&nodes[0], 1);
@@ -735,7 +738,7 @@ fn test_monitor_update_fail_cs() {
 
 	let (route, our_payment_hash, payment_preimage, our_payment_secret) =
 		get_route_and_payment_hash!(nodes[0], nodes[1], 1000000);
-	let onion = RecipientOnionFields::secret_only(our_payment_secret);
+	let onion = RecipientOnionFields::secret_only(our_payment_secret, 1000000);
 	let id = PaymentId(our_payment_hash.0);
 	nodes[0].node.send_payment_with_route(route, our_payment_hash, onion, id).unwrap();
 	check_added_monitors(&nodes[0], 1);
@@ -843,7 +846,7 @@ fn test_monitor_update_fail_no_rebroadcast() {
 
 	let (route, our_payment_hash, payment_preimage_1, payment_secret_1) =
 		get_route_and_payment_hash!(nodes[0], nodes[1], 1000000);
-	let onion = RecipientOnionFields::secret_only(payment_secret_1);
+	let onion = RecipientOnionFields::secret_only(payment_secret_1, 1000000);
 	let id = PaymentId(our_payment_hash.0);
 	nodes[0].node.send_payment_with_route(route, our_payment_hash, onion, id).unwrap();
 	check_added_monitors(&nodes[0], 1);
@@ -897,7 +900,7 @@ fn test_monitor_update_raa_while_paused() {
 	send_payment(&nodes[0], &[&nodes[1]], 5000000);
 	let (route, our_payment_hash_1, payment_preimage_1, our_payment_secret_1) =
 		get_route_and_payment_hash!(nodes[0], nodes[1], 1000000);
-	let onion = RecipientOnionFields::secret_only(our_payment_secret_1);
+	let onion = RecipientOnionFields::secret_only(our_payment_secret_1, 1000000);
 	let id = PaymentId(our_payment_hash_1.0);
 	nodes[0].node.send_payment_with_route(route, our_payment_hash_1, onion, id).unwrap();
 
@@ -907,7 +910,7 @@ fn test_monitor_update_raa_while_paused() {
 
 	let (route, our_payment_hash_2, payment_preimage_2, our_payment_secret_2) =
 		get_route_and_payment_hash!(nodes[1], nodes[0], 1000000);
-	let onion_2 = RecipientOnionFields::secret_only(our_payment_secret_2);
+	let onion_2 = RecipientOnionFields::secret_only(our_payment_secret_2, 1000000);
 	let id_2 = PaymentId(our_payment_hash_2.0);
 	nodes[1].node.send_payment_with_route(route, our_payment_hash_2, onion_2, id_2).unwrap();
 
@@ -969,6 +972,7 @@ fn do_test_monitor_update_fail_raa(test_ignore_second_cs: bool) {
 	let node_cfgs = create_node_cfgs(3, &chanmon_cfgs);
 	let node_chanmgrs = create_node_chanmgrs(3, &node_cfgs, &[None, None, None]);
 	let mut nodes = create_network(3, &node_cfgs, &node_chanmgrs);
+	nodes[1].disable_monitor_completeness_assertion();
 
 	let node_a_id = nodes[0].node.get_our_node_id();
 	let node_b_id = nodes[1].node.get_our_node_id();
@@ -1008,7 +1012,7 @@ fn do_test_monitor_update_fail_raa(test_ignore_second_cs: bool) {
 	// holding cell.
 	let (route, payment_hash_2, payment_preimage_2, payment_secret_2) =
 		get_route_and_payment_hash!(nodes[0], nodes[2], 1000000);
-	let onion_2 = RecipientOnionFields::secret_only(payment_secret_2);
+	let onion_2 = RecipientOnionFields::secret_only(payment_secret_2, 1000000);
 	let id_2 = PaymentId(payment_hash_2.0);
 	nodes[0].node.send_payment_with_route(route, payment_hash_2, onion_2, id_2).unwrap();
 	check_added_monitors(&nodes[0], 1);
@@ -1034,7 +1038,7 @@ fn do_test_monitor_update_fail_raa(test_ignore_second_cs: bool) {
 	// being paused waiting a monitor update.
 	let (route, payment_hash_3, _, payment_secret_3) =
 		get_route_and_payment_hash!(nodes[0], nodes[2], 1000000);
-	let onion_3 = RecipientOnionFields::secret_only(payment_secret_3);
+	let onion_3 = RecipientOnionFields::secret_only(payment_secret_3, 1000000);
 	let id_3 = PaymentId(payment_hash_3.0);
 	nodes[0].node.send_payment_with_route(route, payment_hash_3, onion_3, id_3).unwrap();
 	check_added_monitors(&nodes[0], 1);
@@ -1055,7 +1059,7 @@ fn do_test_monitor_update_fail_raa(test_ignore_second_cs: bool) {
 		// Try to route another payment backwards from 2 to make sure 1 holds off on responding
 		let (route, payment_hash_4, payment_preimage_4, payment_secret_4) =
 			get_route_and_payment_hash!(nodes[2], nodes[0], 1000000);
-		let onion_4 = RecipientOnionFields::secret_only(payment_secret_4);
+		let onion_4 = RecipientOnionFields::secret_only(payment_secret_4, 1000000);
 		let id_4 = PaymentId(payment_hash_4.0);
 		nodes[2].node.send_payment_with_route(route, payment_hash_4, onion_4, id_4).unwrap();
 		check_added_monitors(&nodes[2], 1);
@@ -1382,20 +1386,20 @@ fn raa_no_response_awaiting_raa_state() {
 	let (route, payment_hash_1, payment_preimage_1, payment_secret_1) =
 		get_route_and_payment_hash!(nodes[0], nodes[1], 1000000);
 	let (payment_preimage_2, payment_hash_2, payment_secret_2) =
-		get_payment_preimage_hash!(nodes[1]);
+		get_payment_preimage_hash(&nodes[1], None, None);
 	let (payment_preimage_3, payment_hash_3, payment_secret_3) =
-		get_payment_preimage_hash!(nodes[1]);
+		get_payment_preimage_hash(&nodes[1], None, None);
 
 	// Queue up two payments - one will be delivered right away, one immediately goes into the
 	// holding cell as nodes[0] is AwaitingRAA. Ultimately this allows us to deliver an RAA
 	// immediately after a CS. By setting failing the monitor update failure from the CS (which
 	// requires only an RAA response due to AwaitingRAA) we can deliver the RAA and require the CS
 	// generation during RAA while in monitor-update-failed state.
-	let onion_1 = RecipientOnionFields::secret_only(payment_secret_1);
+	let onion_1 = RecipientOnionFields::secret_only(payment_secret_1, 1000000);
 	let id_1 = PaymentId(payment_hash_1.0);
 	nodes[0].node.send_payment_with_route(route.clone(), payment_hash_1, onion_1, id_1).unwrap();
 	check_added_monitors(&nodes[0], 1);
-	let onion_2 = RecipientOnionFields::secret_only(payment_secret_2);
+	let onion_2 = RecipientOnionFields::secret_only(payment_secret_2, 1000000);
 	let id_2 = PaymentId(payment_hash_2.0);
 	nodes[0].node.send_payment_with_route(route.clone(), payment_hash_2, onion_2, id_2).unwrap();
 	check_added_monitors(&nodes[0], 0);
@@ -1444,7 +1448,7 @@ fn raa_no_response_awaiting_raa_state() {
 	// We send a third payment here, which is somewhat of a redundant test, but the
 	// chanmon_fail_consistency test required it to actually find the bug (by seeing out-of-sync
 	// commitment transaction states) whereas here we can explicitly check for it.
-	let onion_3 = RecipientOnionFields::secret_only(payment_secret_3);
+	let onion_3 = RecipientOnionFields::secret_only(payment_secret_3, 1000000);
 	let id_3 = PaymentId(payment_hash_3.0);
 	nodes[0].node.send_payment_with_route(route, payment_hash_3, onion_3, id_3).unwrap();
 	check_added_monitors(&nodes[0], 0);
@@ -1500,6 +1504,7 @@ fn claim_while_disconnected_monitor_update_fail() {
 	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
 	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
 	let mut nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	nodes[1].disable_monitor_completeness_assertion();
 
 	let node_a_id = nodes[0].node.get_our_node_id();
 	let node_b_id = nodes[1].node.get_our_node_id();
@@ -1546,7 +1551,7 @@ fn claim_while_disconnected_monitor_update_fail() {
 	// the monitor still failed
 	let (route, payment_hash_2, payment_preimage_2, payment_secret_2) =
 		get_route_and_payment_hash!(nodes[0], nodes[1], 1000000);
-	let onion_2 = RecipientOnionFields::secret_only(payment_secret_2);
+	let onion_2 = RecipientOnionFields::secret_only(payment_secret_2, 1000000);
 	let id_2 = PaymentId(payment_hash_2.0);
 	nodes[0].node.send_payment_with_route(route, payment_hash_2, onion_2, id_2).unwrap();
 	check_added_monitors(&nodes[0], 1);
@@ -1653,7 +1658,7 @@ fn monitor_failed_no_reestablish_response() {
 	// on receipt).
 	let (route, payment_hash_1, payment_preimage_1, payment_secret_1) =
 		get_route_and_payment_hash!(nodes[0], nodes[1], 1000000);
-	let onion = RecipientOnionFields::secret_only(payment_secret_1);
+	let onion = RecipientOnionFields::secret_only(payment_secret_1, 1000000);
 	let id = PaymentId(payment_hash_1.0);
 	nodes[0].node.send_payment_with_route(route, payment_hash_1, onion, id).unwrap();
 	check_added_monitors(&nodes[0], 1);
@@ -1727,6 +1732,7 @@ fn first_message_on_recv_ordering() {
 	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
 	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
 	let mut nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	nodes[1].disable_monitor_completeness_assertion();
 
 	let node_a_id = nodes[0].node.get_our_node_id();
 	let node_b_id = nodes[1].node.get_our_node_id();
@@ -1737,7 +1743,7 @@ fn first_message_on_recv_ordering() {
 	// can deliver it and fail the monitor update.
 	let (route, payment_hash_1, payment_preimage_1, payment_secret_1) =
 		get_route_and_payment_hash!(nodes[0], nodes[1], 1000000);
-	let onion_1 = RecipientOnionFields::secret_only(payment_secret_1);
+	let onion_1 = RecipientOnionFields::secret_only(payment_secret_1, 1000000);
 	let id_1 = PaymentId(payment_hash_1.0);
 	nodes[0].node.send_payment_with_route(route, payment_hash_1, onion_1, id_1).unwrap();
 	check_added_monitors(&nodes[0], 1);
@@ -1761,7 +1767,7 @@ fn first_message_on_recv_ordering() {
 	// Route the second payment, generating an update_add_htlc/commitment_signed
 	let (route, payment_hash_2, payment_preimage_2, payment_secret_2) =
 		get_route_and_payment_hash!(nodes[0], nodes[1], 1000000);
-	let onion_2 = RecipientOnionFields::secret_only(payment_secret_2);
+	let onion_2 = RecipientOnionFields::secret_only(payment_secret_2, 1000000);
 	let id_2 = PaymentId(payment_hash_2.0);
 	nodes[0].node.send_payment_with_route(route, payment_hash_2, onion_2, id_2).unwrap();
 
@@ -1854,7 +1860,7 @@ fn test_monitor_update_fail_claim() {
 
 	let (route, payment_hash_2, _, payment_secret_2) =
 		get_route_and_payment_hash!(nodes[2], nodes[0], 1_000_000);
-	let onion_2 = RecipientOnionFields::secret_only(payment_secret_2);
+	let onion_2 = RecipientOnionFields::secret_only(payment_secret_2, 1_000_000);
 	let id_2 = PaymentId(payment_hash_2.0);
 	nodes[2].node.send_payment_with_route(route.clone(), payment_hash_2, onion_2, id_2).unwrap();
 	check_added_monitors(&nodes[2], 1);
@@ -1872,9 +1878,9 @@ fn test_monitor_update_fail_claim() {
 	do_commitment_signed_dance(&nodes[1], &nodes[2], &payment_event.commitment_msg, false, true);
 	expect_htlc_failure_conditions(nodes[1].node.get_and_clear_pending_events(), &[]);
 
-	let (_, payment_hash_3, payment_secret_3) = get_payment_preimage_hash!(nodes[0]);
+	let (_, payment_hash_3, payment_secret_3) = get_payment_preimage_hash(&nodes[0], None, None);
 	let id_3 = PaymentId(payment_hash_3.0);
-	let onion_3 = RecipientOnionFields::secret_only(payment_secret_3);
+	let onion_3 = RecipientOnionFields::secret_only(payment_secret_3, 1_000_000);
 	nodes[2].node.send_payment_with_route(route, payment_hash_3, onion_3, id_3).unwrap();
 	check_added_monitors(&nodes[2], 1);
 
@@ -1998,7 +2004,7 @@ fn test_monitor_update_on_pending_forwards() {
 
 	let (route, payment_hash_2, payment_preimage_2, payment_secret_2) =
 		get_route_and_payment_hash!(nodes[2], nodes[0], 1000000);
-	let onion = RecipientOnionFields::secret_only(payment_secret_2);
+	let onion = RecipientOnionFields::secret_only(payment_secret_2, 1000000);
 	let id = PaymentId(payment_hash_2.0);
 	nodes[2].node.send_payment_with_route(route, payment_hash_2, onion, id).unwrap();
 	check_added_monitors(&nodes[2], 1);
@@ -2069,7 +2075,7 @@ fn monitor_update_claim_fail_no_response() {
 	// Now start forwarding a second payment, skipping the last RAA so B is in AwaitingRAA
 	let (route, payment_hash_2, payment_preimage_2, payment_secret_2) =
 		get_route_and_payment_hash!(nodes[0], nodes[1], 1000000);
-	let onion = RecipientOnionFields::secret_only(payment_secret_2);
+	let onion = RecipientOnionFields::secret_only(payment_secret_2, 1000000);
 	let id = PaymentId(payment_hash_2.0);
 	nodes[0].node.send_payment_with_route(route, payment_hash_2, onion, id).unwrap();
 	check_added_monitors(&nodes[0], 1);
@@ -2309,6 +2315,7 @@ fn test_path_paused_mpp() {
 	route.paths[1].hops[0].pubkey = node_c_id;
 	route.paths[1].hops[0].short_channel_id = chan_2_ann.contents.short_channel_id;
 	route.paths[1].hops[1].short_channel_id = chan_4_id;
+	route.route_params.final_value_msat *= 2;
 
 	// Set it so that the first monitor update (for the path 0 -> 1 -> 3) succeeds, but the second
 	// (for the path 0 -> 2 -> 3) fails.
@@ -2316,7 +2323,7 @@ fn test_path_paused_mpp() {
 	chanmon_cfgs[0].persister.set_update_ret(ChannelMonitorUpdateStatus::InProgress);
 
 	// The first path should have succeeded with the second getting a MonitorUpdateInProgress err.
-	let onion = RecipientOnionFields::secret_only(payment_secret);
+	let onion = RecipientOnionFields::secret_only(payment_secret, 200000);
 	let id = PaymentId(payment_hash.0);
 	nodes[0].node.send_payment_with_route(route, payment_hash, onion, id).unwrap();
 	check_added_monitors(&nodes[0], 2);
@@ -2372,7 +2379,7 @@ fn test_pending_update_fee_ack_on_reconnect() {
 
 	let (route, payment_hash, payment_preimage, payment_secret) =
 		get_route_and_payment_hash!(&nodes[1], nodes[0], 1_000_000);
-	let onion = RecipientOnionFields::secret_only(payment_secret);
+	let onion = RecipientOnionFields::secret_only(payment_secret, 1_000_000);
 	let id = PaymentId(payment_hash.0);
 	nodes[1].node.send_payment_with_route(route, payment_hash, onion, id).unwrap();
 	check_added_monitors(&nodes[1], 1);
@@ -2509,7 +2516,7 @@ fn test_fail_htlc_on_broadcast_after_claim() {
 	mine_transaction(&nodes[1], &bs_txn[0]);
 	let reason = ClosureReason::CommitmentTxConfirmed;
 	check_closed_event(&nodes[1], 1, reason, &[node_c_id], 100000);
-	check_closed_broadcast!(nodes[1], true);
+	check_closed_broadcast(&nodes[1], 1, true);
 	connect_blocks(&nodes[1], ANTI_REORG_DELAY - 1);
 	check_added_monitors(&nodes[1], 1);
 	expect_and_process_pending_htlcs_and_htlc_handling_failed(
@@ -2663,7 +2670,7 @@ fn do_channel_holding_cell_serialize(disconnect: bool, reload_a: bool) {
 	let (route, payment_hash_1, payment_preimage_1, payment_secret_1) =
 		get_route_and_payment_hash!(&nodes[0], nodes[1], 100000);
 	let (payment_preimage_2, payment_hash_2, payment_secret_2) =
-		get_payment_preimage_hash!(&nodes[1]);
+		get_payment_preimage_hash(&nodes[1], None, None);
 
 	// Do a really complicated dance to get an HTLC into the holding cell, with
 	// MonitorUpdateInProgress set but AwaitingRemoteRevoke unset. When this test was written, any
@@ -2687,14 +2694,14 @@ fn do_channel_holding_cell_serialize(disconnect: bool, reload_a: bool) {
 	// (c) will not be freed from the holding cell.
 	let (payment_preimage_0, payment_hash_0, ..) = route_payment(&nodes[1], &[&nodes[0]], 100_000);
 
-	let onion_1 = RecipientOnionFields::secret_only(payment_secret_1);
+	let onion_1 = RecipientOnionFields::secret_only(payment_secret_1, 100000);
 	let id_1 = PaymentId(payment_hash_1.0);
 	nodes[0].node.send_payment_with_route(route.clone(), payment_hash_1, onion_1, id_1).unwrap();
 	check_added_monitors(&nodes[0], 1);
 	let send = SendEvent::from_node(&nodes[0]);
 	assert_eq!(send.msgs.len(), 1);
 
-	let onion_2 = RecipientOnionFields::secret_only(payment_secret_2);
+	let onion_2 = RecipientOnionFields::secret_only(payment_secret_2, 100000);
 	let id_2 = PaymentId(payment_hash_2.0);
 	nodes[0].node.send_payment_with_route(route, payment_hash_2, onion_2, id_2).unwrap();
 	check_added_monitors(&nodes[0], 0);
@@ -2871,7 +2878,7 @@ fn do_test_reconnect_dup_htlc_claims(htlc_status: HTLCStatusAtDupClaim, second_f
 		// awaiting a remote revoke_and_ack from nodes[0].
 		let (route, second_payment_hash, _, second_payment_secret) =
 			get_route_and_payment_hash!(nodes[0], nodes[1], 100_000);
-		let onion_2 = RecipientOnionFields::secret_only(second_payment_secret);
+		let onion_2 = RecipientOnionFields::secret_only(second_payment_secret, 100_000);
 		let id_2 = PaymentId(second_payment_hash.0);
 		nodes[0].node.send_payment_with_route(route, second_payment_hash, onion_2, id_2).unwrap();
 		check_added_monitors(&nodes[0], 1);
@@ -3048,11 +3055,11 @@ fn test_temporary_error_during_shutdown() {
 		node_b_id,
 		&get_event_msg!(nodes[1], MessageSendEvent::SendClosingSigned, node_a_id),
 	);
-	let (_, closing_signed_a) = get_closing_signed_broadcast!(nodes[0].node, node_b_id);
+	let (_, closing_signed_a) = get_closing_signed_broadcast(&nodes[0], node_b_id);
 	let txn_a = nodes[0].tx_broadcaster.txn_broadcasted.lock().unwrap().split_off(0);
 
 	nodes[1].node.handle_closing_signed(node_a_id, &closing_signed_a.unwrap());
-	let (_, none_b) = get_closing_signed_broadcast!(nodes[1].node, node_a_id);
+	let (_, none_b) = get_closing_signed_broadcast(&nodes[1], node_a_id);
 	assert!(none_b.is_none());
 	let txn_b = nodes[1].tx_broadcaster.txn_broadcasted.lock().unwrap().split_off(0);
 
@@ -3234,7 +3241,13 @@ fn do_test_outbound_reload_without_init_mon(use_0conf: bool) {
 			if use_0conf {
 				nodes[1]
 					.node
-					.accept_inbound_channel_from_trusted_peer_0conf(&chan_id, &node_a_id, 0, None)
+					.accept_inbound_channel_from_trusted_peer(
+						&chan_id,
+						&node_a_id,
+						0,
+						TrustedChannelFeatures::ZeroConf,
+						None,
+					)
 					.unwrap();
 			} else {
 				nodes[1].node.accept_inbound_channel(&chan_id, &node_a_id, 0, None).unwrap();
@@ -3343,7 +3356,13 @@ fn do_test_inbound_reload_without_init_mon(use_0conf: bool, lock_commitment: boo
 			if use_0conf {
 				nodes[1]
 					.node
-					.accept_inbound_channel_from_trusted_peer_0conf(&chan_id, &node_a_id, 0, None)
+					.accept_inbound_channel_from_trusted_peer(
+						&chan_id,
+						&node_a_id,
+						0,
+						TrustedChannelFeatures::ZeroConf,
+						None,
+					)
 					.unwrap();
 			} else {
 				nodes[1].node.accept_inbound_channel(&chan_id, &node_a_id, 0, None).unwrap();
@@ -3519,8 +3538,9 @@ fn do_test_blocked_chan_preimage_release(completion_mode: BlockedUpdateComplMode
 			.node
 			.handle_commitment_signed_batch_test(node_a_id, &as_htlc_fulfill.commitment_signed);
 		check_added_monitors(&nodes[1], 1);
-		let (a, raa) = do_main_commitment_signed_dance(&nodes[1], &nodes[0], false);
+		let (a, raa, holding_cell) = do_main_commitment_signed_dance(&nodes[1], &nodes[0], false);
 		assert!(a.is_none());
+		assert!(holding_cell.is_empty());
 
 		nodes[1].node.handle_revoke_and_ack(node_a_id, &raa);
 		check_added_monitors(&nodes[1], 1);
@@ -3847,6 +3867,7 @@ fn do_test_durable_preimages_on_closed_channel(
 	// Now reload node B
 	let manager_b = nodes[1].node.encode();
 	reload_node!(nodes[1], &manager_b, &[&mon_ab, &mon_bc], persister, chain_mon, node_b_reload);
+	nodes[1].disable_monitor_completeness_assertion();
 
 	nodes[0].node.peer_disconnected(node_b_id);
 	nodes[2].node.peer_disconnected(node_b_id);
@@ -3896,11 +3917,28 @@ fn do_test_durable_preimages_on_closed_channel(
 	}
 	if !close_chans_before_reload {
 		check_closed_broadcast(&nodes[1], 1, false);
-		let reason = ClosureReason::CommitmentTxConfirmed;
-		check_closed_event(&nodes[1], 1, reason, &[node_a_id], 100000);
+		// When hold=false, get_and_clear_pending_events also triggers
+		// process_background_events (replaying the preimage and force-close updates)
+		// and resolves the deferred completions, firing PaymentForwarded alongside
+		// ChannelClosed. When hold=true, only ChannelClosed fires.
+		let evs = nodes[1].node.get_and_clear_pending_events();
+		let expected = if hold_post_reload_mon_update { 1 } else { 2 };
+		assert_eq!(evs.len(), expected, "{:?}", evs);
+		assert!(evs.iter().any(|e| matches!(
+			e,
+			Event::ChannelClosed { reason: ClosureReason::CommitmentTxConfirmed, .. }
+		)));
+		if !hold_post_reload_mon_update {
+			assert!(evs.iter().any(|e| matches!(e, Event::PaymentForwarded { .. })));
+			check_added_monitors(&nodes[1], mons_added);
+		}
 	}
 	nodes[1].node.timer_tick_occurred();
-	check_added_monitors(&nodes[1], mons_added);
+	// For !close_chans_before_reload && !hold, background events were already replayed
+	// during get_and_clear_pending_events above, so timer_tick adds no monitors.
+	let expected_mons =
+		if !close_chans_before_reload && !hold_post_reload_mon_update { 0 } else { mons_added };
+	check_added_monitors(&nodes[1], expected_mons);
 
 	// Finally, check that B created a payment preimage transaction and close out the payment.
 	let bs_txn = nodes[1].tx_broadcaster.txn_broadcasted.lock().unwrap().split_off(0);
@@ -3915,39 +3953,61 @@ fn do_test_durable_preimages_on_closed_channel(
 	check_closed_broadcast(&nodes[0], 1, false);
 	expect_payment_sent(&nodes[0], payment_preimage, None, true, true);
 
+	if close_chans_before_reload && !hold_post_reload_mon_update {
+		// For close_chans_before_reload with hold=false, the deferred completions
+		// haven't been processed yet. Trigger process_pending_monitor_events now.
+		let _ = nodes[1].node.get_and_clear_pending_msg_events();
+		check_added_monitors(&nodes[1], 0);
+	}
+
 	if !close_chans_before_reload || close_only_a {
 		// Make sure the B<->C channel is still alive and well by sending a payment over it.
 		let mut reconnect_args = ReconnectArgs::new(&nodes[1], &nodes[2]);
 		reconnect_args.pending_responding_commitment_signed.1 = true;
-		// The B<->C `ChannelMonitorUpdate` shouldn't be allowed to complete, which is the
-		// equivalent to the responding `commitment_signed` being a duplicate for node B, thus we
-		// need to set the `pending_responding_commitment_signed_dup` flag.
-		reconnect_args.pending_responding_commitment_signed_dup_monitor.1 = true;
+		if hold_post_reload_mon_update {
+			// When the A-B update is still InProgress, B-C monitor updates are blocked,
+			// so the responding commitment_signed is a duplicate that generates no update.
+			reconnect_args.pending_responding_commitment_signed_dup_monitor.1 = true;
+		}
 		reconnect_args.pending_raa.1 = true;
 
 		reconnect_nodes(reconnect_args);
 	}
 
-	// Once the blocked `ChannelMonitorUpdate` *finally* completes, the pending
-	// `PaymentForwarded` event will finally be released.
-	let (_, ab_update_id) = nodes[1].chain_monitor.get_latest_mon_update_id(chan_id_ab);
-	nodes[1].chain_monitor.chain_monitor.force_channel_monitor_updated(chan_id_ab, ab_update_id);
+	if hold_post_reload_mon_update {
+		// When the persister returned InProgress, we need to manually complete the
+		// A-B monitor update to unblock the PaymentForwarded completion action.
+		let (_, ab_update_id) = nodes[1].chain_monitor.get_latest_mon_update_id(chan_id_ab);
+		nodes[1]
+			.chain_monitor
+			.chain_monitor
+			.force_channel_monitor_updated(chan_id_ab, ab_update_id);
+	}
 
 	// If the A<->B channel was closed before we reload, we'll replay the claim against it on
 	// reload, causing the `PaymentForwarded` event to get replayed.
 	let evs = nodes[1].node.get_and_clear_pending_events();
-	assert_eq!(evs.len(), if close_chans_before_reload { 2 } else { 1 });
-	for ev in evs {
-		if let Event::PaymentForwarded { .. } = ev {
-		} else {
-			panic!();
+	if !close_chans_before_reload && !hold_post_reload_mon_update {
+		// PaymentForwarded already fired during get_and_clear_pending_events above.
+		assert!(evs.is_empty(), "{:?}", evs);
+	} else {
+		assert_eq!(evs.len(), if close_chans_before_reload { 2 } else { 1 }, "{:?}", evs);
+		for ev in evs {
+			if let Event::PaymentForwarded { claim_from_onchain_tx, next_htlcs, .. } = ev {
+				if !claim_from_onchain_tx {
+					assert!(next_htlcs[0].user_channel_id.is_some())
+				}
+			} else {
+				panic!("Unexpected event: {:?}", ev);
+			}
 		}
 	}
 
 	if !close_chans_before_reload || close_only_a {
-		// Once we call `process_pending_events` the final `ChannelMonitor` for the B<->C channel
-		// will fly, removing the payment preimage from it.
-		check_added_monitors(&nodes[1], 1);
+		if hold_post_reload_mon_update {
+			// The B-C monitor update from the completion action fires now.
+			check_added_monitors(&nodes[1], 1);
+		}
 		assert!(nodes[1].node.get_and_clear_pending_events().is_empty());
 		send_payment(&nodes[1], &[&nodes[2]], 100_000);
 	}
@@ -4037,7 +4097,7 @@ fn do_test_reload_mon_update_completion_actions(close_during_reload: bool) {
 		};
 		nodes[0].node.force_close_broadcasting_latest_txn(&chan_id_ab, &node_b_id, msg).unwrap();
 		check_added_monitors(&nodes[0], 1);
-		check_closed_broadcast!(nodes[0], true);
+		check_closed_broadcast(&nodes[0], 1, true);
 		check_closed_event(&nodes[0], 1, reason, &[node_b_id], 100_000);
 		let as_closing_tx = nodes[0].tx_broadcaster.txn_broadcasted.lock().unwrap().split_off(0);
 		mine_transaction_without_consistency_checks(&nodes[1], &as_closing_tx[0]);
@@ -4148,7 +4208,7 @@ fn do_test_glacial_peer_cant_hang(hold_chan_a: bool) {
 
 		// With the A<->B preimage persistence not yet complete, the B<->C channel is stuck
 		// waiting.
-		let onion_2 = RecipientOnionFields::secret_only(payment_secret_2);
+		let onion_2 = RecipientOnionFields::secret_only(payment_secret_2, 1_000_000);
 		let id_2 = PaymentId(payment_hash_2.0);
 		nodes[1].node.send_payment_with_route(route, payment_hash_2, onion_2, id_2).unwrap();
 		check_added_monitors(&nodes[1], 0);
@@ -4246,7 +4306,7 @@ fn do_test_partial_claim_mon_update_compl_actions(reload_a: bool, reload_b: bool
 	let chan_4_scid = chan_4_update.contents.short_channel_id;
 
 	let (mut route, payment_hash, preimage, payment_secret) =
-		get_route_and_payment_hash!(&nodes[0], nodes[3], 100000);
+		get_route_and_payment_hash!(&nodes[0], nodes[3], 100_000);
 	let path = route.paths[0].clone();
 	route.paths.push(path);
 	route.paths[0].hops[0].pubkey = node_b_id;
@@ -4255,6 +4315,8 @@ fn do_test_partial_claim_mon_update_compl_actions(reload_a: bool, reload_b: bool
 	route.paths[1].hops[0].pubkey = node_c_id;
 	route.paths[1].hops[0].short_channel_id = chan_2_scid;
 	route.paths[1].hops[1].short_channel_id = chan_4_scid;
+	route.route_params.final_value_msat *= 2;
+
 	let paths = &[&[&nodes[1], &nodes[3]][..], &[&nodes[2], &nodes[3]][..]];
 	send_along_route_with_secret(&nodes[0], route, paths, 200_000, payment_hash, payment_secret);
 
@@ -4488,13 +4550,13 @@ fn test_claim_to_closed_channel_blocks_forwarded_preimage_removal() {
 	check_added_monitors(&nodes[0], 1);
 	let a_reason = ClosureReason::HolderForceClosed { broadcasted_latest_txn: Some(true), message };
 	check_closed_event(&nodes[0], 1, a_reason, &[node_b_id], 1000000);
-	check_closed_broadcast!(nodes[0], true);
+	check_closed_broadcast(&nodes[0], 1, true);
 
 	let as_commit_tx = nodes[0].tx_broadcaster.txn_broadcasted.lock().unwrap().split_off(0);
 	assert_eq!(as_commit_tx.len(), 1);
 
 	mine_transaction(&nodes[1], &as_commit_tx[0]);
-	check_closed_broadcast!(nodes[1], true);
+	check_closed_broadcast(&nodes[1], 1, true);
 	check_added_monitors(&nodes[1], 1);
 	let b_reason = ClosureReason::CommitmentTxConfirmed;
 	check_closed_event(&nodes[1], 1, b_reason, &[node_a_id], 1000000);
@@ -4566,13 +4628,13 @@ fn test_claim_to_closed_channel_blocks_claimed_event() {
 	check_added_monitors(&nodes[0], 1);
 	let a_reason = ClosureReason::HolderForceClosed { broadcasted_latest_txn: Some(true), message };
 	check_closed_event(&nodes[0], 1, a_reason, &[node_b_id], 1000000);
-	check_closed_broadcast!(nodes[0], true);
+	check_closed_broadcast(&nodes[0], 1, true);
 
 	let as_commit_tx = nodes[0].tx_broadcaster.txn_broadcasted.lock().unwrap().split_off(0);
 	assert_eq!(as_commit_tx.len(), 1);
 
 	mine_transaction(&nodes[1], &as_commit_tx[0]);
-	check_closed_broadcast!(nodes[1], true);
+	check_closed_broadcast(&nodes[1], 1, true);
 	check_added_monitors(&nodes[1], 1);
 	let b_reason = ClosureReason::CommitmentTxConfirmed;
 	check_closed_event(&nodes[1], 1, b_reason, &[node_a_id], 1000000);
@@ -4594,6 +4656,7 @@ fn test_claim_to_closed_channel_blocks_claimed_event() {
 #[test]
 #[cfg(all(feature = "std", not(target_os = "windows")))]
 fn test_single_channel_multiple_mpp() {
+	use crate::util::config::UserConfig;
 	use std::sync::atomic::{AtomicBool, Ordering};
 
 	// Test what happens when we attempt to claim an MPP with many parts that came to us through
@@ -4605,7 +4668,11 @@ fn test_single_channel_multiple_mpp() {
 	// for more info.
 	let chanmon_cfgs = create_chanmon_cfgs(9);
 	let node_cfgs = create_node_cfgs(9, &chanmon_cfgs);
-	let configs = [None, None, None, None, None, None, None, None, None];
+	let mut config = test_default_channel_config();
+	// Set the percentage to the default value at the time this test was written
+	config.channel_handshake_config.announced_channel_max_inbound_htlc_value_in_flight_percentage =
+		10;
+	let configs: [Option<UserConfig>; 9] = core::array::from_fn(|_| Some(config.clone()));
 	let node_chanmgrs = create_node_chanmgrs(9, &node_cfgs, &configs);
 	let mut nodes = create_network(9, &node_cfgs, &node_chanmgrs);
 
@@ -4918,6 +4985,7 @@ fn native_async_persist() {
 		native_async_persister,
 		Arc::clone(&keys_manager),
 		keys_manager.get_peer_storage_key(),
+		false,
 	);
 
 	// Write the initial ChannelMonitor async, testing primarily that the `MonitorEvent::Completed`
@@ -5093,8 +5161,9 @@ fn test_mpp_claim_to_holding_cell() {
 	send_along_route_with_secret(&nodes[0], route, paths, 500_000, paymnt_hash_1, payment_secret);
 
 	// Put the C <-> D channel into AwaitingRaa
-	let (preimage_2, paymnt_hash_2, payment_secret_2) = get_payment_preimage_hash!(nodes[3]);
-	let onion = RecipientOnionFields::secret_only(payment_secret_2);
+	let (preimage_2, paymnt_hash_2, payment_secret_2) =
+		get_payment_preimage_hash(&nodes[3], None, None);
+	let onion = RecipientOnionFields::secret_only(payment_secret_2, 400_000);
 	let id = PaymentId([42; 32]);
 	let pay_params = PaymentParameters::from_node_id(node_d_id, TEST_FINAL_CLTV);
 	let route_params = RouteParameters::from_payment_params_and_value(pay_params, 400_000);
@@ -5159,4 +5228,342 @@ fn test_mpp_claim_to_holding_cell() {
 	expect_and_process_pending_htlcs(&nodes[3], false);
 	expect_payment_claimable!(nodes[3], paymnt_hash_2, payment_secret_2, 400_000);
 	claim_payment(&nodes[2], &[&nodes[3]], preimage_2);
+}
+
+fn do_test_late_counterparty_commitment_update_after_funding_spend(fully_confirmed: bool) {
+	// Tests that when a ChannelMonitorUpdate containing a new counterparty commitment (with an
+	// outbound HTLC) is applied to a monitor that has already seen the funding output spent
+	// on-chain, the HTLC is properly failed back.
+	//
+	// This exercises the race condition where:
+	// 1. A sends an HTLC to B, creating a monitor update with LatestCounterpartyCommitmentTXInfo
+	// 2. In deferred-write mode, this update is queued but not applied to the in-memory monitor
+	// 3. B's commitment transaction (without the HTLC) is broadcast and confirmed
+	// 4. The queued update is flushed, applying the counterparty commitment to the monitor
+	// 5. The monitor detects the funding spend and fails the HTLC
+	//
+	// When `fully_confirmed` is true, ANTI_REORG_DELAY has fully passed before the flush, so
+	// funding_spend_confirmed is set. Otherwise, the FundingSpendConfirmation entry is still
+	// pending in onchain_events_awaiting_threshold_conf.
+
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs_deferred(2, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+
+	let node_b_id = nodes[1].node.get_our_node_id();
+
+	let chan_id = create_announced_chan_between_nodes(&nodes, 0, 1).2;
+
+	// Get B's commitment transaction before any HTLCs are added. This is the transaction that
+	// will be mined on-chain, simulating B broadcasting while A's monitor update is pending.
+	let bs_commitment_tx = get_local_commitment_txn!(nodes[1], chan_id);
+	assert_eq!(bs_commitment_tx.len(), 1);
+
+	// Pause auto-flush on A so that the monitor update from send_payment is queued but NOT
+	// applied to the in-memory monitor.
+	nodes[0].chain_monitor.pause_flush.store(true, Ordering::Release);
+
+	// Send a payment from A to B. The ChannelManager creates a LatestCounterpartyCommitmentTXInfo
+	// monitor update, but in deferred mode with pause_flush it remains queued.
+	let (route, payment_hash, _, payment_secret) =
+		get_route_and_payment_hash!(nodes[0], nodes[1], 1_000_000);
+	let payment_id = PaymentId(payment_hash.0);
+	nodes[0]
+		.node
+		.send_payment_with_route(
+			route,
+			payment_hash,
+			RecipientOnionFields::secret_only(payment_secret, 1_000_000),
+			payment_id,
+		)
+		.unwrap();
+	check_added_monitors(&nodes[0], 1);
+
+	// Mine B's (old) commitment transaction on A and advance blocks. When fully_confirmed,
+	// advance past ANTI_REORG_DELAY so FundingSpendConfirmation is consumed and
+	// funding_spend_confirmed is set. Otherwise, stop one block short so the entry remains
+	// in onchain_events_awaiting_threshold_conf.
+	mine_transaction(&nodes[0], &bs_commitment_tx[0]);
+	let extra_blocks = if fully_confirmed { ANTI_REORG_DELAY - 1 } else { ANTI_REORG_DELAY - 2 };
+	connect_blocks(&nodes[0], extra_blocks);
+
+	if fully_confirmed {
+		// The channel close event, error message, and ChannelForceClosed monitor update were
+		// generated during block connection. Consume them before flushing.
+		check_closed_event(
+			&nodes[0],
+			1,
+			ClosureReason::CommitmentTxConfirmed,
+			&[node_b_id],
+			100000,
+		);
+		check_closed_broadcast(&nodes[0], 1, true);
+		check_added_monitors(&nodes[0], 1);
+	}
+
+	// Flush the queued monitor updates. This applies the LatestCounterpartyCommitmentTXInfo
+	// (and ChannelForceClosed) to the monitor, which triggers fail_htlcs_from_update_after_
+	// funding_spend to create OnchainEvent::HTLCUpdate entries for the HTLC.
+	nodes[0].chain_monitor.pause_flush.store(false, Ordering::Release);
+	let pending_count = nodes[0].chain_monitor.chain_monitor.pending_operation_count();
+	nodes[0].chain_monitor.chain_monitor.flush(pending_count, &nodes[0].logger);
+
+	if !fully_confirmed {
+		// The channel close event, error message, and ChannelForceClosed monitor update were
+		// generated during block connection.
+		check_closed_event(
+			&nodes[0],
+			1,
+			ClosureReason::CommitmentTxConfirmed,
+			&[node_b_id],
+			100000,
+		);
+		check_closed_broadcast(&nodes[0], 1, true);
+		check_added_monitors(&nodes[0], 1);
+	}
+
+	// Advance ANTI_REORG_DELAY blocks so the OnchainEvent::HTLCUpdate entries (created at
+	// best_block.height during the flush) mature into MonitorEvent::HTLCEvent.
+	connect_blocks(&nodes[0], ANTI_REORG_DELAY);
+
+	// The ChannelManager processes the MonitorEvent::HTLCEvent and fails the payment.
+	expect_payment_failed_conditions(
+		&nodes[0],
+		payment_hash,
+		false,
+		PaymentFailedConditions::new(),
+	);
+	// The payment failure generates a ReleasePaymentComplete monitor update.
+	check_added_monitors(&nodes[0], 1);
+}
+
+#[test]
+fn test_late_counterparty_commitment_update_after_funding_spend() {
+	do_test_late_counterparty_commitment_update_after_funding_spend(false);
+}
+
+#[test]
+fn test_late_counterparty_commitment_update_after_funding_spend_fully_confirmed() {
+	do_test_late_counterparty_commitment_update_after_funding_spend(true);
+}
+
+fn do_test_late_counterparty_commitment_update_after_holder_commitment_spend(dust: bool) {
+	// Tests that when the confirmed spending transaction is a holder commitment, HTLCs that
+	// have non-dust outputs in the holder commitment are NOT failed by
+	// fail_htlcs_from_update_after_funding_spend (they'll be resolved on-chain via
+	// HTLC-timeout), while HTLCs only present in the late counterparty commitment update ARE
+	// failed.
+	//
+	// When `dust` is true, HTLC Y is a dust amount, verifying that dust HTLCs in late
+	// counterparty commitment updates are also correctly failed.
+	//
+	// Setup:
+	// 1. Route HTLC X from A to B (fully committed in both holder and counterparty commitments)
+	// 2. Grab A's holder commitment (which contains HTLC X)
+	// 3. Pause flush, then send HTLC Y from A to B (counterparty commitment update is queued)
+	// 4. Mine A's holder commitment (contains X but not Y)
+	// 5. Flush the queued update (contains both X and Y)
+	// 6. Verify: X is not failed by our code (on-chain output), Y is failed
+	// 7. Drive HTLC X to resolution via the on-chain HTLC-timeout path
+
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs_deferred(2, &chanmon_cfgs);
+	// Use legacy (non-anchor) channels so that the HTLC-timeout transaction is broadcast
+	// directly by the monitor rather than going through the BumpTransaction event path.
+	let legacy_cfg = test_legacy_channel_config();
+	let node_chanmgrs =
+		create_node_chanmgrs(2, &node_cfgs, &[Some(legacy_cfg.clone()), Some(legacy_cfg)]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+
+	let node_b_id = nodes[1].node.get_our_node_id();
+
+	let chan_id = create_announced_chan_between_nodes(&nodes, 0, 1).2;
+
+	// Route HTLC X fully (committed in both commitments).
+	let (_, payment_hash_x, ..) = route_payment(&nodes[0], &[&nodes[1]], 1_000_000);
+
+	// Get A's holder commitment which now contains HTLC X. For legacy (non-anchor) channels,
+	// the HTLC-timeout transaction is also returned.
+	let as_txn = get_local_commitment_txn!(nodes[0], chan_id);
+	let as_commitment_tx = &as_txn[0];
+	// Verify HTLC X is present as a non-dust output (commitment has HTLC-timeout tx too).
+	assert!(as_txn.len() >= 2, "Expected commitment + HTLC-timeout tx, got {}", as_txn.len());
+
+	// Pause flush so the next monitor update is queued.
+	nodes[0].chain_monitor.pause_flush.store(true, Ordering::Release);
+
+	// Send HTLC Y. When `dust` is true, 1000 msat (1 sat) is well below the dust limit and
+	// will not appear as an output in any commitment transaction. When false, 2_000_000 msat
+	// is non-dust. Either way, the LatestCounterpartyCommitmentTXInfo update (containing both
+	// X and Y) is queued in deferred mode.
+	let htlc_y_amount = if dust { 1_000 } else { 2_000_000 };
+	let (route_y, payment_hash_y, _, payment_secret_y) =
+		get_route_and_payment_hash!(nodes[0], nodes[1], htlc_y_amount);
+	let payment_id_y = PaymentId(payment_hash_y.0);
+	nodes[0]
+		.node
+		.send_payment_with_route(
+			route_y,
+			payment_hash_y,
+			RecipientOnionFields::secret_only(payment_secret_y, htlc_y_amount),
+			payment_id_y,
+		)
+		.unwrap();
+	check_added_monitors(&nodes[0], 1);
+
+	// Mine A's holder commitment (contains X but not Y).
+	mine_transaction(&nodes[0], as_commitment_tx);
+	connect_blocks(&nodes[0], ANTI_REORG_DELAY - 2);
+
+	// Flush the queued monitor updates.
+	nodes[0].chain_monitor.pause_flush.store(false, Ordering::Release);
+	let pending_count = nodes[0].chain_monitor.chain_monitor.pending_operation_count();
+	nodes[0].chain_monitor.chain_monitor.flush(pending_count, &nodes[0].logger);
+
+	check_closed_event(&nodes[0], 1, ClosureReason::CommitmentTxConfirmed, &[node_b_id], 100000);
+	check_closed_broadcast(&nodes[0], 1, true);
+	check_added_monitors(&nodes[0], 1);
+
+	// Advance ANTI_REORG_DELAY blocks so OnchainEvent::HTLCUpdate entries mature.
+	connect_blocks(&nodes[0], ANTI_REORG_DELAY);
+
+	// HTLC Y should be failed by our code. HTLC X has an on-chain output in the holder
+	// commitment and will be resolved via the HTLC-timeout path.
+	expect_payment_failed_conditions(
+		&nodes[0],
+		payment_hash_y,
+		false,
+		PaymentFailedConditions::new(),
+	);
+	check_added_monitors(&nodes[0], 1);
+
+	// Verify HTLC X was NOT failed (no payment failure event for it at this point).
+	assert!(nodes[0].node.get_and_clear_pending_events().is_empty());
+
+	// Drive HTLC X to resolution via the on-chain HTLC-timeout path. Connect blocks until we
+	// pass the CLTV expiry so the monitor broadcasts the HTLC-timeout transaction.
+	connect_blocks(&nodes[0], TEST_FINAL_CLTV);
+	let as_htlc_timeout_claim =
+		nodes[0].tx_broadcaster.txn_broadcasted.lock().unwrap().split_off(0);
+	assert_eq!(as_htlc_timeout_claim.len(), 1);
+	check_spends!(as_htlc_timeout_claim[0], as_commitment_tx);
+
+	// Mine the HTLC-timeout transaction and wait for ANTI_REORG_DELAY.
+	mine_transaction(&nodes[0], &as_htlc_timeout_claim[0]);
+	connect_blocks(&nodes[0], ANTI_REORG_DELAY - 1);
+
+	// HTLC X should now be resolved on-chain.
+	expect_payment_failed_conditions(
+		&nodes[0],
+		payment_hash_x,
+		false,
+		PaymentFailedConditions::new(),
+	);
+	check_added_monitors(&nodes[0], 1);
+}
+
+#[test]
+fn test_late_counterparty_commitment_update_after_holder_commitment_spend() {
+	do_test_late_counterparty_commitment_update_after_holder_commitment_spend(false);
+}
+
+#[test]
+fn test_late_counterparty_commitment_update_after_holder_commitment_spend_dust() {
+	do_test_late_counterparty_commitment_update_after_holder_commitment_spend(true);
+}
+
+#[test]
+fn test_monitor_update_after_funding_spend() {
+	// Test that monitor updates still work after a funding spend is detected by the
+	// ChainMonitor but before ChannelManager has processed the corresponding block.
+	//
+	// When the counterparty commitment transaction confirms (funding spend), the
+	// ChannelMonitor sets funding_spend_seen and no_further_updates_allowed() returns
+	// true. ChainMonitor overrides all subsequent update_channel results to InProgress
+	// to freeze the channel. These overridden updates complete via deferred completions
+	// in release_pending_monitor_events, so that MonitorUpdateCompletionActions (like
+	// PaymentClaimed) can still fire.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+
+	let node_a_id = nodes[0].node.get_our_node_id();
+
+	let (_, _, chan_id, _) = create_announced_chan_between_nodes(&nodes, 0, 1);
+
+	// Route payment 1 fully so B can claim it later.
+	let (payment_preimage_1, payment_hash_1, ..) =
+		route_payment(&nodes[0], &[&nodes[1]], 1_000_000);
+
+	// Get A's commitment tx (this is the "counterparty" commitment from B's perspective).
+	let as_commitment_tx = get_local_commitment_txn!(nodes[0], chan_id);
+	assert_eq!(as_commitment_tx.len(), 1);
+
+	// Confirm A's commitment tx on B's chain_monitor ONLY (not on B's ChannelManager).
+	// This sets funding_spend_seen in the monitor, making no_further_updates_allowed() true.
+	// We also update the best block on the chain_monitor so the broadcaster height is
+	// consistent when claiming HTLCs.
+	let (block_hash, height) = nodes[1].best_block_info();
+	let block = create_dummy_block(block_hash, height + 1, vec![as_commitment_tx[0].clone()]);
+	let txdata: Vec<_> = block.txdata.iter().enumerate().collect();
+	nodes[1].chain_monitor.chain_monitor.transactions_confirmed(&block.header, &txdata, height + 1);
+	nodes[1].chain_monitor.chain_monitor.best_block_updated(&block.header, height + 1);
+	nodes[1].blocks.lock().unwrap().push((block, height + 1));
+
+	// Send payment 2 from A to B.
+	let (route, payment_hash_2, _, payment_secret_2) =
+		get_route_and_payment_hash!(&nodes[0], nodes[1], 1_000_000);
+	nodes[0]
+		.node
+		.send_payment_with_route(
+			route,
+			payment_hash_2,
+			RecipientOnionFields::secret_only(payment_secret_2, 1_000_000),
+			PaymentId(payment_hash_2.0),
+		)
+		.unwrap();
+	check_added_monitors(&nodes[0], 1);
+
+	let mut events = nodes[0].node.get_and_clear_pending_msg_events();
+	assert_eq!(events.len(), 1);
+	let payment_event = SendEvent::from_event(events.remove(0));
+
+	nodes[1].node.handle_update_add_htlc(node_a_id, &payment_event.msgs[0]);
+
+	// B processes commitment_signed. The monitor applies the update but returns Err
+	// because no_further_updates_allowed() is true. ChainMonitor overrides to InProgress,
+	// freezing the channel.
+	nodes[1].node.handle_commitment_signed(node_a_id, &payment_event.commitment_msg[0]);
+	check_added_monitors(&nodes[1], 1);
+
+	// B claims payment 1. The preimage monitor update also returns InProgress (deferred),
+	// so no Completed-while-InProgress assertion fires.
+	nodes[1].node.claim_funds(payment_preimage_1);
+	check_added_monitors(&nodes[1], 1);
+
+	// First event cycle: the force-close MonitorEvent (CommitmentTxConfirmed) fires first,
+	// then the deferred completions resolve. The force-close generates a ChannelForceClosed
+	// update (also deferred), which blocks completion actions. So we only get ChannelClosed.
+	let events = nodes[1].node.get_and_clear_pending_events();
+	assert_eq!(events.len(), 1);
+	match &events[0] {
+		Event::ChannelClosed { reason: ClosureReason::CommitmentTxConfirmed, .. } => {},
+		_ => panic!("Unexpected event: {:?}", events[0]),
+	}
+	check_added_monitors(&nodes[1], 1);
+	nodes[1].node.get_and_clear_pending_msg_events();
+
+	// Second event cycle: the ChannelForceClosed deferred completion resolves, unblocking
+	// the PaymentClaimed completion action.
+	let events = nodes[1].node.get_and_clear_pending_events();
+	assert_eq!(events.len(), 1);
+	match &events[0] {
+		Event::PaymentClaimed { payment_hash, amount_msat, .. } => {
+			assert_eq!(payment_hash_1, *payment_hash);
+			assert_eq!(1_000_000, *amount_msat);
+		},
+		_ => panic!("Unexpected event: {:?}", events[0]),
+	}
 }

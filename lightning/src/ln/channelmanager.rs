@@ -26,7 +26,7 @@ use bitcoin::transaction::Transaction;
 use bitcoin::hash_types::{BlockHash, Txid};
 use bitcoin::hashes::hmac::Hmac;
 use bitcoin::hashes::sha256::Hash as Sha256;
-use bitcoin::hashes::{Hash, HashEngine, HmacEngine};
+use bitcoin::hashes::{Hash as CryptoHash, HashEngine, HmacEngine};
 
 use bitcoin::secp256k1::Secp256k1;
 use bitcoin::secp256k1::{PublicKey, SecretKey};
@@ -43,28 +43,29 @@ use crate::chain::chaininterface::{
 	TransactionType,
 };
 use crate::chain::channelmonitor::{
-	Balance, ChannelMonitor, ChannelMonitorUpdate, ChannelMonitorUpdateStep, MonitorEvent,
+	ChannelMonitor, ChannelMonitorUpdate, ChannelMonitorUpdateStep, MonitorEvent,
 	WithChannelMonitor, ANTI_REORG_DELAY, CLTV_CLAIM_BUFFER, HTLC_FAIL_BACK_BUFFER,
 	LATENCY_GRACE_PERIOD_BLOCKS, MAX_BLOCKS_FOR_CONF,
 };
 use crate::chain::transaction::{OutPoint, TransactionData};
-use crate::chain::{BestBlock, ChannelMonitorUpdateStatus, Confirm, Watch};
+use crate::chain::{BlockLocator, ChannelMonitorUpdateStatus, Confirm, Watch};
 use crate::events::{
 	self, ClosureReason, Event, EventHandler, EventsProvider, HTLCHandlingFailureType,
 	InboundChannelFunds, PaymentFailureReason, ReplayEvent,
 };
 use crate::events::{FundingInfo, PaidBolt12Invoice};
 use crate::ln::chan_utils::selected_commitment_sat_per_1000_weight;
-#[cfg(any(test, fuzzing))]
+#[cfg(any(test, fuzzing, feature = "_test_utils"))]
 use crate::ln::channel::QuiescentAction;
+use crate::ln::channel::QuiescentError;
 use crate::ln::channel::{
 	self, hold_time_since, Channel, ChannelError, ChannelUpdateStatus, DisconnectResult,
-	FundedChannel, FundingTxSigned, InboundUpdateAdd, InboundV1Channel, OutboundV1Channel,
-	PendingV2Channel, ReconnectionMsg, ShutdownResult, SpliceFundingFailed, StfuResponse,
+	FundedChannel, FundingTxSigned, InboundV1Channel, InteractiveTxMsgError, OutboundHop,
+	OutboundV1Channel, PendingV2Channel, ReconnectionMsg, ShutdownResult, StfuResponse,
 	UpdateFulfillCommitFetch, WithChannelContext,
 };
-use crate::ln::channel_state::ChannelDetails;
-use crate::ln::funding::SpliceContribution;
+use crate::ln::channel_state::{ChannelDetails, InboundHTLCReference, OutboundHTLCSource};
+use crate::ln::funding::{FundingContribution, FundingTemplate};
 use crate::ln::inbound_payment;
 use crate::ln::interactivetxs::InteractiveTxMessageSend;
 use crate::ln::msgs;
@@ -83,14 +84,13 @@ use crate::ln::onion_utils::{
 };
 use crate::ln::onion_utils::{process_fulfill_attribution_data, AttributionData};
 use crate::ln::our_peer_storage::{EncryptedOurPeerStorage, PeerStorageMonitorHolder};
-#[cfg(test)]
 use crate::ln::outbound_payment;
 #[cfg(any(test, feature = "_externalize_tests"))]
 use crate::ln::outbound_payment::PaymentSendFailure;
 use crate::ln::outbound_payment::{
-	Bolt11PaymentError, Bolt12PaymentError, OutboundPayments, PendingOutboundPayment,
-	ProbeSendFailure, RecipientCustomTlvs, RecipientOnionFields, Retry, RetryableInvoiceRequest,
-	RetryableSendFailure, SendAlongPathArgs, StaleExpiration,
+	Bolt11PaymentError, Bolt12PaymentError, NextTrampolineHopInfo, OutboundPayments,
+	PendingOutboundPayment, ProbeSendFailure, RecipientCustomTlvs, RecipientOnionFields, Retry,
+	RetryableInvoiceRequest, RetryableSendFailure, SendAlongPathArgs, StaleExpiration,
 };
 use crate::ln::types::ChannelId;
 use crate::offers::async_receive_offer_cache::AsyncReceiveOfferCache;
@@ -112,9 +112,9 @@ use crate::onion_message::messenger::{
 	MessageRouter, MessageSendInstructions, Responder, ResponseInstruction,
 };
 use crate::onion_message::offers::{OffersMessage, OffersMessageHandler};
-use crate::routing::gossip::NodeId;
+use crate::routing::gossip::{NodeId, RoutingFees};
 use crate::routing::router::{
-	BlindedTail, FixedRouter, InFlightHtlcs, Path, Payee, PaymentParameters, Route,
+	compute_fees, BlindedTail, FixedRouter, InFlightHtlcs, Path, Payee, PaymentParameters, Route,
 	RouteParameters, RouteParametersConfig, Router,
 };
 use crate::sign::ecdsa::EcdsaChannelSigner;
@@ -140,15 +140,6 @@ use crate::util::wakers::{Future, Notifier};
 
 #[cfg(test)]
 use crate::blinded_path::payment::BlindedPaymentPath;
-
-#[cfg(feature = "dnssec")]
-use {
-	crate::blinded_path::message::DNSResolverContext,
-	crate::onion_message::dns_resolution::{
-		DNSResolverMessage, DNSResolverMessageHandler, DNSSECProof, DNSSECQuery,
-	},
-	crate::onion_message::messenger::Destination,
-};
 
 #[cfg(c_bindings)]
 use {
@@ -183,6 +174,7 @@ use crate::ln::script::ShutdownScript;
 use core::borrow::Borrow;
 use core::cell::RefCell;
 use core::convert::Infallible;
+use core::hash::{Hash, Hasher};
 use core::ops::Deref;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use core::time::Duration;
@@ -230,11 +222,12 @@ pub enum PendingHTLCRouting {
 	},
 	/// An HTLC which should be forwarded on to another Trampoline node.
 	TrampolineForward {
-		/// The onion shared secret we build with the sender (or the preceding Trampoline node) used
-		/// to decrypt the onion.
+		/// The onion shared secret we build with the node that forwarded us this trampoline
+		/// forward (either the original sender, or a preceding Trampoline node), used to decrypt
+		/// the inner trampoline onion.
 		///
 		/// This is later used to encrypt failure packets in the event that the HTLC is failed.
-		incoming_shared_secret: [u8; 32],
+		trampoline_shared_secret: [u8; 32],
 		/// The onion which should be included in the forwarded HTLC, telling the next hop what to
 		/// do with the HTLC.
 		onion_packet: msgs::TrampolineOnionPacket,
@@ -244,6 +237,12 @@ pub enum PendingHTLCRouting {
 		blinded: Option<BlindedForward>,
 		/// The absolute CLTV of the inbound HTLC
 		incoming_cltv_expiry: u32,
+		/// MPP data for accumulating incoming HTLCs before dispatching an outbound payment.
+		incoming_multipath_data: Option<msgs::FinalOnionHopData>,
+		/// The amount that the next trampoline is expecting to receive.
+		next_trampoline_amt_msat: u64,
+		/// The CLTV expiry height that the next trampoline is expecting to receive.
+		next_trampoline_cltv_expiry: u32,
 	},
 	/// The onion indicates that this is a payment for an invoice (supposedly) generated by us.
 	///
@@ -449,7 +448,7 @@ pub(super) enum PendingHTLCStatus {
 pub(super) struct PendingAddHTLCInfo {
 	pub(super) forward_info: PendingHTLCInfo,
 
-	// These fields are produced in `forward_htlcs()` and consumed in
+	// These fields are set before calling `forward_htlcs()` and consumed in
 	// `process_pending_htlc_forwards()` for constructing the
 	// `HTLCSource::PreviousHopData` for failed and forwarded
 	// HTLCs.
@@ -473,12 +472,16 @@ impl PendingAddHTLCInfo {
 			PendingHTLCRouting::Receive { trampoline_shared_secret, .. } => {
 				trampoline_shared_secret
 			},
+			PendingHTLCRouting::TrampolineForward { trampoline_shared_secret, .. } => {
+				Some(trampoline_shared_secret)
+			},
 			_ => None,
 		};
 
 		HTLCPreviousHopData {
 			prev_outbound_scid_alias: self.prev_outbound_scid_alias,
 			user_channel_id: Some(self.prev_user_channel_id),
+			amount_msat: self.forward_info.incoming_amt_msat,
 			outpoint: self.prev_funding_outpoint,
 			channel_id: self.prev_channel_id,
 			counterparty_node_id: Some(self.prev_counterparty_node_id),
@@ -524,9 +527,8 @@ enum OnionPayload {
 	Spontaneous(PaymentPreimage),
 }
 
-/// HTLCs that are to us and can be failed/claimed by the user
 #[derive(PartialEq, Eq)]
-struct ClaimableHTLC {
+pub(super) struct MppPart {
 	prev_hop: HTLCPreviousHopData,
 	cltv_expiry: u32,
 	/// The amount (in msats) of this MPP part
@@ -534,25 +536,91 @@ struct ClaimableHTLC {
 	/// The amount (in msats) that the sender intended to be sent in this MPP
 	/// part (used for validating total MPP amount)
 	sender_intended_value: u64,
-	onion_payload: OnionPayload,
 	timer_ticks: u8,
 	/// The total value received for a payment (sum of all MPP parts if the payment is a MPP).
 	/// Gets set to the amount reported when pushing [`Event::PaymentClaimable`].
 	total_value_received: Option<u64>,
-	/// The sender intended sum total of all MPP parts specified in the onion
-	total_msat: u64,
+}
+
+impl MppPart {
+	#[cfg(test)]
+	pub(super) fn new(
+		prev_hop: HTLCPreviousHopData, value: u64, sender_intended_value: u64, cltv_expiry: u32,
+	) -> Self {
+		MppPart {
+			prev_hop,
+			cltv_expiry,
+			value,
+			sender_intended_value,
+			timer_ticks: 0,
+			total_value_received: None,
+		}
+	}
+
+	/// Returns a boolean indicating whether the HTLC has timed out on chain, accounting for a buffer
+	/// that gives us time to resolve it.
+	fn check_onchain_timeout(&self, height: u32) -> bool {
+		height >= self.cltv_expiry - HTLC_FAIL_BACK_BUFFER
+	}
+}
+
+impl PartialOrd for MppPart {
+	fn partial_cmp(&self, other: &MppPart) -> Option<cmp::Ordering> {
+		Some(self.cmp(other))
+	}
+}
+
+impl Ord for MppPart {
+	fn cmp(&self, other: &MppPart) -> cmp::Ordering {
+		let res = (self.prev_hop.channel_id, self.prev_hop.htlc_id)
+			.cmp(&(other.prev_hop.channel_id, other.prev_hop.htlc_id));
+		if res.is_eq() {
+			debug_assert!(self == other, "MppParts from the same source should be identical");
+		}
+		res
+	}
+}
+
+trait HasMppPart {
+	fn mpp_part(&self) -> &MppPart;
+	fn mpp_part_mut(&mut self) -> &mut MppPart;
+}
+
+impl HasMppPart for MppPart {
+	fn mpp_part(&self) -> &MppPart {
+		self
+	}
+	fn mpp_part_mut(&mut self) -> &mut MppPart {
+		self
+	}
+}
+
+/// Represents an incoming HTLC that can be claimed or failed by the user.
+#[derive(PartialEq, Eq)]
+struct ClaimableHTLC {
+	mpp_part: MppPart,
+	onion_payload: OnionPayload,
 	/// The extra fee our counterparty skimmed off the top of this HTLC.
 	counterparty_skimmed_fee_msat: Option<u64>,
+}
+
+impl HasMppPart for ClaimableHTLC {
+	fn mpp_part(&self) -> &MppPart {
+		&self.mpp_part
+	}
+	fn mpp_part_mut(&mut self) -> &mut MppPart {
+		&mut self.mpp_part
+	}
 }
 
 impl From<&ClaimableHTLC> for events::ClaimedHTLC {
 	fn from(val: &ClaimableHTLC) -> Self {
 		events::ClaimedHTLC {
-			counterparty_node_id: val.prev_hop.counterparty_node_id,
-			channel_id: val.prev_hop.channel_id,
-			user_channel_id: val.prev_hop.user_channel_id.unwrap_or(0),
-			cltv_expiry: val.cltv_expiry,
-			value_msat: val.value,
+			counterparty_node_id: val.mpp_part.prev_hop.counterparty_node_id,
+			channel_id: val.mpp_part.prev_hop.channel_id,
+			user_channel_id: val.mpp_part.prev_hop.user_channel_id.unwrap_or(0),
+			cltv_expiry: val.mpp_part.cltv_expiry,
+			value_msat: val.mpp_part.value,
 			counterparty_skimmed_fee_msat: val.counterparty_skimmed_fee_msat.unwrap_or(0),
 		}
 	}
@@ -565,12 +633,7 @@ impl PartialOrd for ClaimableHTLC {
 }
 impl Ord for ClaimableHTLC {
 	fn cmp(&self, other: &ClaimableHTLC) -> cmp::Ordering {
-		let res = (self.prev_hop.channel_id, self.prev_hop.htlc_id)
-			.cmp(&(other.prev_hop.channel_id, other.prev_hop.htlc_id));
-		if res.is_eq() {
-			debug_assert!(self == other, "ClaimableHTLCs from the same source should be identical");
-		}
-		res
+		self.mpp_part.cmp(&other.mpp_part)
 	}
 }
 
@@ -578,7 +641,7 @@ impl Ord for ClaimableHTLC {
 /// a payment and ensure idempotency in LDK.
 ///
 /// This is not exported to bindings users as we just use [u8; 32] directly
-#[derive(Hash, Copy, Clone, PartialEq, Eq)]
+#[derive(Copy, Clone, PartialEq, Eq)]
 pub struct PaymentId(pub [u8; Self::LENGTH]);
 
 impl PaymentId {
@@ -610,6 +673,13 @@ impl Borrow<[u8]> for PaymentId {
 	}
 }
 
+impl Hash for PaymentId {
+	fn hash<H: Hasher>(&self, state: &mut H) {
+		let slice: &[u8] = self.borrow();
+		Hash::hash(slice, state);
+	}
+}
+
 impl_fmt_traits! {
 	impl fmt_traits for PaymentId {
 		const LENGTH: usize = 32;
@@ -632,7 +702,7 @@ impl Readable for PaymentId {
 /// An identifier used to uniquely identify an intercepted HTLC to LDK.
 ///
 /// This is not exported to bindings users as we just use [u8; 32] directly
-#[derive(Hash, Copy, Clone, PartialEq, Eq)]
+#[derive(Copy, Clone, PartialEq, Eq)]
 pub struct InterceptId(pub [u8; 32]);
 
 impl InterceptId {
@@ -652,6 +722,14 @@ impl Borrow<[u8]> for InterceptId {
 		&self.0[..]
 	}
 }
+
+impl Hash for InterceptId {
+	fn hash<H: Hasher>(&self, state: &mut H) {
+		let slice: &[u8] = self.borrow();
+		Hash::hash(slice, state);
+	}
+}
+
 impl_fmt_traits! {
 	impl fmt_traits for InterceptId {
 		const LENGTH: usize = 32;
@@ -686,6 +764,20 @@ pub struct OptionalBolt11PaymentParams {
 	/// will ultimately fail once all pending paths have failed (generating an
 	/// [`Event::PaymentFailed`]).
 	pub retry_strategy: Retry,
+	/// If the payment being made from this node is part of a larger MPP payment from multiple
+	/// nodes (i.e. because a single payment is being made from multiple wallets), you can specify
+	/// the total amount being paid here.
+	///
+	/// If this is set, it must be at least the [`Bolt11Invoice::amount_milli_satoshis`] for the
+	/// invoice provided to [`ChannelManager::pay_for_bolt11_invoice`]. Further, if this is set,
+	/// the `amount_msats` provided to [`ChannelManager::pay_for_bolt11_invoice`] is allowed to be
+	/// lower than [`Bolt11Invoice::amount_milli_satoshis`] (as the payment we're making may be a
+	/// small part of the amount needed to meet the invoice's minimum).
+	///
+	/// If this is lower than the `amount_msats` passed to
+	/// [`ChannelManager::pay_for_bolt11_invoice`] the call will fail with
+	/// [`Bolt11PaymentError::InvalidAmount`].
+	pub declared_total_mpp_value_msat_override: Option<u64>,
 }
 
 impl Default for OptionalBolt11PaymentParams {
@@ -697,16 +789,12 @@ impl Default for OptionalBolt11PaymentParams {
 			retry_strategy: Retry::Timeout(core::time::Duration::from_secs(2)),
 			#[cfg(not(feature = "std"))]
 			retry_strategy: Retry::Attempts(3),
+			declared_total_mpp_value_msat_override: None,
 		}
 	}
 }
 
-/// Optional arguments to [`ChannelManager::pay_for_offer`]
-#[cfg_attr(
-	feature = "dnssec",
-	doc = "and [`ChannelManager::pay_for_offer_from_human_readable_name`]"
-)]
-/// .
+/// Optional arguments to [`ChannelManager::pay_for_offer`].
 ///
 /// These fields will often not need to be set, and the provided [`Self::default`] can be used.
 pub struct OptionalOfferPaymentParams {
@@ -742,13 +830,25 @@ impl Default for OptionalOfferPaymentParams {
 pub(crate) enum SentHTLCId {
 	PreviousHopData { prev_outbound_scid_alias: u64, htlc_id: u64 },
 	OutboundRoute { session_priv: [u8; SECRET_KEY_SIZE] },
+	TrampolineForward { session_priv: [u8; SECRET_KEY_SIZE] },
 }
 impl SentHTLCId {
+	/// Creates an identifier for the [`HTLCSource`] provided. Note that for MPP trampoline payments
+	/// each outgoing HTLC will have a distinct identifier.
 	pub(crate) fn from_source(source: &HTLCSource) -> Self {
 		match source {
 			HTLCSource::PreviousHopData(hop_data) => Self::PreviousHopData {
 				prev_outbound_scid_alias: hop_data.prev_outbound_scid_alias,
 				htlc_id: hop_data.htlc_id,
+			},
+			HTLCSource::TrampolineForward {
+				ref outbound_payment,
+				..
+			} => Self::TrampolineForward {
+				session_priv: outbound_payment
+					.as_ref()
+					.map(|o| o.session_priv.secret_bytes())
+					.expect("trying to identify a trampoline payment that we have no outbound_payment tracked for"),
 			},
 			HTLCSource::OutboundRoute { session_priv, .. } => {
 				Self::OutboundRoute { session_priv: session_priv.secret_bytes() }
@@ -756,7 +856,7 @@ impl SentHTLCId {
 		}
 	}
 }
-impl_writeable_tlv_based_enum!(SentHTLCId,
+impl_ser_tlv_based_enum!(SentHTLCId,
 	(0, PreviousHopData) => {
 		(0, prev_outbound_scid_alias, required),
 		(2, htlc_id, required),
@@ -764,22 +864,40 @@ impl_writeable_tlv_based_enum!(SentHTLCId,
 	(2, OutboundRoute) => {
 		(0, session_priv, required),
 	},
+	(4, TrampolineForward) => {
+		(0, session_priv, required),
+	},
 );
-
-// (src_outbound_scid_alias, src_counterparty_node_id, src_funding_outpoint, src_chan_id, src_user_chan_id)
-type PerSourcePendingForward =
-	(u64, PublicKey, OutPoint, ChannelId, u128, Vec<(PendingHTLCInfo, u64)>);
 
 type FailedHTLCForward = (HTLCSource, PaymentHash, HTLCFailReason, HTLCHandlingFailureType);
 
 mod fuzzy_channelmanager {
 	use super::*;
 
+	/// Information about a HTLC sent as part of a (possibly MPP) payment to the next trampoline.
+	#[derive(Clone, Debug, PartialEq, Eq)]
+	pub struct TrampolineDispatch {
+		/// The payment ID used for the outbound payment.
+		pub payment_id: PaymentId,
+		/// The path used for the outbound payment.
+		pub path: Path,
+		/// The session private key used for inter-trampoline outer onions.
+		pub session_priv: SecretKey,
+	}
+
 	/// Tracks the inbound corresponding to an outbound HTLC
-	#[allow(clippy::derive_hash_xor_eq)] // Our Hash is faithful to the data, we just don't have SecretKey::hash
+	#[allow(clippy::derive_hash_xor_eq, dead_code)] // Our Hash is faithful to the data, we just don't have SecretKey::hash
 	#[derive(Clone, Debug, PartialEq, Eq)]
 	pub enum HTLCSource {
 		PreviousHopData(HTLCPreviousHopData),
+		TrampolineForward {
+			/// We might be forwarding an incoming payment that was received over MPP, and therefore
+			/// need to store the vector of corresponding `HTLCPreviousHopData` values.
+			previous_hop_data: Vec<HTLCPreviousHopData>,
+			/// Track outbound payment details once the payment has been dispatched, will be `None`
+			/// when waiting for incoming MPP to accumulate.
+			outbound_payment: Option<TrampolineDispatch>,
+		},
 		OutboundRoute {
 			path: Path,
 			session_priv: SecretKey,
@@ -794,11 +912,60 @@ mod fuzzy_channelmanager {
 		},
 	}
 
+	impl HTLCSource {
+		pub(crate) fn to_outbound(&self) -> OutboundHTLCSource {
+			let inbound_htlc = |prev_hop: &HTLCPreviousHopData| InboundHTLCReference {
+				channel_id: prev_hop.channel_id,
+				htlc_id: prev_hop.htlc_id,
+			};
+			match self {
+				Self::OutboundRoute { payment_id, .. } => {
+					OutboundHTLCSource::Local { payment_id: *payment_id }
+				},
+				Self::PreviousHopData(prev_hop) => {
+					OutboundHTLCSource::Forwarded { inbound_htlc: inbound_htlc(prev_hop) }
+				},
+				Self::TrampolineForward { previous_hop_data, .. } => {
+					OutboundHTLCSource::TrampolineForwarded {
+						inbound_htlcs: previous_hop_data.iter().map(inbound_htlc).collect(),
+					}
+				},
+			}
+		}
+
+		pub fn failure_type(
+			&self, counterparty_node: PublicKey, channel_id: ChannelId,
+		) -> HTLCHandlingFailureType {
+			match self {
+				// We won't actually emit an event with HTLCHandlingFailure if our source is an
+				// OutboundRoute, but `fail_htlc_backwards_internal` requires that we provide it.
+				HTLCSource::PreviousHopData(_) | HTLCSource::OutboundRoute { .. } => {
+					HTLCHandlingFailureType::Forward {
+						node_id: Some(counterparty_node),
+						channel_id,
+					}
+				},
+				HTLCSource::TrampolineForward { .. } => {
+					HTLCHandlingFailureType::TrampolineForward {}
+				},
+			}
+		}
+
+		pub(crate) fn previous_hop_data(&self) -> &[HTLCPreviousHopData] {
+			match self {
+				HTLCSource::PreviousHopData(prev_hop) => core::slice::from_ref(prev_hop),
+				HTLCSource::TrampolineForward { previous_hop_data, .. } => &previous_hop_data[..],
+				HTLCSource::OutboundRoute { .. } => &[],
+			}
+		}
+	}
+
 	/// Tracks the inbound corresponding to an outbound HTLC
 	#[derive(Clone, Debug, Hash, PartialEq, Eq)]
 	pub struct HTLCPreviousHopData {
 		pub prev_outbound_scid_alias: u64,
 		pub user_channel_id: Option<u128>,
+		pub amount_msat: Option<u64>,
 		pub htlc_id: u64,
 		pub incoming_packet_shared_secret: [u8; 32],
 		pub phantom_shared_secret: Option<[u8; 32]>,
@@ -814,6 +981,17 @@ mod fuzzy_channelmanager {
 		/// channel remains unconfirmed for too long.
 		pub cltv_expiry: Option<u32>,
 	}
+
+	impl HTLCPreviousHopData {
+		pub(super) fn htlc_locator(&self, amount_msat: Option<u64>) -> events::HTLCLocator {
+			events::HTLCLocator {
+				channel_id: self.channel_id,
+				amount_msat,
+				user_channel_id: self.user_channel_id,
+				node_id: self.counterparty_node_id,
+			}
+		}
+	}
 }
 #[cfg(fuzzing)]
 pub use self::fuzzy_channelmanager::*;
@@ -821,7 +999,7 @@ pub use self::fuzzy_channelmanager::*;
 pub(crate) use self::fuzzy_channelmanager::*;
 
 #[allow(clippy::derive_hash_xor_eq)] // Our Hash is faithful to the data, we just don't have SecretKey::hash
-impl core::hash::Hash for HTLCSource {
+impl Hash for HTLCSource {
 	fn hash<H: core::hash::Hasher>(&self, hasher: &mut H) {
 		match self {
 			HTLCSource::PreviousHopData(prev_hop_data) => {
@@ -841,6 +1019,15 @@ impl core::hash::Hash for HTLCSource {
 				payment_id.hash(hasher);
 				first_hop_htlc_msat.hash(hasher);
 				bolt12_invoice.hash(hasher);
+			},
+			HTLCSource::TrampolineForward { previous_hop_data, outbound_payment } => {
+				2u8.hash(hasher);
+				previous_hop_data.hash(hasher);
+				if let Some(payment) = outbound_payment {
+					payment.payment_id.hash(hasher);
+					payment.path.hash(hasher);
+					payment.session_priv[..].hash(hasher);
+				}
 			},
 		}
 	}
@@ -939,6 +1126,7 @@ struct MsgHandleErrInternal {
 	shutdown_finish: Option<(ShutdownResult, Option<(msgs::ChannelUpdate, NodeId, NodeId)>)>,
 	tx_abort: Option<msgs::TxAbort>,
 }
+
 impl MsgHandleErrInternal {
 	fn send_err_msg_no_close(err: String, channel_id: ChannelId) -> Self {
 		Self {
@@ -952,6 +1140,21 @@ impl MsgHandleErrInternal {
 			shutdown_finish: None,
 			tx_abort: None,
 		}
+	}
+
+	fn unreachable_no_such_peer(counterparty_node_id: &PublicKey, channel_id: ChannelId) -> Self {
+		debug_assert!(false);
+		let err =
+			format!("No such peer for the passed counterparty_node_id {counterparty_node_id}");
+		Self::send_err_msg_no_close(err, channel_id)
+	}
+
+	fn no_such_channel_for_peer(counterparty_node_id: &PublicKey, channel_id: ChannelId) -> Self {
+		let err = format!(
+			"Got a message for a channel from the wrong node! No such channel_id {} for the passed counterparty_node_id {}",
+			channel_id, counterparty_node_id
+		);
+		Self::send_err_msg_no_close(err, channel_id)
 	}
 
 	fn from_no_close(err: msgs::LightningError) -> Self {
@@ -981,7 +1184,7 @@ impl MsgHandleErrInternal {
 
 	fn from_chan_no_close(err: ChannelError, channel_id: ChannelId) -> Self {
 		let tx_abort = match &err {
-			&ChannelError::Abort(reason) => Some(reason.into_tx_abort_msg(channel_id)),
+			ChannelError::Abort(reason) => Some(reason.clone().into_tx_abort_msg(channel_id)),
 			_ => None,
 		};
 		let err = match err {
@@ -1027,6 +1230,13 @@ impl MsgHandleErrInternal {
 	fn closes_channel(&self) -> bool {
 		self.closes_channel
 	}
+
+	/// Whether the holding cell should be released after handling this error. This is inferred
+	/// from the presence of a `tx_abort`, which is sent when aborting an interactive transaction
+	/// negotiation that was conducted during quiescence.
+	fn needs_holding_cell_release(&self) -> bool {
+		self.tx_abort.is_some()
+	}
 }
 
 /// For events which result in both a RevokeAndACK and a CommitmentUpdate, by default they should
@@ -1051,6 +1261,25 @@ pub(super) enum ChannelReadyOrder {
 	SignaturesFirst,
 }
 
+/// Determines whether splice `tx_signatures` should be sent before or after other messages when
+/// resuming a channel.
+///
+/// The ordering matters because exchanging `tx_signatures` ends splice quiescence. A normal
+/// commitment update generated after quiescence cannot be processed by the peer until it has
+/// received our `tx_signatures`. Similarly, if the peer's signature exchange is incomplete, it
+/// cannot process `splice_locked` until the exchange adds the splice transaction to its negotiated
+/// candidates. However, an initial `commitment_signed` for the splice funding must itself be
+/// exchanged before the corresponding funding signatures.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) enum TxSignaturesOrder {
+	/// Send `tx_signatures` before a normal commitment update or `splice_locked` so the peer
+	/// completes the signature exchange first.
+	SignaturesFirst,
+	/// Send `tx_signatures` after an initial splice `commitment_signed` establishes the new funding
+	/// state.
+	CommitmentFirst,
+}
+
 /// Information about a payment which is currently being claimed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ClaimingPayment {
@@ -1059,7 +1288,7 @@ struct ClaimingPayment {
 	receiver_node_id: PublicKey,
 	htlcs: Vec<events::ClaimedHTLC>,
 	sender_intended_value: Option<u64>,
-	onion_fields: Option<RecipientOnionFields>,
+	onion_fields: RecipientOnionFields,
 	payment_id: Option<PaymentId>,
 	/// When we claim and generate a [`Event::PaymentClaimed`], we want to block any
 	/// payment-preimage-removing RAA [`ChannelMonitorUpdate`]s until the [`Event::PaymentClaimed`]
@@ -1071,20 +1300,21 @@ struct ClaimingPayment {
 	/// outpoint), allowing us to remove this field.
 	durable_preimage_channel: Option<(OutPoint, PublicKey, ChannelId)>,
 }
-impl_writeable_tlv_based!(ClaimingPayment, {
+impl_ser_tlv_based!(ClaimingPayment, {
 	(0, amount_msat, required),
 	(1, durable_preimage_channel, option),
 	(2, payment_purpose, required),
 	(4, receiver_node_id, required),
 	(5, htlcs, optional_vec),
 	(7, sender_intended_value, option),
-	(9, onion_fields, option),
+	// onion_fields was added (and always set for new payments) in 0.0.124
+	(9, onion_fields, (required: ReadableArgs, amount_msat.0.unwrap())),
 	(11, payment_id, option),
 });
 
 struct ClaimablePayment {
 	purpose: events::PaymentPurpose,
-	onion_fields: Option<RecipientOnionFields>,
+	onion_fields: RecipientOnionFields,
 	htlcs: Vec<ClaimableHTLC>,
 }
 
@@ -1092,7 +1322,9 @@ impl ClaimablePayment {
 	fn inbound_payment_id(&self, secret: &[u8; 32]) -> PaymentId {
 		PaymentId::for_inbound_from_htlcs(
 			secret,
-			self.htlcs.iter().map(|htlc| (htlc.prev_hop.channel_id, htlc.prev_hop.htlc_id)),
+			self.htlcs
+				.iter()
+				.map(|htlc| (htlc.mpp_part.prev_hop.channel_id, htlc.mpp_part.prev_hop.htlc_id)),
 		)
 	}
 
@@ -1102,9 +1334,45 @@ impl ClaimablePayment {
 	fn receiving_channel_ids(&self) -> Vec<(ChannelId, Option<u128>)> {
 		self.htlcs
 			.iter()
-			.map(|htlc| (htlc.prev_hop.channel_id, htlc.prev_hop.user_channel_id))
+			.map(|htlc| (htlc.mpp_part.prev_hop.channel_id, htlc.mpp_part.prev_hop.user_channel_id))
 			.collect()
 	}
+
+	/// Returns the total counterparty skimmed fee across all HTLCs.
+	fn total_counterparty_skimmed_msat(&self) -> u64 {
+		self.htlcs.iter().map(|htlc| htlc.counterparty_skimmed_fee_msat.unwrap_or(0)).sum()
+	}
+}
+
+/// Increments MPP timeout tick for all HTLCs and returns a boolean indicating whether the HTLC
+/// set has hit its MPP timeout. Will return false if the set has reached the sender's intended
+/// total, as the MPP has completed in this case.
+fn check_mpp_timeout<'a>(
+	htlcs: impl Iterator<Item = &'a mut MppPart>, onion_fields: &RecipientOnionFields,
+) -> bool {
+	// This condition determining whether the MPP is complete here must match exactly the condition
+	// used in `process_pending_htlc_forwards`.
+	let total_mpp_value = onion_fields.total_mpp_amount_msat;
+	let mut total_intended_recvd_value = 0;
+	let mut timed_out = false;
+	for htlc in htlcs {
+		total_intended_recvd_value += htlc.sender_intended_value;
+		htlc.timer_ticks += 1;
+		if htlc.timer_ticks >= MPP_TIMEOUT_TICKS {
+			timed_out = true;
+		}
+	}
+	if total_intended_recvd_value >= total_mpp_value {
+		return false;
+	}
+
+	timed_out
+}
+
+/// Tracks trampoline HTLCs being accumulated before forwarding.
+struct TrampolinePayment {
+	onion_fields: RecipientOnionFields,
+	htlcs: Vec<MppPart>,
 }
 
 /// Represent the channel funding transaction type.
@@ -1199,7 +1467,7 @@ impl ClaimablePayments {
 				let mut receiver_node_id = node_signer.get_node_id(Recipient::Node)
 					.expect("Failed to get node_id for node recipient");
 				for htlc in payment.htlcs.iter() {
-					if htlc.prev_hop.phantom_shared_secret.is_some() {
+					if htlc.mpp_part.prev_hop.phantom_shared_secret.is_some() {
 						let phantom_pubkey = node_signer.get_node_id(Recipient::PhantomNode)
 							.expect("Failed to get node_id for phantom node recipient");
 						receiver_node_id = phantom_pubkey;
@@ -1207,12 +1475,11 @@ impl ClaimablePayments {
 					}
 				}
 
-				if let Some(RecipientOnionFields { custom_tlvs, .. }) = &payment.onion_fields {
-					if !custom_tlvs_known && custom_tlvs.iter().any(|(typ, _)| typ % 2 == 0) {
-						log_info!(logger, "Rejecting payment with payment hash {} as we cannot accept payment with unknown even TLVs: {}",
-							&payment_hash, log_iter!(custom_tlvs.iter().map(|(typ, _)| typ).filter(|typ| *typ % 2 == 0)));
-						return Err(payment.htlcs);
-					}
+				let custom_tlvs = &payment.onion_fields.custom_tlvs;
+				if !custom_tlvs_known && custom_tlvs.iter().any(|(typ, _)| typ % 2 == 0) {
+					log_info!(logger, "Rejecting payment with payment hash {} as we cannot accept payment with unknown even TLVs: {}",
+						&payment_hash, log_iter!(custom_tlvs.iter().map(|(typ, _)| typ).filter(|typ| *typ % 2 == 0)));
+					return Err(payment.htlcs);
 				}
 
 				let payment_id = payment.inbound_payment_id(inbound_payment_id_secret);
@@ -1225,23 +1492,23 @@ impl ClaimablePayments {
 					})
 					.or_insert_with(|| {
 						let htlcs = payment.htlcs.iter().map(events::ClaimedHTLC::from).collect();
-						let sender_intended_value = payment.htlcs.first().map(|htlc| htlc.total_msat);
+						let sender_intended_value = payment.onion_fields.total_mpp_amount_msat;
 						// Pick an "arbitrary" channel to block RAAs on until the `PaymentSent`
 						// event is processed, specifically the last channel to get claimed.
 						let durable_preimage_channel = payment.htlcs.last().map_or(None, |htlc| {
-							if let Some(node_id) = htlc.prev_hop.counterparty_node_id {
-								Some((htlc.prev_hop.outpoint, node_id, htlc.prev_hop.channel_id))
+							if let Some(node_id) = htlc.mpp_part.prev_hop.counterparty_node_id {
+								Some((htlc.mpp_part.prev_hop.outpoint, node_id, htlc.mpp_part.prev_hop.channel_id))
 							} else {
 								None
 							}
 						});
 						debug_assert!(durable_preimage_channel.is_some());
 						ClaimingPayment {
-							amount_msat: payment.htlcs.iter().map(|source| source.value).sum(),
+							amount_msat: payment.htlcs.iter().map(|source| source.mpp_part.value).sum(),
 							payment_purpose: payment.purpose,
 							receiver_node_id,
 							htlcs,
-							sender_intended_value,
+							sender_intended_value: Some(sender_intended_value),
 							onion_fields: payment.onion_fields,
 							payment_id: Some(payment_id),
 							durable_preimage_channel,
@@ -1283,6 +1550,11 @@ enum BackgroundEvent {
 		channel_id: ChannelId,
 		highest_update_id_completed: u64,
 	},
+	/// A channel had blocked monitor updates waiting on startup. If the updates were blocked on
+	/// an MPP claim blocker not written to disk, we may be able to unblock them now.
+	///
+	/// This event is never written to disk.
+	AttemptUnblockMonitorUpdates { counterparty_node_id: PublicKey, channel_id: ChannelId },
 }
 
 /// A pointer to a channel that is unblocked when an event is surfaced
@@ -1346,23 +1618,23 @@ pub(crate) enum MonitorUpdateCompletionAction {
 	/// completes a monitor update containing the payment preimage. In that case, after the inbound
 	/// edge completes, we will surface an [`Event::PaymentForwarded`] as well as unblock the
 	/// outbound edge.
-	EmitEventAndFreeOtherChannel {
-		event: events::Event,
-		downstream_counterparty_and_funding_outpoint: Option<EventUnblockedChannel>,
+	EmitEventOptionAndFreeOtherChannel {
+		event: Option<events::Event>,
+		downstream_counterparty_and_funding_outpoint: EventUnblockedChannel,
 	},
 	/// Indicates we should immediately resume the operation of another channel, unless there is
 	/// some other reason why the channel is blocked. In practice this simply means immediately
 	/// removing the [`RAAMonitorUpdateBlockingAction`] provided from the blocking set.
 	///
-	/// This is usually generated when we've forwarded an HTLC and want to block the outbound edge
-	/// from completing a monitor update which removes the payment preimage until the inbound edge
+	/// This is generated when we've forwarded an HTLC and want to block the outbound edge from
+	/// completing a monitor update which removes the payment preimage until the inbound edge
 	/// completes a monitor update containing the payment preimage. However, we use this variant
-	/// instead of [`Self::EmitEventAndFreeOtherChannel`] when we discover that the claim was in
-	/// fact duplicative and we simply want to resume the outbound edge channel immediately.
+	/// instead of [`Self::EmitEventOptionAndFreeOtherChannel`] when we discover that the claim was
+	/// in fact duplicative and we simply want to resume the outbound edge channel immediately.
 	///
 	/// This variant should thus never be written to disk, as it is processed inline rather than
 	/// stored for later processing.
-	FreeOtherChannelImmediately {
+	FreeDuplicateClaimImmediately {
 		downstream_counterparty_node_id: PublicKey,
 		blocking_action: RAAMonitorUpdateBlockingAction,
 		downstream_channel_id: ChannelId,
@@ -1374,21 +1646,19 @@ impl_writeable_tlv_based_enum_upgradable!(MonitorUpdateCompletionAction,
 		(0, payment_hash, required),
 		(9999999999, pending_mpp_claim, (static_value, None)),
 	},
-	// Note that FreeOtherChannelImmediately should never be written - we were supposed to free
+	// Note that FreeDuplicateClaimImmediately should never be written - we were supposed to free
 	// *immediately*. However, for simplicity we implement read/write here.
-	(1, FreeOtherChannelImmediately) => {
+	(1, FreeDuplicateClaimImmediately) => {
 		(0, downstream_counterparty_node_id, required),
 		(4, blocking_action, upgradable_required),
 		(5, downstream_channel_id, required),
 	},
-	(2, EmitEventAndFreeOtherChannel) => {
-		(0, event, upgradable_required),
-		// LDK prior to 0.0.116 did not have this field as the monitor update application order was
-		// required by clients. If we downgrade to something prior to 0.0.116 this may result in
-		// monitor updates which aren't properly blocked or resumed, however that's fine - we don't
-		// support async monitor updates even in LDK 0.0.116 and once we do we'll require no
-		// downgrades to prior versions.
-		(1, downstream_counterparty_and_funding_outpoint, upgradable_option),
+	(2, EmitEventOptionAndFreeOtherChannel) => {
+		// LDK prior to 0.3 required this field. It will not be present for trampoline payments
+		// with multiple incoming HTLCS, so nodes cannot downgrade while trampoline payments
+		// are in the process of being resolved.
+		(0, event, upgradable_option),
+		(1, downstream_counterparty_and_funding_outpoint, upgradable_required),
 	},
 );
 
@@ -1400,12 +1670,14 @@ enum PostMonitorUpdateChanResume {
 	Blocked { update_actions: Vec<MonitorUpdateCompletionAction> },
 	/// Channel was fully unblocked and has been resumed. Contains remaining data to process.
 	Unblocked {
+		needs_persist: bool,
 		channel_id: ChannelId,
 		counterparty_node_id: PublicKey,
+		funding_txo: OutPoint,
+		user_channel_id: u128,
 		unbroadcasted_batch_funding_txid: Option<Txid>,
 		update_actions: Vec<MonitorUpdateCompletionAction>,
-		htlc_forwards: Option<PerSourcePendingForward>,
-		decode_update_add_htlcs: Option<(u64, Vec<msgs::UpdateAddHTLC>)>,
+		htlc_forwards: Vec<PendingAddHTLCInfo>,
 		finalized_claimed_htlcs: Vec<(HTLCSource, Option<AttributionData>)>,
 		failed_htlcs: Vec<(HTLCSource, PaymentHash, HTLCFailReason)>,
 		committed_outbound_htlc_sources: Vec<(HTLCPreviousHopData, u64)>,
@@ -1420,7 +1692,7 @@ pub(crate) struct PaymentCompleteUpdate {
 	htlc_id: SentHTLCId,
 }
 
-impl_writeable_tlv_based!(PaymentCompleteUpdate, {
+impl_ser_tlv_based!(PaymentCompleteUpdate, {
 	(1, channel_funding_outpoint, required),
 	(3, counterparty_node_id, required),
 	(5, channel_id, required),
@@ -1442,7 +1714,7 @@ pub(crate) enum EventCompletionAction {
 	/// Note that this action will be dropped on downgrade to LDK prior to 0.2!
 	ReleasePaymentCompleteChannelMonitorUpdate(PaymentCompleteUpdate),
 }
-impl_writeable_tlv_based_enum!(EventCompletionAction,
+impl_ser_tlv_based_enum!(EventCompletionAction,
 	(0, ReleaseRAAChannelMonitorUpdate) => {
 		(0, channel_funding_outpoint, option),
 		(2, counterparty_node_id, required),
@@ -1497,7 +1769,7 @@ struct MPPClaimHTLCSource {
 	htlc_id: u64,
 }
 
-impl_writeable_tlv_based!(MPPClaimHTLCSource, {
+impl_ser_tlv_based!(MPPClaimHTLCSource, {
 	(0, counterparty_node_id, required),
 	(2, funding_txo, required),
 	(4, channel_id, required),
@@ -1516,7 +1788,7 @@ pub(crate) struct PaymentClaimDetails {
 	claiming_payment: ClaimingPayment,
 }
 
-impl_writeable_tlv_based!(PaymentClaimDetails, {
+impl_ser_tlv_based!(PaymentClaimDetails, {
 	(0, mpp_parts, required_vec),
 	(2, claiming_payment, required),
 });
@@ -1923,9 +2195,8 @@ impl<
 /// detailed in the [`ChannelManagerReadArgs`] documentation.
 ///
 /// ```
-/// use bitcoin::BlockHash;
 /// use bitcoin::network::Network;
-/// use lightning::chain::BestBlock;
+/// use lightning::chain::BlockLocator;
 /// # use lightning::chain::channelmonitor::ChannelMonitor;
 /// use lightning::ln::channelmanager::{ChainParameters, ChannelManager, ChannelManagerReadArgs};
 /// # use lightning::routing::gossip::NetworkGraph;
@@ -1951,7 +2222,7 @@ impl<
 /// #     entropy_source: &ES,
 /// #     node_signer: &dyn lightning::sign::NodeSigner,
 /// #     signer_provider: &lightning::sign::DynSignerProvider,
-/// #     best_block: lightning::chain::BestBlock,
+/// #     best_block: lightning::chain::BlockLocator,
 /// #     current_timestamp: u32,
 /// #     mut reader: R,
 /// # ) -> Result<(), lightning::ln::msgs::DecodeError> {
@@ -1972,8 +2243,8 @@ impl<
 ///     entropy_source, node_signer, signer_provider, fee_estimator, chain_monitor, tx_broadcaster,
 ///     router, message_router, logger, config, channel_monitors.iter().collect(),
 /// );
-/// let (block_hash, channel_manager) =
-///     <(BlockHash, ChannelManager<_, _, _, _, _, _, _, _, _>)>::read(&mut reader, args)?;
+/// let (best_block, channel_manager) =
+///     <(BlockLocator, ChannelManager<_, _, _, _, _, _, _, _, _>)>::read(&mut reader, args)?;
 ///
 /// // Update the ChannelManager and ChannelMonitors with the latest chain data
 /// // ...
@@ -2540,9 +2811,10 @@ impl<
 /// [`read`], those channels will be force-closed based on the `ChannelMonitor` state and no funds
 /// will be lost (modulo on-chain transaction fees).
 ///
-/// Note that the deserializer is only implemented for `(`[`BlockHash`]`, `[`ChannelManager`]`)`, which
-/// tells you the last block hash which was connected. You should get the best block tip before using the manager.
-/// See [`chain::Listen`] and [`chain::Confirm`] for more details.
+/// Note that the deserializer is only implemented for `(`[`BlockLocator`]`, `[`ChannelManager`]`)`,
+/// which provides a locator for the best chain as of the last write. You should sync to the
+/// current best chain tip before using the manager. See [`chain::Listen`] and [`chain::Confirm`]
+/// for more details.
 ///
 /// # `ChannelUpdate` Messages
 ///
@@ -2607,7 +2879,6 @@ impl<
 /// [`peer_disconnected`]: msgs::BaseMessageHandler::peer_disconnected
 /// [`funding_created`]: msgs::FundingCreated
 /// [`funding_transaction_generated`]: Self::funding_transaction_generated
-/// [`BlockHash`]: bitcoin::hash_types::BlockHash
 /// [`update_channel`]: chain::Watch::update_channel
 /// [`ChannelUpdate`]: msgs::ChannelUpdate
 /// [`read`]: ReadableArgs::read
@@ -2635,9 +2906,9 @@ pub struct ChannelManager<
 	flow: OffersMessageFlow<MR, L>,
 
 	#[cfg(any(test, feature = "_test_utils"))]
-	pub(super) best_block: RwLock<BestBlock>,
+	pub(super) best_block: RwLock<BlockLocator>,
 	#[cfg(not(any(test, feature = "_test_utils")))]
-	best_block: RwLock<BestBlock>,
+	best_block: RwLock<BlockLocator>,
 	pub(super) secp_ctx: Secp256k1<secp256k1::All>,
 
 	/// The session_priv bytes and retry metadata of outbound payments which are pending resolution.
@@ -2684,6 +2955,16 @@ pub struct ChannelManager<
 	/// The sets of payments which are claimable or currently being claimed. See
 	/// [`ClaimablePayments`]' individual field docs for more info.
 	claimable_payments: Mutex<ClaimablePayments>,
+
+	/// The sets of trampoline payments which are in the process of being accumulated on inbound
+	/// channel(s).
+	///
+	/// Note that this map is currently not persisted, as there is ongoing work to refactor our
+	/// reload from disk depending only on channel managers. Until proper restart logic is added
+	/// we will "forget" about any HTLCs that are pending in this map on restart waiting for MPP
+	/// timeout. For this reason, we should not forward any trampoline HTLCs until properly
+	/// implemented.
+	awaiting_trampoline_forwards: Mutex<HashMap<PaymentHash, TrampolinePayment>>,
 
 	/// The set of outbound SCID aliases across all our channels, including unconfirmed channels
 	/// and some closed channels which reached a usable state prior to being closed. This is used
@@ -2745,12 +3026,12 @@ pub struct ChannelManager<
 	#[cfg(any(test, feature = "_test_utils"))]
 	pub(super) per_peer_state: FairRwLock<HashMap<PublicKey, Mutex<PeerState<SP>>>>,
 
-	/// We only support using one of [`ChannelMonitorUpdateStatus::InProgress`] and
-	/// [`ChannelMonitorUpdateStatus::Completed`] without restarting. Because the API does not
-	/// otherwise directly enforce this, we enforce it in non-test builds here by storing which one
-	/// is in use.
-	#[cfg(not(any(test, feature = "_externalize_tests")))]
-	monitor_update_type: AtomicUsize,
+	/// When set, disables the panic when `Watch::update_channel` returns `Completed` while
+	/// prior updates are still `InProgress`. Some legacy tests switch the persister between
+	/// `InProgress` and `Completed` mid-flight, which violates this contract but is otherwise
+	/// harmless in a test context.
+	#[cfg(test)]
+	pub(crate) skip_monitor_update_assertion: AtomicBool,
 
 	/// The set of events which we need to give to the user to handle. In some cases an event may
 	/// require some further action after the user handles it (currently only blocking a monitor
@@ -2819,14 +3100,6 @@ pub struct ChannelManager<
 	/// [`ConfirmationTarget::MinAllowedNonAnchorChannelRemoteFee`] estimate.
 	last_days_feerates: Mutex<VecDeque<(u32, u32)>>,
 
-	#[cfg(feature = "_test_utils")]
-	/// In testing, it is useful be able to forge a name -> offer mapping so that we can pay an
-	/// offer generated in the test.
-	///
-	/// This allows for doing so, validating proofs as normal, but, if they pass, replacing the
-	/// offer they resolve to to the given one.
-	pub testing_dnssec_proof_offer_resolution_override: Mutex<HashMap<HumanReadableName, Offer>>,
-
 	#[cfg(test)]
 	pub(super) entropy_source: ES,
 	#[cfg(not(test))]
@@ -2853,7 +3126,7 @@ pub struct ChainParameters {
 	/// The hash and height of the latest block successfully connected.
 	///
 	/// Used to track on-chain channel funding outputs and send payments with reliable timelocks.
-	pub best_block: BestBlock,
+	pub best_block: BlockLocator,
 }
 
 #[derive(Copy, Clone, PartialEq)]
@@ -2896,6 +3169,23 @@ impl<'a> PersistenceNotifierGuard<'a, fn() -> NotifyOption> {
 		cm: &'a C,
 	) -> PersistenceNotifierGuard<'a, impl FnOnce() -> NotifyOption> {
 		Self::optionally_notify(cm, || -> NotifyOption { NotifyOption::DoPersist })
+	}
+
+	fn manually_notify<F: FnOnce(), C: AChannelManager>(
+		cm: &'a C, f: F,
+	) -> PersistenceNotifierGuard<'a, impl FnOnce() -> NotifyOption> {
+		let read_guard = cm.get_cm().total_consistency_lock.read().unwrap();
+		let force_notify = cm.get_cm().process_background_events();
+
+		PersistenceNotifierGuard {
+			event_persist_notifier: &cm.get_cm().event_persist_notifier,
+			needs_persist_flag: &cm.get_cm().needs_persist_flag,
+			should_persist: Some(move || {
+				f();
+				force_notify
+			}),
+			_read_guard: read_guard,
+		}
 	}
 
 	fn optionally_notify<F: FnOnce() -> NotifyOption, C: AChannelManager>(
@@ -3034,7 +3324,10 @@ const _CHECK_CLTV_EXPIRY_OFFCHAIN: () = assert!(
 );
 
 /// The number of ticks of [`ChannelManager::timer_tick_occurred`] until expiry of incomplete MPPs
+#[cfg(not(any(fuzzing, test, feature = "_test_utils")))]
 pub(crate) const MPP_TIMEOUT_TICKS: u8 = 3;
+#[cfg(any(fuzzing, test, feature = "_test_utils"))]
+pub(crate) const MPP_TIMEOUT_TICKS: u8 = 1;
 
 /// The number of ticks of [`ChannelManager::timer_tick_occurred`] where a peer is disconnected
 /// until we mark the channel disabled and gossip the update.
@@ -3063,7 +3356,7 @@ const MAX_PEER_STORAGE_SIZE: usize = 1024;
 
 /// The maximum number of peers which we do not have a (funded) channel with. Once we reach this
 /// many peers we reject new (inbound) connections.
-const MAX_NO_CHANNEL_PEERS: usize = 250;
+const MAX_NO_CHANNEL_PEERS: usize = 2500;
 
 /// Used by [`ChannelManager::list_recent_payments`] to express the status of recent payments.
 /// These include payments that have yet to find a successful path, or have unresolved HTLCs.
@@ -3086,9 +3379,15 @@ pub enum RecentPaymentDetails {
 		/// Hash of the payment that is currently being sent but has yet to be fulfilled or
 		/// abandoned.
 		payment_hash: PaymentHash,
-		/// Total amount (in msat, excluding fees) across all paths for this payment,
+		/// Total amount (excluding fees) across all paths for this payment,
 		/// not just the amount currently inflight.
 		total_msat: u64,
+		/// Total routing fees of the HTLCs currently in-flight for this payment.
+		///
+		/// `None` for payments serialized by LDK versions prior to 0.0.103.
+		pending_fee_msat: Option<u64>,
+		/// Whether this payment is a liquidity probe.
+		is_probe: bool,
 	},
 	/// When a pending payment is fulfilled, we continue tracking it until all pending HTLCs have
 	/// been resolved. Upon receiving [`Event::PaymentSent`], we delay for a few minutes before the
@@ -3103,6 +3402,13 @@ pub enum RecentPaymentDetails {
 		/// Hash of the payment that was claimed. `None` for serializations of [`ChannelManager`]
 		/// made before LDK version 0.0.104.
 		payment_hash: Option<PaymentHash>,
+		/// Total routing fees paid for this payment, as also reported via the `fee_paid_msat`
+		/// field of [`Event::PaymentSent`].
+		///
+		/// `None` for payments serialized by LDK versions prior to 0.3.0.
+		///
+		/// [`Event::PaymentSent`]: events::Event::PaymentSent
+		fee_paid_msat: Option<u64>,
 	},
 	/// After a payment's retries are exhausted per the provided [`Retry`], or it is explicitly
 	/// abandoned via [`ChannelManager::abandon_payment`], it is marked as abandoned until all
@@ -3116,6 +3422,8 @@ pub enum RecentPaymentDetails {
 		payment_id: PaymentId,
 		/// Hash of the payment that we have given up trying to send.
 		payment_hash: PaymentHash,
+		/// Whether this payment is a liquidity probe.
+		is_probe: bool,
 	},
 }
 
@@ -3304,8 +3612,12 @@ macro_rules! process_events_body {
 
 				// TODO: This behavior should be documented. It's unintuitive that we query
 				// ChannelMonitors when clearing other events.
-				if $self.process_pending_monitor_events() {
-					result = NotifyOption::DoPersist;
+				match $self.process_pending_monitor_events() {
+					NotifyOption::DoPersist => result = NotifyOption::DoPersist,
+					NotifyOption::SkipPersistHandleEvents
+						if result == NotifyOption::SkipPersistNoEvents =>
+						result = NotifyOption::SkipPersistHandleEvents,
+					_ => {},
 				}
 			}
 
@@ -3391,6 +3703,50 @@ fn create_htlc_intercepted_event(
 	})
 }
 
+/// Sets the features of the accepted channel in [`ChannelManager::accept_inbound_channel_from_trusted_peer`]
+#[derive(Clone, Copy)]
+pub enum TrustedChannelFeatures {
+	/// Accepts the incoming channel and (if the counterparty agrees), enables forwarding of payments immediately.
+	///
+	/// This fully trusts that the counterparty has honestly and correctly constructed the funding transaction and
+	/// blindly assumes that it will eventually confirm.
+	///
+	/// If it does not confirm before we decide to close the channel, or if the funding transaction
+	/// does not pay to the correct script the correct amount, *you will lose funds*.
+	ZeroConf,
+	/// Accepts the incoming channel and sets the reserve the counterparty must keep at all times in the channel to
+	/// zero.
+	///
+	/// This allows the counterparty to spend their entire channel balance, and attempt to force-close the channel
+	/// with a revoked commitment transaction *for free*.
+	///
+	/// Note that there is no guarantee that the counterparty accepts such a channel themselves.
+	///
+	/// The zero-reserve feature is not allowed on legacy / anchorless channels.
+	ZeroReserve,
+	/// Sets the combination of [`TrustedChannelFeatures::ZeroConf`] and [`TrustedChannelFeatures::ZeroReserve`]
+	ZeroConfZeroReserve,
+}
+
+impl TrustedChannelFeatures {
+	/// True if and only if `ZeroConf` is set
+	pub fn is_0conf(&self) -> bool {
+		match self {
+			TrustedChannelFeatures::ZeroConf | TrustedChannelFeatures::ZeroConfZeroReserve => true,
+			TrustedChannelFeatures::ZeroReserve => false,
+		}
+	}
+	/// True if and only if `ZeroReserve` is set
+	pub fn is_0reserve(&self) -> bool {
+		match self {
+			TrustedChannelFeatures::ZeroReserve | TrustedChannelFeatures::ZeroConfZeroReserve => {
+				true
+			},
+			TrustedChannelFeatures::ZeroConf => false,
+		}
+	}
+}
+
 impl<
 		M: chain::Watch<SP::EcdsaSigner>,
 		T: BroadcasterInterface,
@@ -3419,7 +3775,7 @@ impl<
 	///
 	/// [`block_connected`]: chain::Listen::block_connected
 	/// [`blocks_disconnected`]: chain::Listen::blocks_disconnected
-	/// [`params.best_block.block_hash`]: chain::BestBlock::block_hash
+	/// [`params.best_block.block_hash`]: chain::BlockLocator::block_hash
 	#[rustfmt::skip]
 	pub fn new(
 		fee_est: F, chain_monitor: M, tx_broadcaster: T, router: R, message_router: MR, logger: L,
@@ -3457,6 +3813,7 @@ impl<
 			forward_htlcs: Mutex::new(new_hash_map()),
 			decode_update_add_htlcs: Mutex::new(new_hash_map()),
 			claimable_payments: Mutex::new(ClaimablePayments { claimable_payments: new_hash_map(), pending_claiming_payments: new_hash_map() }),
+			awaiting_trampoline_forwards: Mutex::new(new_hash_map()),
 			pending_intercepted_htlcs: Mutex::new(new_hash_map()),
 			short_to_chan_info: FairRwLock::new(new_hash_map()),
 
@@ -3473,8 +3830,8 @@ impl<
 
 			per_peer_state: FairRwLock::new(new_hash_map()),
 
-			#[cfg(not(any(test, feature = "_externalize_tests")))]
-			monitor_update_type: AtomicUsize::new(0),
+			#[cfg(test)]
+			skip_monitor_update_assertion: AtomicBool::new(false),
 
 			pending_events: Mutex::new(VecDeque::new()),
 			pending_events_processor: AtomicBool::new(false),
@@ -3495,9 +3852,6 @@ impl<
 			signer_provider,
 
 			logger,
-
-			#[cfg(feature = "_test_utils")]
-			testing_dnssec_proof_offer_resolution_override: Mutex::new(new_hash_map()),
 		}
 	}
 
@@ -3602,10 +3956,60 @@ impl<
 	/// [`Event::FundingGenerationReady::user_channel_id`]: events::Event::FundingGenerationReady::user_channel_id
 	/// [`Event::FundingGenerationReady::temporary_channel_id`]: events::Event::FundingGenerationReady::temporary_channel_id
 	/// [`Event::ChannelClosed::channel_id`]: events::Event::ChannelClosed::channel_id
-	#[rustfmt::skip]
-	pub fn create_channel(&self, their_network_key: PublicKey, channel_value_satoshis: u64, push_msat: u64, user_channel_id: u128, temporary_channel_id: Option<ChannelId>, override_config: Option<UserConfig>) -> Result<ChannelId, APIError> {
-		if channel_value_satoshis < 1000 {
-			return Err(APIError::APIMisuseError { err: format!("Channel value must be at least 1000 satoshis. It was {}", channel_value_satoshis) });
+	pub fn create_channel(
+		&self, their_network_key: PublicKey, channel_value_satoshis: u64, push_msat: u64,
+		user_channel_id: u128, temporary_channel_id: Option<ChannelId>,
+		override_config: Option<UserConfig>,
+	) -> Result<ChannelId, APIError> {
+		self.create_channel_internal(
+			their_network_key,
+			channel_value_satoshis,
+			push_msat,
+			user_channel_id,
+			temporary_channel_id,
+			override_config,
+			None,
+		)
+	}
+
+	/// Creates a new outbound channel to the given remote node and with the given value.
+	///
+	/// The only difference between this method and [`ChannelManager::create_channel`] is that this method sets
+	/// the reserve the counterparty must keep at all times in the channel to zero. This allows the counterparty to
+	/// spend their entire channel balance, and attempt to force-close the channel with a revoked commitment
+	/// transaction *for free*.
+	///
+	/// Note that there is no guarantee that the counterparty accepts such a channel.
+	///
+	/// The zero-reserve feature is not allowed on legacy / anchorless channels.
+	pub fn create_channel_to_trusted_peer_0reserve(
+		&self, their_network_key: PublicKey, channel_value_satoshis: u64, push_msat: u64,
+		user_channel_id: u128, temporary_channel_id: Option<ChannelId>,
+		override_config: Option<UserConfig>,
+	) -> Result<ChannelId, APIError> {
+		self.create_channel_internal(
+			their_network_key,
+			channel_value_satoshis,
+			push_msat,
+			user_channel_id,
+			temporary_channel_id,
+			override_config,
+			Some(TrustedChannelFeatures::ZeroReserve),
+		)
+	}
+
+	fn create_channel_internal(
+		&self, their_network_key: PublicKey, channel_value_satoshis: u64, push_msat: u64,
+		user_channel_id: u128, temporary_channel_id: Option<ChannelId>,
+		override_config: Option<UserConfig>,
+		trusted_channel_features: Option<TrustedChannelFeatures>,
+	) -> Result<ChannelId, APIError> {
+		if channel_value_satoshis < crate::ln::channel::MIN_CHANNEL_VALUE_SATOSHIS {
+			return Err(APIError::APIMisuseError {
+				err: format!(
+					"Channel value must be at least 1000 satoshis. It was {channel_value_satoshis}"
+				),
+			});
 		}
 
 		let _persistence_guard = PersistenceNotifierGuard::notify_on_drop(self);
@@ -3614,17 +4018,24 @@ impl<
 
 		let per_peer_state = self.per_peer_state.read().unwrap();
 
-		let peer_state_mutex = per_peer_state.get(&their_network_key)
-			.ok_or_else(|| APIError::APIMisuseError{ err: format!("Not connected to node: {}", their_network_key) })?;
+		let peer_state_mutex = per_peer_state.get(&their_network_key).ok_or_else(|| {
+			APIError::APIMisuseError { err: format!("Not connected to node: {their_network_key}") }
+		})?;
 
 		let mut peer_state = peer_state_mutex.lock().unwrap();
 		if !peer_state.is_connected {
-			return Err(APIError::APIMisuseError{ err: format!("Not connected to node: {}", their_network_key) });
+			return Err(APIError::APIMisuseError {
+				err: format!("Not connected to node: {their_network_key}"),
+			});
 		}
 
 		if let Some(temporary_channel_id) = temporary_channel_id {
 			if peer_state.channel_by_id.contains_key(&temporary_channel_id) {
-				return Err(APIError::APIMisuseError{ err: format!("Channel with temporary channel ID {} already exists!", temporary_channel_id)});
+				return Err(APIError::APIMisuseError {
+					err: format!(
+						"Channel with temporary channel ID {temporary_channel_id} already exists!"
+					),
+				});
 			}
 		}
 
@@ -3632,15 +4043,23 @@ impl<
 			let outbound_scid_alias = self.create_and_insert_outbound_scid_alias();
 			let their_features = &peer_state.latest_features;
 			let config = self.config.read().unwrap();
-			let config = if let Some(config) = &override_config {
-				config
-			} else {
-				&*config
-			};
-			match OutboundV1Channel::new(&self.fee_estimator, &self.entropy_source, &self.signer_provider, their_network_key,
-				their_features, channel_value_satoshis, push_msat, user_channel_id, config,
-				self.best_block.read().unwrap().height, outbound_scid_alias, temporary_channel_id, &self.logger)
-			{
+			let config = if let Some(config) = &override_config { config } else { &*config };
+			match OutboundV1Channel::new(
+				&self.fee_estimator,
+				&self.entropy_source,
+				&self.signer_provider,
+				their_network_key,
+				their_features,
+				channel_value_satoshis,
+				push_msat,
+				user_channel_id,
+				config,
+				self.best_block.read().unwrap().height,
+				outbound_scid_alias,
+				temporary_channel_id,
+				&self.logger,
+				trusted_channel_features,
+			) {
 				Ok(res) => res,
 				Err(e) => {
 					self.outbound_scid_aliases.lock().unwrap().remove(&outbound_scid_alias);
@@ -3660,14 +4079,15 @@ impl<
 					panic!("RNG is bad???");
 				}
 			},
-			hash_map::Entry::Vacant(entry) => { entry.insert(Channel::from(channel)); }
+			hash_map::Entry::Vacant(entry) => {
+				entry.insert(Channel::from(channel));
+			},
 		}
 
 		if let Some(msg) = res {
-			peer_state.pending_msg_events.push(MessageSendEvent::SendOpenChannel {
-				node_id: their_network_key,
-				msg,
-			});
+			peer_state
+				.pending_msg_events
+				.push(MessageSendEvent::SendOpenChannel { node_id: their_network_key, msg });
 		}
 		Ok(temporary_channel_id)
 	}
@@ -3798,18 +4218,30 @@ impl<
 				PendingOutboundPayment::StaticInvoiceReceived { .. } => {
 					Some(RecentPaymentDetails::AwaitingInvoice { payment_id: *payment_id })
 				},
-				PendingOutboundPayment::Retryable { payment_hash, total_msat, .. } => {
+				PendingOutboundPayment::Retryable { payment_hash, total_msat, pending_fee_msat, .. } => {
+					let is_probe = outbound_payment::payment_is_probe(payment_hash, payment_id, self.probing_cookie_secret);
 					Some(RecentPaymentDetails::Pending {
 						payment_id: *payment_id,
 						payment_hash: *payment_hash,
 						total_msat: *total_msat,
+						pending_fee_msat: *pending_fee_msat,
+						is_probe,
 					})
 				},
 				PendingOutboundPayment::Abandoned { payment_hash, .. } => {
-					Some(RecentPaymentDetails::Abandoned { payment_id: *payment_id, payment_hash: *payment_hash })
+					let is_probe = outbound_payment::payment_is_probe(payment_hash, payment_id, self.probing_cookie_secret);
+					Some(RecentPaymentDetails::Abandoned {
+						payment_id: *payment_id,
+						payment_hash: *payment_hash,
+						is_probe,
+					})
 				},
-				PendingOutboundPayment::Fulfilled { payment_hash, .. } => {
-					Some(RecentPaymentDetails::Fulfilled { payment_id: *payment_id, payment_hash: *payment_hash })
+				PendingOutboundPayment::Fulfilled { payment_hash, fee_paid_msat, .. } => {
+					Some(RecentPaymentDetails::Fulfilled {
+						payment_id: *payment_id,
+						payment_hash: *payment_hash,
+						fee_paid_msat: *fee_paid_msat,
+					})
 				},
 				PendingOutboundPayment::Legacy { .. } => None
 			})
@@ -3829,8 +4261,9 @@ impl<
 		{
 			let per_peer_state = self.per_peer_state.read().unwrap();
 
-			let peer_state_mutex = per_peer_state.get(counterparty_node_id)
-				.ok_or_else(|| APIError::ChannelUnavailable { err: format!("Can't find a peer matching the passed counterparty node_id {counterparty_node_id}") })?;
+			let peer_state_mutex = per_peer_state
+				.get(counterparty_node_id)
+				.ok_or_else(|| APIError::no_such_peer(counterparty_node_id))?;
 
 			let mut peer_state_lock = peer_state_mutex.lock().unwrap();
 			let peer_state = &mut *peer_state_lock;
@@ -3846,14 +4279,39 @@ impl<
 					if let Some(chan) = chan_entry.get_mut().as_funded_mut() {
 						let funding_txo_opt = chan.funding.get_funding_txo();
 						let their_features = &peer_state.latest_features;
-						let (shutdown_msg, mut monitor_update_opt, htlcs) = chan.get_shutdown(
-							&self.signer_provider,
-							their_features,
-							target_feerate_sats_per_1000_weight,
-							override_shutdown_script,
-							&self.logger,
-						)?;
+						let (shutdown_msg, mut monitor_update_opt, htlcs, splice_funding_failed) =
+							chan.get_shutdown(
+								&self.signer_provider,
+								their_features,
+								target_feerate_sats_per_1000_weight,
+								override_shutdown_script,
+								&self.logger,
+							)?;
 						failed_htlcs = htlcs;
+
+						if let Some(splice_funding_failed) = splice_funding_failed {
+							let (funding_info, contribution) = splice_funding_failed.into_parts();
+							let mut pending_events = self.pending_events.lock().unwrap();
+							if let Some(funding_info) = funding_info {
+								pending_events.push_back((
+									events::Event::DiscardFunding {
+										channel_id: *chan_id,
+										funding_info,
+									},
+									None,
+								));
+							}
+							pending_events.push_back((
+								events::Event::SpliceNegotiationFailed {
+									channel_id: *chan_id,
+									counterparty_node_id: *counterparty_node_id,
+									user_channel_id: chan.context().get_user_id(),
+									contribution: Some(contribution),
+									reason: events::NegotiationFailureReason::ChannelClosing,
+								},
+								None,
+							));
+						}
 
 						// We can send the `shutdown` message before updating the `ChannelMonitor`
 						// here as we don't need the monitor update to complete until we send a
@@ -3881,7 +4339,7 @@ impl<
 							) {
 								mem::drop(peer_state_lock);
 								mem::drop(per_peer_state);
-								self.handle_post_monitor_update_chan_resume(data);
+								let _ = self.handle_post_monitor_update_chan_resume(data);
 							}
 						}
 					} else {
@@ -3894,12 +4352,7 @@ impl<
 					}
 				},
 				hash_map::Entry::Vacant(_) => {
-					return Err(APIError::ChannelUnavailable {
-						err: format!(
-							"Channel with id {} not found for the passed counterparty node_id {}",
-							chan_id, counterparty_node_id,
-						),
-					});
+					return Err(APIError::no_such_channel_for_peer(chan_id, counterparty_node_id));
 				},
 			}
 		}
@@ -3907,12 +4360,9 @@ impl<
 		for htlc_source in failed_htlcs.drain(..) {
 			let failure_reason = LocalHTLCFailureReason::ChannelClosed;
 			let reason = HTLCFailReason::from_failure_code(failure_reason);
-			let receiver = HTLCHandlingFailureType::Forward {
-				node_id: Some(*counterparty_node_id),
-				channel_id: *chan_id,
-			};
 			let (source, hash) = htlc_source;
-			self.fail_htlc_backwards_internal(&source, &hash, &reason, receiver, None);
+			let failure_type = source.failure_type(*counterparty_node_id, *chan_id);
+			self.fail_htlc_backwards_internal(&source, &hash, &reason, failure_type, None);
 		}
 
 		let _ = self.handle_error(shutdown_result, *counterparty_node_id);
@@ -4018,7 +4468,7 @@ impl<
 					) {
 						mem::drop(peer_state_lock);
 						mem::drop(per_peer_state);
-						self.handle_post_monitor_update_chan_resume(data);
+						let _ = self.handle_post_monitor_update_chan_resume(data);
 					}
 					return;
 				} else {
@@ -4074,11 +4524,8 @@ impl<
 			let (source, payment_hash, counterparty_node_id, channel_id) = htlc_source;
 			let failure_reason = LocalHTLCFailureReason::ChannelClosed;
 			let reason = HTLCFailReason::from_failure_code(failure_reason);
-			let receiver = HTLCHandlingFailureType::Forward {
-				node_id: Some(counterparty_node_id),
-				channel_id,
-			};
-			self.fail_htlc_backwards_internal(&source, &payment_hash, &reason, receiver, None);
+			let failure_type = source.failure_type(counterparty_node_id, channel_id);
+			self.fail_htlc_backwards_internal(&source, &payment_hash, &reason, failure_type, None);
 		}
 		if let Some((_, funding_txo, _channel_id, monitor_update)) = shutdown_res.monitor_update {
 			debug_assert!(false, "This should have been handled in `convert_channel_err`");
@@ -4096,7 +4543,7 @@ impl<
 			// TODO: If we do the `in_flight_monitor_updates.is_empty()` check in
 			// `convert_channel_err` we can skip the locks here.
 			if shutdown_res.channel_funding_txo.is_some() {
-				self.channel_monitor_updated(
+				let _ = self.channel_monitor_updated(
 					&shutdown_res.channel_id,
 					None,
 					&shutdown_res.counterparty_node_id,
@@ -4150,15 +4597,23 @@ impl<
 			));
 
 			if let Some(splice_funding_failed) = shutdown_res.splice_funding_failed.take() {
+				let (funding_info, contribution) = splice_funding_failed.into_parts();
+				if let Some(funding_info) = funding_info {
+					pending_events.push_back((
+						events::Event::DiscardFunding {
+							channel_id: shutdown_res.channel_id,
+							funding_info,
+						},
+						None,
+					));
+				}
 				pending_events.push_back((
-					events::Event::SpliceFailed {
+					events::Event::SpliceNegotiationFailed {
 						channel_id: shutdown_res.channel_id,
 						counterparty_node_id: shutdown_res.counterparty_node_id,
 						user_channel_id: shutdown_res.user_channel_id,
-						abandoned_funding_txo: splice_funding_failed.funding_txo,
-						channel_type: splice_funding_failed.channel_type,
-						contributed_inputs: splice_funding_failed.contributed_inputs,
-						contributed_outputs: splice_funding_failed.contributed_outputs,
+						contribution: Some(contribution),
+						reason: events::NegotiationFailureReason::ChannelClosing,
 					},
 					None,
 				));
@@ -4194,11 +4649,7 @@ impl<
 	) -> Result<(), APIError> {
 		let per_peer_state = self.per_peer_state.read().unwrap();
 		let peer_state_mutex =
-			per_peer_state.get(peer_node_id).ok_or_else(|| APIError::ChannelUnavailable {
-				err: format!(
-					"Can't find a peer matching the passed counterparty node_id {peer_node_id}",
-				),
-			})?;
+			per_peer_state.get(peer_node_id).ok_or_else(|| APIError::no_such_peer(peer_node_id))?;
 		let mut peer_state_lock = peer_state_mutex.lock().unwrap();
 		let peer_state = &mut *peer_state_lock;
 		let logger = WithContext::from(&self.logger, Some(*peer_node_id), Some(*channel_id), None);
@@ -4242,11 +4693,7 @@ impl<
 			// events anyway.
 			Ok(())
 		} else {
-			Err(APIError::ChannelUnavailable {
-				err: format!(
-					"Channel with id {channel_id} not found for the passed counterparty node_id {peer_node_id}",
-				),
-			})
+			Err(APIError::no_such_channel_for_peer(channel_id, peer_node_id))
 		}
 	}
 
@@ -4305,6 +4752,7 @@ impl<
 
 		internal.map_err(|err_internal| {
 			let mut msg_event = None;
+			let needs_holding_cell_release = err_internal.needs_holding_cell_release();
 
 			if let Some((shutdown_res, update_option)) = err_internal.shutdown_finish {
 				let counterparty_node_id = shutdown_res.counterparty_node_id;
@@ -4345,14 +4793,24 @@ impl<
 				});
 			}
 
-			if let Some(msg_event) = msg_event {
+			let mut holding_cell_res = None;
+			if msg_event.is_some() || needs_holding_cell_release {
 				let per_peer_state = self.per_peer_state.read().unwrap();
 				if let Some(peer_state_mutex) = per_peer_state.get(&counterparty_node_id) {
 					let mut peer_state = peer_state_mutex.lock().unwrap();
-					if peer_state.is_connected {
-						peer_state.pending_msg_events.push(msg_event);
+					if let Some(msg_event) = msg_event {
+						if peer_state.is_connected {
+							peer_state.pending_msg_events.push(msg_event);
+						}
 					}
+					// We need to enqueue the `tx_abort` in `pending_msg_events` above before we
+					// enqueue any commitment updates generated by freeing holding cell HTLCs.
+					holding_cell_res = needs_holding_cell_release
+						.then(|| self.check_free_peer_holding_cells(&mut peer_state));
 				}
+			}
+			if let Some(res) = holding_cell_res {
+				self.handle_holding_cell_free_result(res);
 			}
 
 			// Return error in case higher-API need one
@@ -4530,8 +4988,7 @@ impl<
 	}
 
 	/// Initiate a splice in order to add value to (splice-in) or remove value from (splice-out)
-	/// the channel. This will spend the channel's funding transaction output, effectively replacing
-	/// it with a new one.
+	/// the channel, or to RBF a pending splice transaction.
 	///
 	/// # Required Feature Flags
 	///
@@ -4539,62 +4996,23 @@ impl<
 	/// channel (no matter the type) can be spliced, as long as the counterparty is currently
 	/// connected.
 	///
-	/// # Arguments
+	/// # Return Value
 	///
-	/// Provide a `contribution` to determine if value is spliced in or out. The splice initiator is
-	/// responsible for paying fees for common fields, shared inputs, and shared outputs along with
-	/// any contributed inputs and outputs. Fees are determined using `funding_feerate_per_kw` and
-	/// must be covered by the supplied inputs for splice-in or the channel balance for splice-out.
-	///
-	/// An optional `locktime` for the funding transaction may be specified. If not given, the
-	/// current best block height is used.
-	///
-	/// # Events
-	///
-	/// Once the funding transaction has been constructed, an [`Event::SplicePending`] will be
-	/// emitted. At this point, any inputs contributed to the splice can only be re-spent if an
-	/// [`Event::DiscardFunding`] is seen.
-	///
-	/// After initial signatures have been exchanged, [`Event::FundingTransactionReadyForSigning`]
-	/// will be generated and [`ChannelManager::funding_transaction_signed`] should be called.
-	///
-	/// If any failures occur while negotiating the funding transaction, an [`Event::SpliceFailed`]
-	/// will be emitted. Any contributed inputs no longer used will be included here and thus can
-	/// be re-spent.
-	///
-	/// Once the splice has been locked by both counterparties, an [`Event::ChannelReady`] will be
-	/// emitted with the new funding output. At this point, a new splice can be negotiated by
-	/// calling `splice_channel` again on this channel.
+	/// Returns a [`FundingTemplate`] which should be used to obtain a [`FundingContribution`]
+	/// to pass to [`ChannelManager::funding_contributed`]. If a splice has been negotiated but
+	/// not yet locked, it can be replaced with a higher feerate transaction to speed up
+	/// confirmation via Replace By Fee (RBF). See [`FundingTemplate`] for details on building
+	/// a fresh contribution or reusing a prior one for RBF.
 	#[rustfmt::skip]
 	pub fn splice_channel(
 		&self, channel_id: &ChannelId, counterparty_node_id: &PublicKey,
-		contribution: SpliceContribution, funding_feerate_per_kw: u32, locktime: Option<u32>,
-	) -> Result<(), APIError> {
-		let mut res = Ok(());
-		PersistenceNotifierGuard::optionally_notify(self, || {
-			let result = self.internal_splice_channel(
-				channel_id, counterparty_node_id, contribution, funding_feerate_per_kw, locktime
-			);
-			res = result;
-			match res {
-				Ok(_) => NotifyOption::DoPersist,
-				Err(_) => NotifyOption::SkipPersistNoEvents,
-			}
-		});
-		res
-	}
-
-	fn internal_splice_channel(
-		&self, channel_id: &ChannelId, counterparty_node_id: &PublicKey,
-		contribution: SpliceContribution, funding_feerate_per_kw: u32, locktime: Option<u32>,
-	) -> Result<(), APIError> {
+	) -> Result<FundingTemplate, APIError> {
 		let per_peer_state = self.per_peer_state.read().unwrap();
 
-		let peer_state_mutex = match per_peer_state.get(counterparty_node_id).ok_or_else(|| {
-			APIError::ChannelUnavailable {
-				err: format!("Can't find a peer matching the passed counterparty node_id {counterparty_node_id}"),
-			}
-		}) {
+		let peer_state_mutex = match per_peer_state
+			.get(counterparty_node_id)
+			.ok_or_else(|| APIError::no_such_peer(counterparty_node_id))
+		{
 			Ok(p) => p,
 			Err(e) => return Err(e),
 		};
@@ -4613,23 +5031,9 @@ impl<
 
 		// Look for the channel
 		match peer_state.channel_by_id.entry(*channel_id) {
-			hash_map::Entry::Occupied(mut chan_phase_entry) => {
-				let locktime = locktime.unwrap_or_else(|| self.current_best_block().height);
-				if let Some(chan) = chan_phase_entry.get_mut().as_funded_mut() {
-					let logger = WithChannelContext::from(&self.logger, &chan.context, None);
-					let msg_opt = chan.splice_channel(
-						contribution,
-						funding_feerate_per_kw,
-						locktime,
-						&&logger,
-					)?;
-					if let Some(msg) = msg_opt {
-						peer_state.pending_msg_events.push(MessageSendEvent::SendStfu {
-							node_id: *counterparty_node_id,
-							msg,
-						});
-					}
-					Ok(())
+			hash_map::Entry::Occupied(chan_phase_entry) => {
+				if let Some(chan) = chan_phase_entry.get().as_funded() {
+					chan.splice_channel()
 				} else {
 					Err(APIError::ChannelUnavailable {
 						err: format!(
@@ -4639,104 +5043,90 @@ impl<
 					})
 				}
 			},
-			hash_map::Entry::Vacant(_) => Err(APIError::ChannelUnavailable {
-				err: format!(
-					"Channel with id {} not found for the passed counterparty node_id {}",
-					channel_id, counterparty_node_id,
-				),
-			}),
+			hash_map::Entry::Vacant(_) => {
+				Err(APIError::no_such_channel_for_peer(channel_id, counterparty_node_id))
+			},
 		}
 	}
 
-	#[cfg(test)]
-	pub(crate) fn abandon_splice(
+	/// Cancels an in-flight [`FundingContribution`].
+	///
+	/// This is primarily useful after receiving an [`Event::FundingTransactionReadyForSigning`] for
+	/// a [`FundingContribution`] you no longer wish to proceed with. This may be called for any
+	/// pending [`FundingContribution`] after its corresponding
+	/// [`ChannelManager::funding_contributed`] call up until
+	/// [`ChannelManager::funding_transaction_signed`].
+	///
+	/// Returns [`ChannelUnavailable`] when a channel is not found or an incorrect
+	/// `counterparty_node_id` is provided, or [`APIMisuseError`] otherwise with the error details.
+	///
+	/// [`Event::FundingTransactionReadyForSigning`]: events::Event::FundingTransactionReadyForSigning
+	/// [`ChannelUnavailable`]: APIError::ChannelUnavailable
+	/// [`APIMisuseError`]: APIError::APIMisuseError
+	pub fn cancel_funding_contributed(
 		&self, channel_id: &ChannelId, counterparty_node_id: &PublicKey,
 	) -> Result<(), APIError> {
-		let mut res = Ok(());
-		PersistenceNotifierGuard::optionally_notify(self, || {
-			let result = self.internal_abandon_splice(channel_id, counterparty_node_id);
-			res = result;
-			match res {
-				Ok(_) => NotifyOption::SkipPersistHandleEvents,
-				Err(_) => NotifyOption::SkipPersistNoEvents,
+		let mut result = Ok(());
+		PersistenceNotifierGuard::manually_notify(self, || {
+			let per_peer_state = self.per_peer_state.read().unwrap();
+			let peer_state_mutex = match per_peer_state
+				.get(counterparty_node_id)
+				.ok_or_else(|| APIError::no_such_peer(counterparty_node_id))
+			{
+				Ok(p) => p,
+				Err(e) => {
+					result = Err(e);
+					return;
+				},
+			};
+			let mut peer_state_lock = peer_state_mutex.lock().unwrap();
+			let peer_state = &mut *peer_state_lock;
+
+			match peer_state.channel_by_id.entry(*channel_id) {
+				hash_map::Entry::Occupied(mut chan_entry) => {
+					if let Some(channel) = chan_entry.get_mut().as_funded_mut() {
+						let err = match channel.cancel_funding_contributed() {
+							Ok(v) => v,
+							Err(e) => {
+								result = Err(e);
+								return;
+							},
+						};
+						let user_channel_id = channel.context().get_user_id();
+						mem::drop(peer_state_lock);
+						mem::drop(per_peer_state);
+
+						let err = self.handle_interactive_tx_msg_err(
+							err,
+							*channel_id,
+							counterparty_node_id,
+							user_channel_id,
+						);
+						let _ = self.handle_error(Err::<(), _>(err), *counterparty_node_id);
+						self.event_persist_notifier.notify();
+					} else {
+						result = Err(APIError::ChannelUnavailable {
+							err: format!(
+								"Channel with id {} is not funded, cannot cancel splice",
+								channel_id
+							),
+						});
+						return;
+					}
+				},
+				hash_map::Entry::Vacant(_) => {
+					result =
+						Err(APIError::no_such_channel_for_peer(channel_id, counterparty_node_id));
+					return;
+				},
 			}
 		});
-		res
+		result
 	}
 
-	#[cfg(test)]
-	fn internal_abandon_splice(
-		&self, channel_id: &ChannelId, counterparty_node_id: &PublicKey,
-	) -> Result<(), APIError> {
-		let per_peer_state = self.per_peer_state.read().unwrap();
-
-		let peer_state_mutex = match per_peer_state.get(counterparty_node_id).ok_or_else(|| {
-			APIError::ChannelUnavailable {
-				err: format!("Can't find a peer matching the passed counterparty node_id {counterparty_node_id}"),
-			}
-		}) {
-			Ok(p) => p,
-			Err(e) => return Err(e),
-		};
-
-		let mut peer_state_lock = peer_state_mutex.lock().unwrap();
-		let peer_state = &mut *peer_state_lock;
-
-		// Look for the channel
-		match peer_state.channel_by_id.entry(*channel_id) {
-			hash_map::Entry::Occupied(mut chan_phase_entry) => {
-				if !chan_phase_entry.get().context().is_connected() {
-					// TODO: We should probably support this, but right now `splice_channel` refuses when
-					// the peer is disconnected, so we just check it here.
-					return Err(APIError::ChannelUnavailable {
-						err: "Cannot abandon splice while peer is disconnected".to_owned(),
-					});
-				}
-
-				if let Some(chan) = chan_phase_entry.get_mut().as_funded_mut() {
-					let (tx_abort, splice_funding_failed) = chan.abandon_splice()?;
-
-					peer_state.pending_msg_events.push(MessageSendEvent::SendTxAbort {
-						node_id: *counterparty_node_id,
-						msg: tx_abort,
-					});
-
-					if let Some(splice_funding_failed) = splice_funding_failed {
-						let pending_events = &mut self.pending_events.lock().unwrap();
-						pending_events.push_back((
-							events::Event::SpliceFailed {
-								channel_id: *channel_id,
-								counterparty_node_id: *counterparty_node_id,
-								user_channel_id: chan.context.get_user_id(),
-								abandoned_funding_txo: splice_funding_failed.funding_txo,
-								channel_type: splice_funding_failed.channel_type,
-								contributed_inputs: splice_funding_failed.contributed_inputs,
-								contributed_outputs: splice_funding_failed.contributed_outputs,
-							},
-							None,
-						));
-					}
-
-					Ok(())
-				} else {
-					Err(APIError::ChannelUnavailable {
-						err: format!(
-							"Channel with id {} is not funded, cannot abandon splice",
-							channel_id
-						),
-					})
-				}
-			},
-			hash_map::Entry::Vacant(_) => Err(APIError::ChannelUnavailable {
-				err: format!(
-					"Channel with id {} not found for the passed counterparty node_id {}",
-					channel_id, counterparty_node_id,
-				),
-			}),
-		}
-	}
-
-	fn forward_needs_intercept_to_known_chan(&self, outbound_chan: &FundedChannel<SP>) -> bool {
+	fn forward_needs_intercept_to_known_chan(
+		&self, prev_chan_public: bool, outbound_chan: &FundedChannel<SP>,
+	) -> bool {
 		let intercept_flags = self.config.read().unwrap().htlc_interception_flags;
 		if !outbound_chan.context.should_announce() {
 			if outbound_chan.context.is_connected() {
@@ -4750,6 +5140,23 @@ impl<
 			}
 		} else {
 			if intercept_flags & (HTLCInterceptionFlags::ToPublicChannels as u8) != 0 {
+				return true;
+			}
+		}
+		if prev_chan_public {
+			if outbound_chan.context.should_announce() {
+				if intercept_flags & (HTLCInterceptionFlags::FromPublicToPublicChannels as u8) != 0
+				{
+					return true;
+				}
+			} else {
+				if intercept_flags & (HTLCInterceptionFlags::FromPublicToPrivateChannels as u8) != 0
+				{
+					return true;
+				}
+			}
+		} else {
+			if intercept_flags & (HTLCInterceptionFlags::FromPrivateChannels as u8) != 0 {
 				return true;
 			}
 		}
@@ -4846,8 +5253,9 @@ impl<
 	}
 
 	fn can_forward_htlc_should_intercept(
-		&self, msg: &msgs::UpdateAddHTLC, next_hop: &NextPacketDetails,
+		&self, msg: &msgs::UpdateAddHTLC, prev_chan_public: bool, next_hop: &NextPacketDetails,
 	) -> Result<bool, LocalHTLCFailureReason> {
+		let cur_height = self.best_block.read().unwrap().height + 1;
 		let outgoing_scid = match next_hop.outgoing_connector {
 			HopConnector::ShortChannelId(scid) => scid,
 			HopConnector::Dummy => {
@@ -4855,8 +5263,34 @@ impl<
 				debug_assert!(false, "Dummy hop reached HTLC handling.");
 				return Err(LocalHTLCFailureReason::InvalidOnionPayload);
 			},
+			// We can't make forwarding checks on trampoline forwards where we don't know the
+			// outgoing channel on receipt of the incoming htlc. Our trampoline logic will check
+			// our required delta and fee later on, so here we just check that the forwarding node
+			// did not "skim" off some of the sender's intended fee/cltv.
 			HopConnector::Trampoline(_) => {
-				return Err(LocalHTLCFailureReason::InvalidTrampolineForward);
+				// We do not yet support reloading our trampoline HTLCs on restart, so we just
+				// fail them for now (except in tests).
+				#[cfg(not(test))]
+				{
+					return Err(LocalHTLCFailureReason::InvalidTrampolineForward);
+				}
+
+				#[cfg(test)]
+				{
+					if msg.amount_msat < next_hop.outgoing_amt_msat {
+						return Err(LocalHTLCFailureReason::FeeInsufficient);
+					}
+
+					check_incoming_htlc_cltv(
+						cur_height,
+						next_hop.outgoing_cltv_value,
+						msg.cltv_expiry,
+						0,
+					)?;
+
+					// TODO: add interception flag specifically for trampoline
+					return Ok(false);
+				}
 			},
 		};
 		// TODO: We do the fake SCID namespace check a bunch of times here (and indirectly via
@@ -4865,7 +5299,7 @@ impl<
 		// times we do it.
 		let intercept =
 			match self.do_funded_channel_callback(outgoing_scid, |chan: &mut FundedChannel<SP>| {
-				let intercept = self.forward_needs_intercept_to_known_chan(chan);
+				let intercept = self.forward_needs_intercept_to_known_chan(prev_chan_public, chan);
 				self.can_forward_htlc_to_outgoing_channel(chan, msg, next_hop, intercept)?;
 				Ok(intercept)
 			}) {
@@ -4895,9 +5329,12 @@ impl<
 				},
 			};
 
-		let cur_height = self.best_block.read().unwrap().height + 1;
-		check_incoming_htlc_cltv(cur_height, next_hop.outgoing_cltv_value, msg.cltv_expiry)?;
-
+		check_incoming_htlc_cltv(
+			cur_height,
+			next_hop.outgoing_cltv_value,
+			msg.cltv_expiry,
+			MIN_CLTV_EXPIRY_DELTA,
+		)?;
 		Ok(intercept)
 	}
 
@@ -5119,15 +5556,14 @@ impl<
 	#[cfg(any(test, feature = "_externalize_tests"))]
 	pub(crate) fn test_send_payment_along_path(
 		&self, path: &Path, payment_hash: &PaymentHash, recipient_onion: RecipientOnionFields,
-		total_value: u64, cur_height: u32, payment_id: PaymentId,
-		keysend_preimage: &Option<PaymentPreimage>, session_priv_bytes: [u8; 32],
+		cur_height: u32, payment_id: PaymentId, keysend_preimage: &Option<PaymentPreimage>,
+		session_priv_bytes: [u8; 32],
 	) -> Result<(), APIError> {
 		let _lck = self.total_consistency_lock.read().unwrap();
 		self.send_payment_along_path(SendAlongPathArgs {
 			path,
 			payment_hash,
 			recipient_onion: &recipient_onion,
-			total_value,
 			cur_height,
 			payment_id,
 			keysend_preimage,
@@ -5143,7 +5579,6 @@ impl<
 			path,
 			payment_hash,
 			recipient_onion,
-			total_value,
 			cur_height,
 			payment_id,
 			keysend_preimage,
@@ -5168,7 +5603,6 @@ impl<
 			&self.secp_ctx,
 			&path,
 			&session_priv,
-			total_value,
 			recipient_onion,
 			cur_height,
 			payment_hash,
@@ -5254,7 +5688,7 @@ impl<
 								if let Some(data) = completion_data {
 									mem::drop(peer_state_lock);
 									mem::drop(per_peer_state);
-									self.handle_post_monitor_update_chan_resume(data);
+									let _ = self.handle_post_monitor_update_chan_resume(data);
 								}
 								if !update_completed {
 									// Note that MonitorUpdateInProgress here indicates (per function
@@ -5296,30 +5730,32 @@ impl<
 	///
 	/// LDK will not automatically retry this payment, though it may be manually re-sent after an
 	/// [`Event::PaymentFailed`] is generated.
-	#[rustfmt::skip]
 	pub fn send_payment_with_route(
-		&self, mut route: Route, payment_hash: PaymentHash, recipient_onion: RecipientOnionFields,
-		payment_id: PaymentId
+		&self, route: Route, payment_hash: PaymentHash, recipient_onion: RecipientOnionFields,
+		payment_id: PaymentId,
 	) -> Result<(), RetryableSendFailure> {
 		let best_block_height = self.best_block.read().unwrap().height;
 		let _persistence_guard = PersistenceNotifierGuard::notify_on_drop(self);
-		let route_params = route.route_params.clone().unwrap_or_else(|| {
-			// Create a dummy route params since they're a required parameter but unused in this case
-			let (payee_node_id, cltv_delta) = route.paths.first()
-				.and_then(|path| path.hops.last().map(|hop| (hop.pubkey, hop.cltv_expiry_delta as u32)))
-				.unwrap_or_else(|| (PublicKey::from_slice(&[2; 32]).unwrap(), MIN_FINAL_CLTV_EXPIRY_DELTA as u32));
-			let dummy_payment_params = PaymentParameters::from_node_id(payee_node_id, cltv_delta);
-			RouteParameters::from_payment_params_and_value(dummy_payment_params, route.get_total_amount())
-		});
-		if route.route_params.is_none() { route.route_params = Some(route_params.clone()); }
+		let route_params = route.route_params.clone();
 		let router = FixedRouter::new(route);
 		let logger =
 			WithContext::for_payment(&self.logger, None, None, Some(payment_hash), payment_id);
-		self.pending_outbound_payments
-			.send_payment(payment_hash, recipient_onion, payment_id, Retry::Attempts(0),
-				route_params, &&router, self.list_usable_channels(), || self.compute_inflight_htlcs(),
-				&self.entropy_source, &self.node_signer, best_block_height,
-				&self.pending_events, |args| self.send_payment_along_path(args), &logger)
+		self.pending_outbound_payments.send_payment(
+			payment_hash,
+			recipient_onion,
+			payment_id,
+			Retry::Attempts(0),
+			route_params,
+			&&router,
+			self.list_usable_channels(),
+			|| self.compute_inflight_htlcs(),
+			&self.entropy_source,
+			&self.node_signer,
+			best_block_height,
+			&self.pending_events,
+			|args| self.send_payment_along_path(args),
+			&logger,
+		)
 	}
 
 	/// Sends a payment to the route found using the provided [`RouteParameters`], retrying failed
@@ -5387,7 +5823,7 @@ impl<
 	pub(super) fn test_send_payment_internal(
 		&self, route: &Route, payment_hash: PaymentHash, recipient_onion: RecipientOnionFields,
 		keysend_preimage: Option<PaymentPreimage>, payment_id: PaymentId,
-		recv_value_msat: Option<u64>, onion_session_privs: Vec<[u8; 32]>,
+		onion_session_privs: Vec<[u8; 32]>,
 	) -> Result<(), PaymentSendFailure> {
 		let best_block_height = self.best_block.read().unwrap().height;
 		let _persistence_guard = PersistenceNotifierGuard::notify_on_drop(self);
@@ -5397,7 +5833,6 @@ impl<
 			recipient_onion,
 			keysend_preimage,
 			payment_id,
-			recv_value_msat,
 			onion_session_privs,
 			&self.node_signer,
 			best_block_height,
@@ -5442,22 +5877,51 @@ impl<
 		self.pending_outbound_payments.test_set_payment_metadata(payment_id, new_payment_metadata);
 	}
 
+	#[cfg(test)]
+	pub(super) fn test_handle_trampoline_htlc(
+		&self, mpp_part: MppPart, onion_fields: RecipientOnionFields, payment_hash: PaymentHash,
+		next_hop_info: NextTrampolineHopInfo, next_node_id: PublicKey,
+	) -> Result<(), (HTLCSource, onion_utils::HTLCFailReason)> {
+		self.handle_trampoline_htlc(
+			mpp_part,
+			onion_fields,
+			payment_hash,
+			next_hop_info,
+			next_node_id,
+		)
+	}
+
 	/// Pays a [`Bolt11Invoice`] associated with the `payment_id`. See [`Self::send_payment`] for more info.
 	///
 	/// # Payment Id
 	/// The invoice's `payment_hash().0` serves as a reliable choice for the `payment_id`.
 	///
 	/// # Handling Invoice Amounts
-	/// Some invoices include a specific amount, while others require you to specify one.
-	/// - If the invoice **includes** an amount, user may provide an amount greater or equal to it
-	/// to allow for overpayments.
-	/// - If the invoice **doesn't include** an amount, you'll need to specify `amount_msats`.
+	/// Some invoices require a specific minimum amount (which can be fetched with
+	/// [`Bolt11Invoice::amount_milli_satoshis`]) while others allow you to pay any amount.
+	///
+	/// - If the invoice **includes** an amount, `amount_msats` may be `None` to pay exactly
+	///   [`Bolt11Invoice::amount_milli_satoshis`] or may be `Some` with a value greater than or
+	///   equal to the [`Bolt11Invoice::amount_milli_satoshis`] to allow for deliberate overpayment
+	///   (e.g. for "tips").
+	/// - If the invoice **doesn't include** an amount, `amount_msats` must be `Some`.
+	///
+	/// In the special case that
+	/// [`OptionalBolt11PaymentParams::declared_total_mpp_value_msat_override`] is set,
+	/// `amount_msats` may be `Some` and lower than [`Bolt11Invoice::amount_milli_satoshis`]. See
+	/// the parameter for more details.
 	///
 	/// If these conditions aren’t met, the function will return [`Bolt11PaymentError::InvalidAmount`].
 	///
 	/// # Custom Routing Parameters
 	/// Users can customize routing parameters via [`RouteParametersConfig`].
 	/// To use default settings, call the function with [`RouteParametersConfig::default`].
+	///
+	/// In general, you should use the
+	/// [`bitcoin-payment-instructions` crate](https://docs.rs/bitcoin-payment-instructions/) to
+	/// resolve payment instructions strings (e.g. from QR codes, link opens, pasted instructions,
+	/// or typed instructions) into payment instructions and use this when the instructions resolve
+	/// to a BOLT 11 invoice.
 	pub fn pay_for_bolt11_invoice(
 		&self, invoice: &Bolt11Invoice, payment_id: PaymentId, amount_msats: Option<u64>,
 		optional_params: OptionalBolt11PaymentParams,
@@ -5950,12 +6414,12 @@ impl<
 	/// which checks the correctness of the funding transaction given the associated channel.
 	#[rustfmt::skip]
 	fn funding_transaction_generated_intern<FundingOutput: FnMut(&OutboundV1Channel<SP>) -> Result<OutPoint, &'static str>>(
-		&self, temporary_channel_id: ChannelId, counterparty_node_id: PublicKey, funding_transaction: Transaction, is_batch_funding: bool,
-		mut find_funding_output: FundingOutput, is_manual_broadcast: bool,
-	) -> Result<(), APIError> {
+			&self, temporary_channel_id: ChannelId, counterparty_node_id: PublicKey, funding_transaction: Transaction, is_batch_funding: bool,
+			mut find_funding_output: FundingOutput, is_manual_broadcast: bool,
+		) -> Result<(), APIError> {
 		let per_peer_state = self.per_peer_state.read().unwrap();
 		let peer_state_mutex = per_peer_state.get(&counterparty_node_id)
-			.ok_or_else(|| APIError::ChannelUnavailable { err: format!("Can't find a peer matching the passed counterparty node_id {counterparty_node_id}") })?;
+			.ok_or_else(|| APIError::no_such_peer(&counterparty_node_id))?;
 
 		let mut peer_state_lock = peer_state_mutex.lock().unwrap();
 		let peer_state = &mut *peer_state_lock;
@@ -6345,6 +6809,222 @@ impl<
 		result
 	}
 
+	/// Emits events for a [`QuiescentError`], if applicable.
+	fn handle_quiescent_error(
+		&self, channel_id: ChannelId, counterparty_node_id: PublicKey, user_channel_id: u128,
+		error: QuiescentError,
+	) {
+		match error {
+			QuiescentError::DoNothing => {},
+			QuiescentError::DiscardFunding { inputs, outputs } => {
+				if !inputs.is_empty() || !outputs.is_empty() {
+					self.pending_events.lock().unwrap().push_back((
+						events::Event::DiscardFunding {
+							channel_id,
+							funding_info: FundingInfo::Contribution { inputs, outputs },
+						},
+						None,
+					));
+				}
+			},
+			QuiescentError::FailSplice(splice_funding_failed, reason) => {
+				let (funding_info, contribution) = splice_funding_failed.into_parts();
+				let pending_events = &mut self.pending_events.lock().unwrap();
+				if let Some(funding_info) = funding_info {
+					pending_events.push_back((
+						events::Event::DiscardFunding { channel_id, funding_info },
+						None,
+					));
+				}
+				pending_events.push_back((
+					events::Event::SpliceNegotiationFailed {
+						channel_id,
+						counterparty_node_id,
+						user_channel_id,
+						reason,
+						contribution: Some(contribution),
+					},
+					None,
+				));
+			},
+		}
+	}
+
+	/// Adds or removes funds from the given channel as specified by a [`FundingContribution`].
+	///
+	/// Used after [`ChannelManager::splice_channel`] by constructing a [`FundingContribution`]
+	/// from the returned [`FundingTemplate`] and passing it here.
+	///
+	/// # Arguments
+	///
+	/// An optional `locktime` for the funding transaction may be specified. If not given, the
+	/// current best block height is used.
+	///
+	/// # Fee Estimation
+	///
+	/// The splice initiator is responsible for paying fees for common fields, shared inputs, and
+	/// shared outputs along with any contributed inputs and outputs. When building a
+	/// [`FundingContribution`], fees are estimated at `min_feerate` assuming initiator
+	/// responsibility. Contributions fall into two cases:
+	/// - **input-backed contributions**: when wallet inputs are selected, those inputs pay for both
+	///   the requested value added to the channel and any explicit withdrawal outputs. For
+	///   example, a 60,000 sat input might add 50,000 sat to the channel, pay a 2,000 sat fee,
+	///   and return 8,000 sat as change. A later RBF first tries to preserve that 50,000 sat
+	///   value added and cover any higher fee or newly requested withdrawal from the original
+	///   10,000 sat fee buffer (2,000 sat fee + 8,000 sat change). If that buffer is not enough,
+	///   the prior contribution cannot be reused without selecting new wallet inputs.
+	/// - **input-less contributions**: when no wallet inputs are selected, fees and explicit
+	///   withdrawal outputs are paid from the channel balance. For example, a pure splice-out that
+	///   withdraws 20,000 sat from a 100,000 sat holder balance leaves up to 80,000 sat available
+	///   for fees. A later RBF keeps the 20,000 sat withdrawal only while that remaining balance
+	///   can still cover the re-estimated fee.
+	///
+	/// If the counterparty also initiates a splice and wins the tie-break, they become the
+	/// initiator and choose the feerate. The fee is then re-estimated at the counterparty's
+	/// feerate for only our contributed inputs and outputs, which may be higher or lower than the
+	/// original estimate. The contribution is dropped and the splice proceeds without it when:
+	/// - the counterparty's feerate is below `min_feerate`
+	/// - the counterparty's feerate is above `max_feerate` and the re-estimated fee exceeds the
+	///   original fee estimate
+	/// - the re-estimated fee exceeds the *fee buffer* regardless of `max_feerate`
+	///
+	/// The fee buffer is the maximum fee that can be accommodated:
+	/// - **input-backed contributions**: the original fee plus any change output value
+	/// - **input-less contributions**: the channel balance minus the withdrawal outputs
+	///
+	/// # Events
+	///
+	/// Calling this method will commence the process of creating a new funding transaction for the
+	/// channel. Once the funding transaction has been constructed, an [`Event::SpliceNegotiated`]
+	/// will be emitted if the negotiated transaction includes local inputs or outputs. At this
+	/// point, any inputs contributed to the splice can only be re-spent if an
+	/// [`Event::DiscardFunding`] is seen.
+	///
+	/// If any failures occur while negotiating the funding transaction, an
+	/// [`Event::SpliceNegotiationFailed`] will be emitted. Any contributed inputs no longer used
+	/// will be included in an [`Event::DiscardFunding`] and thus can be re-spent. If a
+	/// [`FundingTemplate`] was obtained while a previous splice was still being negotiated, its
+	/// [`min_rbf_feerate`][FundingTemplate::min_rbf_feerate] may be stale after the failure.
+	/// Call [`ChannelManager::splice_channel`] again to get a fresh template.
+	///
+	/// After initial signatures have been exchanged, [`Event::FundingTransactionReadyForSigning`]
+	/// will be generated and [`ChannelManager::funding_transaction_signed`] should be called.
+	///
+	/// Once the splice has been locked by both counterparties, an [`Event::ChannelReady`] will be
+	/// emitted with the new funding output. At this point, a new (non-RBF) splice can be negotiated by
+	/// calling [`ChannelManager::splice_channel`] again on this channel.
+	///
+	/// # Errors
+	///
+	/// Returns [`ChannelUnavailable`] when a channel is not found or an incorrect
+	/// `counterparty_node_id` is provided.
+	///
+	/// Returns [`APIMisuseError`] when a channel is not in a state where it is expecting funding
+	/// contribution.
+	///
+	/// [`ChannelUnavailable`]: APIError::ChannelUnavailable
+	/// [`APIMisuseError`]: APIError::APIMisuseError
+	pub fn funding_contributed(
+		&self, channel_id: &ChannelId, counterparty_node_id: &PublicKey,
+		contribution: FundingContribution, locktime: Option<u32>,
+	) -> Result<(), APIError> {
+		let mut result = Ok(());
+		PersistenceNotifierGuard::optionally_notify(self, || {
+			let push_discard_funding = |contribution: FundingContribution| {
+				let (inputs, outputs) = contribution.into_contributed_inputs_and_outputs();
+				self.pending_events.lock().unwrap().push_back((
+					events::Event::DiscardFunding {
+						channel_id: *channel_id,
+						funding_info: FundingInfo::Contribution { inputs, outputs },
+					},
+					None,
+				));
+			};
+
+			let per_peer_state = self.per_peer_state.read().unwrap();
+			let peer_state_mutex_opt = per_peer_state.get(counterparty_node_id);
+			if peer_state_mutex_opt.is_none() {
+				push_discard_funding(contribution);
+				result = Err(APIError::no_such_peer(counterparty_node_id));
+				return NotifyOption::SkipPersistNoEvents;
+			}
+
+			let mut peer_state = peer_state_mutex_opt.unwrap().lock().unwrap();
+
+			match peer_state.channel_by_id.get_mut(channel_id) {
+				Some(channel) => match channel.as_funded_mut() {
+					Some(chan) => {
+						let locktime = bitcoin::absolute::LockTime::from_consensus(
+							locktime.unwrap_or_else(|| self.current_best_block().height),
+						);
+						let logger = WithChannelContext::from(&self.logger, chan.context(), None);
+						match chan.funding_contributed(
+							contribution,
+							locktime,
+							&self.fee_estimator,
+							&&logger,
+						) {
+							Ok(msg_opt) => {
+								if let Some(msg) = msg_opt {
+									peer_state.pending_msg_events.push(
+										MessageSendEvent::SendStfu {
+											node_id: *counterparty_node_id,
+											msg,
+										},
+									);
+								}
+							},
+							Err(e) => {
+								result = Err(APIError::APIMisuseError {
+									err: match &e {
+										QuiescentError::DoNothing => format!(
+											"Duplicate funding contribution for channel {}",
+											channel_id,
+										),
+										QuiescentError::DiscardFunding { .. } => format!(
+											"Channel {} already has a pending funding contribution",
+											channel_id,
+										),
+										QuiescentError::FailSplice(..) => format!(
+											"Channel {} cannot accept funding contribution",
+											channel_id,
+										),
+									},
+								});
+								self.handle_quiescent_error(
+									*channel_id,
+									*counterparty_node_id,
+									channel.context().get_user_id(),
+									e,
+								);
+							},
+						}
+
+						return NotifyOption::DoPersist;
+					},
+					None => {
+						push_discard_funding(contribution);
+						result = Err(APIError::APIMisuseError {
+							err: format!(
+								"Channel with id {} not expecting funding contribution",
+								channel_id
+							),
+						});
+						return NotifyOption::SkipPersistNoEvents;
+					},
+				},
+				None => {
+					push_discard_funding(contribution);
+					result =
+						Err(APIError::no_such_channel_for_peer(channel_id, counterparty_node_id));
+					return NotifyOption::SkipPersistNoEvents;
+				},
+			}
+		});
+
+		result
+	}
+
 	/// Handles a signed funding transaction generated by interactive transaction construction and
 	/// provided by the client. Should only be called in response to a [`FundingTransactionReadyForSigning`]
 	/// event.
@@ -6395,9 +7075,7 @@ impl<
 			let per_peer_state = self.per_peer_state.read().unwrap();
 			let peer_state_mutex_opt = per_peer_state.get(counterparty_node_id);
 			if peer_state_mutex_opt.is_none() {
-				funding_tx_signed_result = Err(APIError::ChannelUnavailable {
-					err: format!("Can't find a peer matching the passed counterparty node_id {counterparty_node_id}")
-				});
+				funding_tx_signed_result = Err(APIError::no_such_peer(counterparty_node_id));
 				return NotifyOption::SkipPersistNoEvents;
 			}
 
@@ -6443,18 +7121,20 @@ impl<
 								);
 							}
 							if let Some(splice_negotiated) = splice_negotiated {
-								self.pending_events.lock().unwrap().push_back((
-									events::Event::SplicePending {
-										channel_id: *channel_id,
-										counterparty_node_id: *counterparty_node_id,
-										user_channel_id: chan.context().get_user_id(),
-										new_funding_txo: splice_negotiated.funding_txo,
-										channel_type: splice_negotiated.channel_type,
-										new_funding_redeem_script: splice_negotiated
-											.funding_redeem_script,
-									},
-									None,
-								));
+								if splice_negotiated.has_local_contribution {
+									self.pending_events.lock().unwrap().push_back((
+										events::Event::SpliceNegotiated {
+											channel_id: *channel_id,
+											counterparty_node_id: *counterparty_node_id,
+											user_channel_id: chan.context().get_user_id(),
+											new_funding_txo: splice_negotiated.funding_txo,
+											channel_type: splice_negotiated.channel_type,
+											new_funding_redeem_script: splice_negotiated
+												.funding_redeem_script,
+										},
+										None,
+									));
+								}
 							}
 
 							if chan.context().is_connected() {
@@ -6535,12 +7215,8 @@ impl<
 					}
 				},
 				hash_map::Entry::Vacant(_) => {
-					funding_tx_signed_result = Err(APIError::ChannelUnavailable {
-						err: format!(
-							"Channel with id {} not found for the passed counterparty node_id {}",
-							channel_id, counterparty_node_id
-						),
-					});
+					funding_tx_signed_result =
+						Err(APIError::no_such_channel_for_peer(channel_id, counterparty_node_id));
 					return NotifyOption::SkipPersistNoEvents;
 				},
 			}
@@ -6551,7 +7227,7 @@ impl<
 			if let Some(monitor_update_result) = monitor_update_result {
 				match monitor_update_result {
 					Ok(post_update_data) => {
-						self.handle_post_monitor_update_chan_resume(post_update_data);
+						let _ = self.handle_post_monitor_update_chan_resume(post_update_data);
 					},
 					Err(_) => {
 						let _ = self.handle_error(monitor_update_result, *counterparty_node_id);
@@ -6623,15 +7299,16 @@ impl<
 		let _persistence_guard = PersistenceNotifierGuard::notify_on_drop(self);
 		let per_peer_state = self.per_peer_state.read().unwrap();
 		let peer_state_mutex = per_peer_state.get(counterparty_node_id)
-			.ok_or_else(|| APIError::ChannelUnavailable { err: format!("Can't find a peer matching the passed counterparty node_id {counterparty_node_id}") })?;
+			.ok_or_else(|| APIError::no_such_peer(counterparty_node_id))?;
 		let mut peer_state_lock = peer_state_mutex.lock().unwrap();
 		let peer_state = &mut *peer_state_lock;
 
 		for channel_id in channel_ids {
 			if !peer_state.has_channel(channel_id) {
-				return Err(APIError::ChannelUnavailable {
-					err: format!("Channel with id {} not found for the passed counterparty node_id {}", channel_id, counterparty_node_id),
-				});
+				return Err(APIError::no_such_channel_for_peer(
+					channel_id,
+					counterparty_node_id,
+				));
 			};
 		}
 		for channel_id in channel_ids {
@@ -6726,12 +7403,9 @@ impl<
 
 		let outbound_scid_alias = {
 			let peer_state_lock = self.per_peer_state.read().unwrap();
-			let peer_state_mutex =
-				peer_state_lock.get(&next_node_id).ok_or_else(|| APIError::ChannelUnavailable {
-					err: format!(
-						"Can't find a peer matching the passed counterparty node_id {next_node_id}"
-					),
-				})?;
+			let peer_state_mutex = peer_state_lock
+				.get(&next_node_id)
+				.ok_or_else(|| APIError::no_such_peer(&next_node_id))?;
 			let mut peer_state_lock = peer_state_mutex.lock().unwrap();
 			let peer_state = &mut *peer_state_lock;
 			match peer_state.channel_by_id.get(next_hop_channel_id) {
@@ -6764,11 +7438,10 @@ impl<
 						logger,
 						"Channel not found when attempting to forward intercepted HTLC"
 					);
-					return Err(APIError::ChannelUnavailable {
-						err: format!(
-						"Channel with id {next_hop_channel_id} not found for the passed counterparty node_id {next_node_id}"
-					),
-					});
+					return Err(APIError::no_such_channel_for_peer(
+						next_hop_channel_id,
+						&next_node_id,
+					));
 				},
 			}
 		};
@@ -6810,15 +7483,16 @@ impl<
 			..payment.forward_info
 		};
 
-		let mut per_source_pending_forward = [(
-			payment.prev_outbound_scid_alias,
-			payment.prev_counterparty_node_id,
-			payment.prev_funding_outpoint,
-			payment.prev_channel_id,
-			payment.prev_user_channel_id,
-			vec![(pending_htlc_info, payment.prev_htlc_id)],
-		)];
-		self.forward_htlcs(&mut per_source_pending_forward);
+		let forward = [PendingAddHTLCInfo {
+			prev_outbound_scid_alias: payment.prev_outbound_scid_alias,
+			prev_htlc_id: payment.prev_htlc_id,
+			prev_counterparty_node_id: payment.prev_counterparty_node_id,
+			prev_channel_id: payment.prev_channel_id,
+			prev_funding_outpoint: payment.prev_funding_outpoint,
+			prev_user_channel_id: payment.prev_user_channel_id,
+			forward_info: pending_htlc_info,
+		}];
+		self.forward_htlcs(forward);
 		Ok(())
 	}
 
@@ -6884,34 +7558,29 @@ impl<
 		'outer_loop: for (incoming_scid_alias, update_add_htlcs) in decode_update_add_htlcs {
 			// If any decoded update_add_htlcs were processed, we need to persist.
 			should_persist = true;
-			let incoming_channel_details_opt = self.do_funded_channel_callback(
-				incoming_scid_alias,
-				|chan: &mut FundedChannel<SP>| {
-					let counterparty_node_id = chan.context.get_counterparty_node_id();
-					let channel_id = chan.context.channel_id();
-					let funding_txo = chan.funding.get_funding_txo().unwrap();
-					let user_channel_id = chan.context.get_user_id();
-					let accept_underpaying_htlcs = chan.context.config().accept_underpaying_htlcs;
-					(
-						counterparty_node_id,
-						channel_id,
-						funding_txo,
-						user_channel_id,
-						accept_underpaying_htlcs,
-					)
-				},
-			);
 			let (
 				incoming_counterparty_node_id,
 				incoming_channel_id,
 				incoming_funding_txo,
 				incoming_user_channel_id,
 				incoming_accept_underpaying_htlcs,
-			) = if let Some(incoming_channel_details) = incoming_channel_details_opt {
-				incoming_channel_details
-			} else {
+				incoming_chan_is_public,
+			) = match self.do_funded_channel_callback(
+				incoming_scid_alias,
+				|chan: &mut FundedChannel<SP>| {
+					(
+						chan.context.get_counterparty_node_id(),
+						chan.context.channel_id(),
+						chan.funding.get_funding_txo().unwrap(),
+						chan.context.get_user_id(),
+						chan.context.config().accept_underpaying_htlcs,
+						chan.context.should_announce(),
+					)
+				},
+			) {
+				Some(incoming_channel_details) => incoming_channel_details,
 				// The incoming channel no longer exists, HTLCs should be resolved onchain instead.
-				continue;
+				None => continue,
 			};
 
 			let mut htlc_forwards = Vec::new();
@@ -7031,9 +7700,11 @@ impl<
 				// Now process the HTLC on the outgoing channel if it's a forward.
 				let mut intercept_forward = false;
 				if let Some(next_packet_details) = next_packet_details_opt.as_ref() {
-					match self
-						.can_forward_htlc_should_intercept(&update_add_htlc, next_packet_details)
-					{
+					match self.can_forward_htlc_should_intercept(
+						&update_add_htlc,
+						incoming_chan_is_public,
+						next_packet_details,
+					) {
 						Err(reason) => {
 							fail_htlc_continue_to_next!(reason);
 						},
@@ -7049,7 +7720,7 @@ impl<
 					next_packet_details_opt.map(|d| d.next_packet_pubkey),
 				) {
 					Ok(info) => {
-						let to_pending_add = |info| PendingAddHTLCInfo {
+						let pending_add = PendingAddHTLCInfo {
 							prev_outbound_scid_alias: incoming_scid_alias,
 							prev_counterparty_node_id: incoming_counterparty_node_id,
 							prev_funding_outpoint: incoming_funding_txo,
@@ -7071,7 +7742,7 @@ impl<
 							Some(incoming_channel_id),
 							Some(update_add_htlc.payment_hash),
 						);
-						if info.routing.should_hold_htlc() {
+						if pending_add.forward_info.routing.should_hold_htlc() {
 							let mut held_htlcs = self.pending_intercepted_htlcs.lock().unwrap();
 							let intercept_id = intercept_id();
 							match held_htlcs.entry(intercept_id) {
@@ -7080,7 +7751,6 @@ impl<
 										logger,
 										"Intercepted held HTLC with id {intercept_id}, holding until the recipient is online"
 									);
-									let pending_add = to_pending_add(info);
 									entry.insert(pending_add);
 								},
 								hash_map::Entry::Occupied(_) => {
@@ -7097,7 +7767,6 @@ impl<
 								self.pending_intercepted_htlcs.lock().unwrap();
 							match pending_intercepts.entry(intercept_id) {
 								hash_map::Entry::Vacant(entry) => {
-									let pending_add = to_pending_add(info);
 									if let Ok(intercept_ev) =
 										create_htlc_intercepted_event(intercept_id, &pending_add)
 									{
@@ -7137,7 +7806,7 @@ impl<
 								},
 							}
 						} else {
-							htlc_forwards.push((info, update_add_htlc.htlc_id))
+							htlc_forwards.push(pending_add);
 						}
 					},
 					Err(inbound_err) => {
@@ -7157,15 +7826,7 @@ impl<
 
 			// Process all of the forwards and failures for the channel in which the HTLCs were
 			// proposed to as a batch.
-			let pending_forwards = (
-				incoming_scid_alias,
-				incoming_counterparty_node_id,
-				incoming_funding_txo,
-				incoming_channel_id,
-				incoming_user_channel_id,
-				htlc_forwards,
-			);
-			self.forward_htlcs(&mut [pending_forwards]);
+			self.forward_htlcs(htlc_forwards);
 			for (htlc_fail, failure_type, failure_reason) in htlc_fails.drain(..) {
 				let failure = match htlc_fail {
 					HTLCFailureMsg::Relay(fail_htlc) => HTLCForwardInfo::FailHTLC {
@@ -7188,7 +7849,7 @@ impl<
 					.push(failure);
 				self.pending_events.lock().unwrap().push_back((
 					events::Event::HTLCHandlingFailed {
-						prev_channel_id: incoming_channel_id,
+						prev_channel_ids: vec![incoming_channel_id],
 						failure_type,
 						failure_reason: Some(failure_reason),
 					},
@@ -7259,7 +7920,7 @@ impl<
 
 		let mut new_events = VecDeque::new();
 		let mut failed_forwards = Vec::new();
-		let mut phantom_receives: Vec<PerSourcePendingForward> = Vec::new();
+		let mut phantom_receives: Vec<PendingAddHTLCInfo> = Vec::new();
 		let mut forward_htlcs = new_hash_map();
 		mem::swap(&mut forward_htlcs, &mut self.forward_htlcs.lock().unwrap());
 
@@ -7306,7 +7967,7 @@ impl<
 				None,
 			);
 		}
-		self.forward_htlcs(&mut phantom_receives);
+		self.forward_htlcs(phantom_receives);
 
 		if self.check_free_holding_cells() {
 			should_persist = NotifyOption::DoPersist;
@@ -7326,7 +7987,7 @@ impl<
 	fn forwarding_channel_not_found(
 		&self, forward_infos: impl Iterator<Item = HTLCForwardInfo>, short_chan_id: u64,
 		forwarding_counterparty: Option<PublicKey>, failed_forwards: &mut Vec<FailedHTLCForward>,
-		phantom_receives: &mut Vec<PerSourcePendingForward>,
+		phantom_receives: &mut Vec<PendingAddHTLCInfo>,
 	) {
 		for forward_info in forward_infos {
 			match forward_info {
@@ -7373,6 +8034,8 @@ impl<
 							};
 
 							failed_forwards.push((
+								// This can't be a trampoline payment because we don't process them
+								// as forwards (we're the last/"receiving" onion node).
 								HTLCSource::PreviousHopData(prev_hop),
 								payment_hash,
 								HTLCFailReason::reason(reason, err_data),
@@ -7402,7 +8065,8 @@ impl<
 								Ok(res) => res,
 								Err(onion_utils::OnionDecodeErr::Malformed { err_msg, reason }) => {
 									let sha256_of_onion =
-										Sha256::hash(&onion_packet.hop_data).to_byte_array();
+										<Sha256 as CryptoHash>::hash(&onion_packet.hop_data)
+											.to_byte_array();
 									// In this scenario, the phantom would have sent us an
 									// `update_fail_malformed_htlc`, meaning here we encrypt the error as
 									// if it came from us (the second-to-last hop) but contains the sha256
@@ -7448,14 +8112,15 @@ impl<
 								current_height,
 							);
 							match create_res {
-								Ok(info) => phantom_receives.push((
+								Ok(info) => phantom_receives.push(PendingAddHTLCInfo {
+									forward_info: info,
 									prev_outbound_scid_alias,
+									prev_htlc_id,
 									prev_counterparty_node_id,
-									prev_funding_outpoint,
 									prev_channel_id,
+									prev_funding_outpoint,
 									prev_user_channel_id,
-									vec![(info, prev_htlc_id)],
-								)),
+								}),
 								Err(InboundHTLCErr { reason, err_data, msg }) => {
 									failure_handler(
 										msg,
@@ -7482,6 +8147,10 @@ impl<
 							continue;
 						}
 					} else {
+						debug_assert!(
+							false,
+							"We only expect to handle regular forwards in forwarding_channel_not_found"
+						);
 						let msg =
 							format!("Unknown short channel id {} for forward HTLC", short_chan_id);
 						failure_handler(
@@ -7507,7 +8176,7 @@ impl<
 	fn process_forward_htlcs(
 		&self, short_chan_id: u64, pending_forwards: &mut Vec<HTLCForwardInfo>,
 		failed_forwards: &mut Vec<FailedHTLCForward>,
-		phantom_receives: &mut Vec<PerSourcePendingForward>,
+		phantom_receives: &mut Vec<PendingAddHTLCInfo>,
 	) {
 		let mut forwarding_counterparty = None;
 
@@ -7592,7 +8261,18 @@ impl<
 						.values_mut()
 						.filter_map(Channel::as_funded_mut)
 						.filter_map(|chan| {
-							let balances = chan.get_available_balances(&self.fee_estimator);
+							let balances_result = chan.get_available_balances(&self.fee_estimator);
+							let balances = balances_result.unwrap_or_else(|()| {
+								debug_assert!(false, "some channel balance has been overdrawn");
+								crate::ln::channel::AvailableBalances {
+									inbound_capacity_msat: 0,
+									outbound_capacity_msat: 0,
+									next_outbound_htlc_limit_msat: 0,
+									next_outbound_htlc_minimum_msat: u64::MAX,
+									dust_exposure_msat: 0,
+									next_splice_out_maximum_sat: 0,
+								}
+							});
 							let is_in_range = (balances.next_outbound_htlc_minimum_msat
 								..=balances.next_outbound_htlc_limit_msat)
 								.contains(&outgoing_amt_msat);
@@ -7766,6 +8446,286 @@ impl<
 		}
 	}
 
+	// Checks whether an incoming HTLC can be added to an in-progress MPP payment, verifying onion
+	// field compatibility and that the total value is sensible. On success, the HTLC is added to
+	// the htlc claimable set and Ok(true) is returned if all MPP parts have arrived.
+	fn check_incoming_mpp_part<H: HasMppPart + Ord>(
+		&self, htlc_set: &mut Vec<H>, payment_onion_fields: &mut RecipientOnionFields, new_htlc: H,
+		mut onion_fields: RecipientOnionFields, payment_hash: PaymentHash,
+	) -> Result<bool, ()> {
+		let onions_compatible = payment_onion_fields.check_merge(&mut onion_fields);
+		if onions_compatible.is_err() {
+			return Err(());
+		}
+		let mut total_intended_recvd_value = new_htlc.mpp_part().sender_intended_value;
+		for htlc in htlc_set.iter() {
+			total_intended_recvd_value += htlc.mpp_part().sender_intended_value;
+			if total_intended_recvd_value >= msgs::MAX_VALUE_MSAT {
+				break;
+			}
+		}
+		let total_mpp_value = payment_onion_fields.total_mpp_amount_msat;
+		// The condition determining whether an MPP is complete must match exactly the condition
+		// used in `timer_tick_occurred`
+		if total_intended_recvd_value >= msgs::MAX_VALUE_MSAT {
+			return Err(());
+		} else if total_intended_recvd_value - new_htlc.mpp_part().sender_intended_value
+			>= total_mpp_value
+		{
+			log_trace!(
+				self.logger,
+				"Failing HTLC with payment_hash {} as payment is already claimable",
+				&payment_hash
+			);
+			return Err(());
+		} else if total_intended_recvd_value >= total_mpp_value {
+			htlc_set.push(new_htlc);
+			let amount_msat = htlc_set.iter().map(|htlc| htlc.mpp_part().value).sum();
+			htlc_set
+				.iter_mut()
+				.for_each(|htlc| htlc.mpp_part_mut().total_value_received = Some(amount_msat));
+			htlc_set.sort();
+			Ok(true)
+		} else {
+			// Nothing to do - we haven't reached the total payment value yet, wait until we
+			// receive more MPP parts.
+			htlc_set.push(new_htlc);
+			Ok(false)
+		}
+	}
+
+	// Handles the addition of a HTLC associated with a payment we're receiving.
+	fn handle_claimable_htlc(
+		&self, purpose: events::PaymentPurpose, claimable_htlc: ClaimableHTLC,
+		onion_fields: RecipientOnionFields, payment_hash: PaymentHash, receiver_node_id: PublicKey,
+		new_events: &mut VecDeque<(Event, Option<EventCompletionAction>)>,
+	) -> Result<(), ()> {
+		let mut claimable_payments = self.claimable_payments.lock().unwrap();
+		if claimable_payments.pending_claiming_payments.contains_key(&payment_hash) {
+			return Err(());
+		}
+
+		// We should not fail if we're adding the first htlc to a ClaimablePayment (as our
+		// validation compares fields across parts, and our first part can't overflow maximum
+		// msats because each htlc's amount is individually validated - overflow is only possible
+		// with multiple parts).
+		let mut first_claimable_htlc = false;
+		let ref mut claimable_payment =
+			claimable_payments.claimable_payments.entry(payment_hash).or_insert_with(|| {
+				first_claimable_htlc = true;
+				ClaimablePayment {
+					purpose: purpose.clone(),
+					htlcs: Vec::new(),
+					onion_fields: onion_fields.clone(),
+				}
+			});
+
+		let is_keysend = purpose.is_keysend();
+		if purpose != claimable_payment.purpose {
+			let log_keysend = |keysend| if keysend { "keysend" } else { "non-keysend" };
+			log_trace!(self.logger, "Failing new {} HTLC with payment_hash {} as we already had an existing {} HTLC with the same payment hash", log_keysend(is_keysend), &payment_hash, log_keysend(!is_keysend));
+			debug_assert!(!first_claimable_htlc);
+			return Err(());
+		}
+
+		let htlc_expiry = claimable_htlc.mpp_part.cltv_expiry;
+		match self.check_incoming_mpp_part(
+			&mut claimable_payment.htlcs,
+			&mut claimable_payment.onion_fields,
+			claimable_htlc,
+			onion_fields,
+			payment_hash,
+		) {
+			Ok(true) => {
+				let counterparty_skimmed_fee_msat =
+					claimable_payment.total_counterparty_skimmed_msat();
+				let amount_msat: u64 =
+					claimable_payment.htlcs.iter().map(|h| h.mpp_part.value).sum();
+				let total_sender_intended: u64 =
+					claimable_payment.htlcs.iter().map(|h| h.mpp_part.sender_intended_value).sum();
+				debug_assert!(
+					total_sender_intended.saturating_sub(amount_msat)
+						<= counterparty_skimmed_fee_msat
+				);
+				let claim_deadline = Some(
+					match claimable_payment.htlcs.iter().map(|h| h.mpp_part.cltv_expiry).min() {
+						Some(claim_deadline) => claim_deadline,
+						None => {
+							debug_assert!(false, "no htlcs in completed claimable_payment");
+							htlc_expiry
+						},
+					} - HTLC_FAIL_BACK_BUFFER,
+				);
+				new_events.push_back((
+					events::Event::PaymentClaimable {
+						receiver_node_id: Some(receiver_node_id),
+						payment_hash,
+						purpose,
+						amount_msat,
+						counterparty_skimmed_fee_msat,
+						receiving_channel_ids: claimable_payment.receiving_channel_ids(),
+						claim_deadline,
+						onion_fields: Some(claimable_payment.onion_fields.clone()),
+						payment_id: Some(
+							claimable_payment.inbound_payment_id(&self.inbound_payment_id_secret),
+						),
+					},
+					None,
+				));
+				Ok(())
+			},
+			// No action if MPP hasn't completed yet.
+			Ok(false) => Ok(()),
+			Err(()) => {
+				debug_assert!(!first_claimable_htlc);
+				Err(())
+			},
+		}
+	}
+
+	/// Handles the addition of a HTLC associated with a trampoline forward that we need to
+	/// accumulate on the incoming link before forwarding onwards. If the HTLC is failed, it
+	/// returns the source and error that should be used to fail the HTLC(s) back.
+	fn handle_trampoline_htlc(
+		&self, mpp_part: MppPart, onion_fields: RecipientOnionFields, payment_hash: PaymentHash,
+		next_hop_info: NextTrampolineHopInfo, _next_node_id: PublicKey,
+	) -> Result<(), (HTLCSource, HTLCFailReason)> {
+		let mut trampoline_payments = self.awaiting_trampoline_forwards.lock().unwrap();
+
+		// We should not fail if we're adding the first htlc to a ClaimablePayment (as our
+		// validation compares fields across parts, and our first part can't overflow maximum
+		// msats because each htlc's amount is individually validated - overflow is only possible
+		// with multiple parts).
+		let mut first_trampoline_htlc = false;
+		trampoline_payments.entry(payment_hash).or_insert_with(|| {
+			first_trampoline_htlc = true;
+			TrampolinePayment { htlcs: Vec::new(), onion_fields: onion_fields.clone() }
+		});
+
+		// TODO: add restriction to specification that trampoline should be consistent across
+		// MPP parts? Currently, we'll accept a MPP trampoline payments that specify different
+		// next_node_id destinations (just forwarding to the last one that arrives).
+
+		// If MPP hasn't fully arrived yet, return early (saving indentation below). Once it has
+		// arrived, remove the entry from the map so that all downstream paths consume it.
+		let prev_hop = mpp_part.prev_hop.clone();
+		let check_result = {
+			let trampoline_payment =
+				trampoline_payments.get_mut(&payment_hash).expect("just inserted");
+			self.check_incoming_mpp_part(
+				&mut trampoline_payment.htlcs,
+				&mut trampoline_payment.onion_fields,
+				mpp_part,
+				onion_fields,
+				payment_hash,
+			)
+		};
+		let trampoline_payment = match check_result {
+			Ok(false) => return Ok(()),
+			Err(()) => {
+				debug_assert!(
+					!first_trampoline_htlc,
+					"first trampoline HTLC should not fail check_incoming_mpp_part"
+				);
+				return Err((
+					// When we couldn't add a new HTLC, we just fail back our last received htlc,
+					// allowing others to wait for more MPP parts to arrive.
+					HTLCSource::TrampolineForward {
+						previous_hop_data: vec![prev_hop],
+						outbound_payment: None,
+					},
+					HTLCFailReason::reason(
+						LocalHTLCFailureReason::InvalidTrampolineForward,
+						vec![],
+					),
+				));
+			},
+			Ok(true) => trampoline_payments.remove(&payment_hash).expect("just inserted"),
+		};
+
+		let incoming_amt_msat: u64 = trampoline_payment.htlcs.iter().map(|h| h.value).sum();
+		let incoming_cltv_expiry =
+			trampoline_payment.htlcs.iter().map(|h| h.cltv_expiry).min().unwrap();
+
+		// TODO: configure and advertise the fees and CLTV delta we require once specified.
+		let (forwarding_fee_proportional_millionths, forwarding_fee_base_msat, cltv_delta) = {
+			let config = self.config.read().unwrap();
+			(
+				config.channel_config.forwarding_fee_proportional_millionths,
+				config.channel_config.forwarding_fee_base_msat,
+				// Note that we must floor the user-set value with our overriding minimum because
+				// we don't have a specific channel to call the helper get_cltv_expiry_delta which
+				// performs this flooring for us. When we have a more concrete policy for
+				// trampoline, this can be accessed with a similar helper.
+				cmp::max(config.channel_config.cltv_expiry_delta, MIN_CLTV_EXPIRY_DELTA).into(),
+			)
+		};
+		let trampoline_source = || -> HTLCSource {
+			HTLCSource::TrampolineForward {
+				previous_hop_data: trampoline_payment
+					.htlcs
+					.iter()
+					.map(|htlc| htlc.prev_hop.clone())
+					.collect(),
+				outbound_payment: None,
+			}
+		};
+		let trampoline_failure = || -> HTLCFailReason {
+			let mut err_data = Vec::with_capacity(10);
+			err_data.extend_from_slice(&forwarding_fee_base_msat.to_be_bytes());
+			err_data.extend_from_slice(&forwarding_fee_proportional_millionths.to_be_bytes());
+			err_data.extend_from_slice(&(cltv_delta as u16).to_be_bytes());
+			HTLCFailReason::reason(
+				LocalHTLCFailureReason::TrampolineFeeOrExpiryInsufficient,
+				err_data,
+			)
+		};
+
+		// We need to pick the maximum fee that we'll charge as a trampoline node. This could
+		// be any trampoline fee policy - this isn't specified or advertised. To keep things
+		// simple, we just calculate the amount that we would have charged to forward the amount
+		// going to the trampoline with our default fees, and make sure we have at least that.
+		// The amount that we actually dispatch will be slightly more than the amount for the next
+		// trampoline (since it'll also include fees for subsequent hops), so we're actually
+		// charging a little less than we would if this were a regular forward of that amount. As
+		// use of trampoline grows, we can investigate more sophisticated options.
+		let routing_fees = RoutingFees {
+			base_msat: forwarding_fee_base_msat,
+			proportional_millionths: forwarding_fee_proportional_millionths,
+		};
+		let our_forwarding_fee_msat = compute_fees(next_hop_info.amount_msat, routing_fees);
+		let _max_total_routing_fee_msat = match our_forwarding_fee_msat
+			.and_then(|our_fee| our_fee.checked_add(next_hop_info.amount_msat))
+			.and_then(|total| incoming_amt_msat.checked_sub(total))
+		{
+			Some(amount) => amount,
+			None => {
+				return Err((trampoline_source(), trampoline_failure()));
+			},
+		};
+
+		let _max_total_cltv_expiry_delta = match next_hop_info
+			.cltv_expiry_height
+			.checked_add(cltv_delta)
+			.and_then(|total| incoming_cltv_expiry.checked_sub(total))
+		{
+			Some(cltv_delta) => cltv_delta,
+			None => {
+				return Err((trampoline_source(), trampoline_failure()));
+			},
+		};
+
+		log_debug!(
+			self.logger,
+			"Rejecting trampoline forward because we do not fully support forwarding yet.",
+		);
+
+		Err((
+			trampoline_source(),
+			HTLCFailReason::reason(LocalHTLCFailureReason::TemporaryTrampolineFailure, vec![]),
+		))
+	}
+
 	fn process_receive_htlcs(
 		&self, pending_forwards: &mut Vec<HTLCForwardInfo>,
 		new_events: &mut VecDeque<(Event, Option<EventCompletionAction>)>,
@@ -7789,6 +8749,10 @@ impl<
 							},
 						..
 					} = payment;
+					// We differentiate the received value from the sender intended value if
+					// possible so that we don't prematurely mark MPP payments completed if routing
+					// nodes overpay
+					let value = incoming_amt_msat.unwrap_or(outgoing_amt_msat);
 					let blinded_failure = routing.blinded_failure();
 					let (
 						cltv_expiry,
@@ -7816,6 +8780,7 @@ impl<
 								payment_secret: Some(payment_data.payment_secret),
 								payment_metadata,
 								custom_tlvs,
+								total_mpp_amount_msat: payment_data.total_msat,
 							};
 							(
 								incoming_cltv_expiry,
@@ -7844,6 +8809,10 @@ impl<
 								payment_secret: payment_data
 									.as_ref()
 									.map(|data| data.payment_secret),
+								total_mpp_amount_msat: payment_data
+									.as_ref()
+									.map(|data| data.total_msat)
+									.unwrap_or(outgoing_amt_msat),
 								payment_metadata,
 								custom_tlvs,
 							};
@@ -7859,56 +8828,112 @@ impl<
 								None,
 							)
 						},
+						PendingHTLCRouting::TrampolineForward {
+							onion_packet,
+							node_id: next_trampoline,
+							blinded,
+							incoming_cltv_expiry,
+							incoming_multipath_data,
+							next_trampoline_amt_msat,
+							next_trampoline_cltv_expiry,
+							..
+						} => {
+							// Trampoline forwards only *need* to have MPP data if they're
+							// multi-part.
+							let onion_fields = match incoming_multipath_data {
+								Some(ref final_mpp) => RecipientOnionFields::secret_only(
+									final_mpp.payment_secret,
+									final_mpp.total_msat,
+								),
+								None => RecipientOnionFields::spontaneous_empty(outgoing_amt_msat),
+							};
+
+							let next_hop_info = NextTrampolineHopInfo {
+								onion_packet,
+								blinding_point: blinded.and_then(|b| {
+									b.next_blinding_override.or_else(|| {
+										let encrypted_tlvs_ss = self
+											.node_signer
+											.ecdh(Recipient::Node, &b.inbound_blinding_point, None)
+											.unwrap()
+											.secret_bytes();
+										onion_utils::next_hop_pubkey(
+											&self.secp_ctx,
+											b.inbound_blinding_point,
+											&encrypted_tlvs_ss,
+										)
+										.ok()
+									})
+								}),
+								amount_msat: next_trampoline_amt_msat,
+								cltv_expiry_height: next_trampoline_cltv_expiry,
+							};
+
+							// For trampoline forwards, construct MppPart directly and handle separately
+							// from claimable HTLCs.
+							let mpp_part = MppPart {
+								prev_hop,
+								cltv_expiry: incoming_cltv_expiry,
+								value,
+								sender_intended_value: outgoing_amt_msat,
+								timer_ticks: 0,
+								total_value_received: None,
+							};
+							if let Err((htlc_source, failure_reason)) = self.handle_trampoline_htlc(
+								mpp_part,
+								onion_fields,
+								payment_hash,
+								next_hop_info,
+								next_trampoline,
+							) {
+								failed_forwards.push((
+									htlc_source,
+									payment_hash,
+									failure_reason,
+									HTLCHandlingFailureType::TrampolineForward {},
+								));
+							}
+							continue 'next_forwardable_htlc;
+						},
 						_ => {
 							panic!("short_channel_id == 0 should imply any pending_forward entries are of type Receive");
 						},
 					};
+					let htlc_source = HTLCSource::PreviousHopData(HTLCPreviousHopData {
+						prev_outbound_scid_alias: prev_hop.prev_outbound_scid_alias,
+						user_channel_id: prev_hop.user_channel_id,
+						amount_msat: Some(value),
+						counterparty_node_id: prev_hop.counterparty_node_id,
+						channel_id: prev_channel_id,
+						outpoint: prev_funding_outpoint,
+						htlc_id: prev_hop.htlc_id,
+						incoming_packet_shared_secret: prev_hop.incoming_packet_shared_secret,
+						phantom_shared_secret,
+						trampoline_shared_secret,
+						blinded_failure,
+						cltv_expiry: Some(cltv_expiry),
+					});
 					let claimable_htlc = ClaimableHTLC {
-						prev_hop,
-						// We differentiate the received value from the sender intended value
-						// if possible so that we don't prematurely mark MPP payments complete
-						// if routing nodes overpay
-						value: incoming_amt_msat.unwrap_or(outgoing_amt_msat),
-						sender_intended_value: outgoing_amt_msat,
-						timer_ticks: 0,
-						total_value_received: None,
-						total_msat: if let Some(data) = &payment_data {
-							data.total_msat
-						} else {
-							outgoing_amt_msat
+						mpp_part: MppPart {
+							prev_hop,
+							cltv_expiry,
+							value,
+							sender_intended_value: outgoing_amt_msat,
+							timer_ticks: 0,
+							total_value_received: None,
 						},
-						cltv_expiry,
 						onion_payload,
 						counterparty_skimmed_fee_msat: skimmed_fee_msat,
 					};
 
-					let mut committed_to_claimable = false;
-
 					macro_rules! fail_htlc {
-						($htlc: expr, $payment_hash: expr) => {
-							debug_assert!(!committed_to_claimable);
+						($payment_hash: expr) => {
 							let err_data = invalid_payment_err_data(
-								$htlc.value,
+								value,
 								self.best_block.read().unwrap().height,
 							);
-							let counterparty_node_id = $htlc.prev_hop.counterparty_node_id;
-							let incoming_packet_shared_secret =
-								$htlc.prev_hop.incoming_packet_shared_secret;
-							let prev_outbound_scid_alias = $htlc.prev_hop.prev_outbound_scid_alias;
 							failed_forwards.push((
-								HTLCSource::PreviousHopData(HTLCPreviousHopData {
-									prev_outbound_scid_alias,
-									user_channel_id: $htlc.prev_hop.user_channel_id,
-									counterparty_node_id,
-									channel_id: prev_channel_id,
-									outpoint: prev_funding_outpoint,
-									htlc_id: $htlc.prev_hop.htlc_id,
-									incoming_packet_shared_secret,
-									phantom_shared_secret,
-									trampoline_shared_secret,
-									blinded_failure,
-									cltv_expiry: Some(cltv_expiry),
-								}),
+								htlc_source,
 								payment_hash,
 								HTLCFailReason::reason(
 									LocalHTLCFailureReason::IncorrectPaymentDetails,
@@ -7919,103 +8944,14 @@ impl<
 							continue 'next_forwardable_htlc;
 						};
 					}
-					let phantom_shared_secret = claimable_htlc.prev_hop.phantom_shared_secret;
+					let phantom_shared_secret =
+						claimable_htlc.mpp_part.prev_hop.phantom_shared_secret;
 					let mut receiver_node_id = self.our_network_pubkey;
 					if phantom_shared_secret.is_some() {
 						receiver_node_id = self
 							.node_signer
 							.get_node_id(Recipient::PhantomNode)
 							.expect("Failed to get node_id for phantom node recipient");
-					}
-
-					macro_rules! check_total_value {
-						($purpose: expr) => {{
-							let mut payment_claimable_generated = false;
-							let is_keysend = $purpose.is_keysend();
-							let mut claimable_payments = self.claimable_payments.lock().unwrap();
-							if claimable_payments.pending_claiming_payments.contains_key(&payment_hash) {
-								fail_htlc!(claimable_htlc, payment_hash);
-							}
-							let ref mut claimable_payment = claimable_payments.claimable_payments
-								.entry(payment_hash)
-								// Note that if we insert here we MUST NOT fail_htlc!()
-								.or_insert_with(|| {
-									committed_to_claimable = true;
-									ClaimablePayment {
-										purpose: $purpose.clone(), htlcs: Vec::new(), onion_fields: None,
-									}
-								});
-							if $purpose != claimable_payment.purpose {
-								let log_keysend = |keysend| if keysend { "keysend" } else { "non-keysend" };
-								log_trace!(self.logger, "Failing new {} HTLC with payment_hash {} as we already had an existing {} HTLC with the same payment hash", log_keysend(is_keysend), &payment_hash, log_keysend(!is_keysend));
-								fail_htlc!(claimable_htlc, payment_hash);
-							}
-							if let Some(earlier_fields) = &mut claimable_payment.onion_fields {
-								if earlier_fields.check_merge(&mut onion_fields).is_err() {
-									fail_htlc!(claimable_htlc, payment_hash);
-								}
-							} else {
-								claimable_payment.onion_fields = Some(onion_fields);
-							}
-							let mut total_value = claimable_htlc.sender_intended_value;
-							let mut earliest_expiry = claimable_htlc.cltv_expiry;
-							for htlc in claimable_payment.htlcs.iter() {
-								total_value += htlc.sender_intended_value;
-								earliest_expiry = cmp::min(earliest_expiry, htlc.cltv_expiry);
-								if htlc.total_msat != claimable_htlc.total_msat {
-									log_trace!(self.logger, "Failing HTLCs with payment_hash {} as the HTLCs had inconsistent total values (eg {} and {})",
-										&payment_hash, claimable_htlc.total_msat, htlc.total_msat);
-									total_value = msgs::MAX_VALUE_MSAT;
-								}
-								if total_value >= msgs::MAX_VALUE_MSAT { break; }
-							}
-							// The condition determining whether an MPP is complete must
-							// match exactly the condition used in `timer_tick_occurred`
-							if total_value >= msgs::MAX_VALUE_MSAT {
-								fail_htlc!(claimable_htlc, payment_hash);
-							} else if total_value - claimable_htlc.sender_intended_value >= claimable_htlc.total_msat {
-								log_trace!(self.logger, "Failing HTLC with payment_hash {} as payment is already claimable",
-									&payment_hash);
-								fail_htlc!(claimable_htlc, payment_hash);
-							} else if total_value >= claimable_htlc.total_msat {
-								#[allow(unused_assignments)] {
-									committed_to_claimable = true;
-								}
-								claimable_payment.htlcs.push(claimable_htlc);
-								let amount_msat =
-									claimable_payment.htlcs.iter().map(|htlc| htlc.value).sum();
-								claimable_payment.htlcs.iter_mut()
-									.for_each(|htlc| htlc.total_value_received = Some(amount_msat));
-								let counterparty_skimmed_fee_msat = claimable_payment.htlcs.iter()
-									.map(|htlc| htlc.counterparty_skimmed_fee_msat.unwrap_or(0)).sum();
-								debug_assert!(total_value.saturating_sub(amount_msat) <=
-									counterparty_skimmed_fee_msat);
-								claimable_payment.htlcs.sort();
-								let payment_id =
-									claimable_payment.inbound_payment_id(&self.inbound_payment_id_secret);
-								new_events.push_back((events::Event::PaymentClaimable {
-									receiver_node_id: Some(receiver_node_id),
-									payment_hash,
-									purpose: $purpose,
-									amount_msat,
-									counterparty_skimmed_fee_msat,
-									receiving_channel_ids: claimable_payment.receiving_channel_ids(),
-									claim_deadline: Some(earliest_expiry - HTLC_FAIL_BACK_BUFFER),
-									onion_fields: claimable_payment.onion_fields.clone(),
-									payment_id: Some(payment_id),
-								}, None));
-								payment_claimable_generated = true;
-							} else {
-								// Nothing to do - we haven't reached the total
-								// payment value yet, wait until we receive more
-								// MPP parts.
-								claimable_payment.htlcs.push(claimable_htlc);
-								#[allow(unused_assignments)] {
-									committed_to_claimable = true;
-								}
-							}
-							payment_claimable_generated
-						}}
 					}
 
 					// Check that the payment hash and secret are known. Note that we
@@ -8029,6 +8965,7 @@ impl<
 							let verify_res = inbound_payment::verify(
 								payment_hash,
 								&payment_data,
+								onion_fields.payment_metadata.as_mut(),
 								self.highest_seen_timestamp.load(Ordering::Acquire) as u64,
 								&self.inbound_payment_key,
 								&self.logger,
@@ -8037,7 +8974,7 @@ impl<
 								Ok(result) => result,
 								Err(()) => {
 									log_trace!(self.logger, "Failing new HTLC with payment_hash {} as payment verification failed", &payment_hash);
-									fail_htlc!(claimable_htlc, payment_hash);
+									fail_htlc!(payment_hash);
 								},
 							};
 							if let Some(min_final_cltv_expiry_delta) = min_final_cltv_expiry_delta {
@@ -8047,12 +8984,12 @@ impl<
 								if (cltv_expiry as u64) < expected_min_expiry_height {
 									log_trace!(self.logger, "Failing new HTLC with payment_hash {} as its CLTV expiry was too soon (had {}, earliest expected {})",
 									&payment_hash, cltv_expiry, expected_min_expiry_height);
-									fail_htlc!(claimable_htlc, payment_hash);
+									fail_htlc!(payment_hash);
 								}
 							}
 							payment_preimage
 						} else {
-							fail_htlc!(claimable_htlc, payment_hash);
+							fail_htlc!(payment_hash);
 						}
 					} else {
 						None
@@ -8068,14 +9005,24 @@ impl<
 							let purpose = match from_parts_res {
 								Ok(purpose) => purpose,
 								Err(()) => {
-									fail_htlc!(claimable_htlc, payment_hash);
+									fail_htlc!(payment_hash);
 								},
 							};
-							check_total_value!(purpose);
+
+							if let Err(()) = self.handle_claimable_htlc(
+								purpose,
+								claimable_htlc,
+								onion_fields,
+								payment_hash,
+								receiver_node_id,
+								new_events,
+							) {
+								fail_htlc!(payment_hash);
+							}
 						},
 						OnionPayload::Spontaneous(keysend_preimage) => {
 							let purpose = if let Some(PaymentContext::AsyncBolt12Offer(
-								AsyncBolt12OfferContext { offer_nonce },
+								AsyncBolt12OfferContext { offer_nonce, payment_metadata },
 							)) = payment_context
 							{
 								let payment_data = match payment_data {
@@ -8085,7 +9032,7 @@ impl<
 											false,
 											"We checked that payment_data is Some above"
 										);
-										fail_htlc!(claimable_htlc, payment_hash);
+										fail_htlc!(payment_hash);
 									},
 								};
 
@@ -8104,19 +9051,20 @@ impl<
 											verified_invreq.amount_msats()
 										{
 											if payment_data.total_msat < invreq_amt_msat {
-												fail_htlc!(claimable_htlc, payment_hash);
+												fail_htlc!(payment_hash);
 											}
 										}
 										verified_invreq
 									},
 									None => {
-										fail_htlc!(claimable_htlc, payment_hash);
+										fail_htlc!(payment_hash);
 									},
 								};
 								let payment_purpose_context =
 									PaymentContext::Bolt12Offer(Bolt12OfferContext {
 										offer_id: verified_invreq.offer_id(),
 										invoice_request: verified_invreq.fields(),
+										payment_metadata,
 									});
 								let from_parts_res = events::PaymentPurpose::from_parts(
 									Some(keysend_preimage),
@@ -8126,16 +9074,25 @@ impl<
 								match from_parts_res {
 									Ok(purpose) => purpose,
 									Err(()) => {
-										fail_htlc!(claimable_htlc, payment_hash);
+										fail_htlc!(payment_hash);
 									},
 								}
 							} else if payment_context.is_some() {
 								log_trace!(self.logger, "Failing new HTLC with payment_hash {}: received a keysend payment to a non-async payments context {:#?}", payment_hash, payment_context);
-								fail_htlc!(claimable_htlc, payment_hash);
+								fail_htlc!(payment_hash);
 							} else {
 								events::PaymentPurpose::SpontaneousPayment(keysend_preimage)
 							};
-							check_total_value!(purpose);
+							if let Err(()) = self.handle_claimable_htlc(
+								purpose,
+								claimable_htlc,
+								onion_fields,
+								payment_hash,
+								receiver_node_id,
+								new_events,
+							) {
+								fail_htlc!(payment_hash);
+							}
 						},
 					}
 				},
@@ -8188,11 +9145,17 @@ impl<
 					// already been persisted to the monitor and can be applied to our internal
 					// state such that the channel resumes operation if no new updates have been
 					// made since.
-					self.channel_monitor_updated(
+					let _ = self.channel_monitor_updated(
 						&channel_id,
 						Some(highest_update_id_completed),
 						&counterparty_node_id,
 					);
+				},
+				BackgroundEvent::AttemptUnblockMonitorUpdates {
+					counterparty_node_id,
+					channel_id,
+				} => {
+					self.handle_monitor_update_release(counterparty_node_id, channel_id, None);
 				},
 			}
 		}
@@ -8233,39 +9196,6 @@ impl<
 
 		chan.queue_update_fee(new_feerate, &self.fee_estimator, &&logger);
 		NotifyOption::DoPersist
-	}
-
-	#[cfg(any(test, fuzzing, feature = "_externalize_tests"))]
-	/// In chanmon_consistency we want to sometimes do the channel fee updates done in
-	/// timer_tick_occurred, but we can't generate the disabled channel updates as it considers
-	/// these a fuzz failure (as they usually indicate a channel force-close, which is exactly what
-	/// it wants to detect). Thus, we have a variant exposed here for its benefit.
-	#[rustfmt::skip]
-	pub fn maybe_update_chan_fees(&self) {
-		PersistenceNotifierGuard::optionally_notify(self, || {
-			let mut should_persist = NotifyOption::SkipPersistNoEvents;
-			let mut feerate_cache = new_hash_map();
-
-			let per_peer_state = self.per_peer_state.read().unwrap();
-			for (_cp_id, peer_state_mutex) in per_peer_state.iter() {
-				let mut peer_state_lock = peer_state_mutex.lock().unwrap();
-				let peer_state = &mut *peer_state_lock;
-				for (chan_id, chan) in peer_state.channel_by_id.iter_mut()
-					.filter_map(|(chan_id, chan)| chan.as_funded_mut().map(|chan| (chan_id, chan)))
-				{
-					let channel_type = chan.funding.get_channel_type();
-					let new_feerate = feerate_cache.get(channel_type).copied().or_else(|| {
-						let feerate = selected_commitment_sat_per_1000_weight(&self.fee_estimator, &channel_type);
-						feerate_cache.insert(channel_type.clone(), feerate);
-						Some(feerate)
-					}).unwrap();
-					let chan_needs_persist = self.update_channel_fee(chan_id, chan, new_feerate);
-					if chan_needs_persist == NotifyOption::DoPersist { should_persist = NotifyOption::DoPersist; }
-				}
-			}
-
-			should_persist
-		});
 	}
 
 	/// Performs actions which should happen on startup and roughly once per minute thereafter.
@@ -8475,52 +9405,67 @@ impl<
 			self.claimable_payments.lock().unwrap().claimable_payments.retain(
 				|payment_hash, payment| {
 					if payment.htlcs.is_empty() {
-						// This should be unreachable
 						debug_assert!(false);
 						return false;
 					}
-					if let OnionPayload::Invoice { .. } = payment.htlcs[0].onion_payload {
-						// Check if we've received all the parts we need for an MPP (the value of the parts adds to total_msat).
-						// In this case we're not going to handle any timeouts of the parts here.
-						// This condition determining whether the MPP is complete here must match
-						// exactly the condition used in `process_pending_htlc_forwards`.
-						let htlc_total_msat =
-							payment.htlcs.iter().map(|h| h.sender_intended_value).sum();
-						if payment.htlcs[0].total_msat <= htlc_total_msat {
-							return true;
-						} else if payment.htlcs.iter_mut().any(|htlc| {
-							htlc.timer_ticks += 1;
-							return htlc.timer_ticks >= MPP_TIMEOUT_TICKS;
-						}) {
-							let htlcs = payment
-								.htlcs
-								.drain(..)
-								.map(|htlc: ClaimableHTLC| (htlc.prev_hop, *payment_hash));
-							timed_out_mpp_htlcs.extend(htlcs);
-							return false;
-						}
+					let mpp_timeout = check_mpp_timeout(
+						payment.htlcs.iter_mut().map(|htlc| &mut htlc.mpp_part),
+						&payment.onion_fields,
+					);
+					if mpp_timeout {
+						timed_out_mpp_htlcs.extend(payment.htlcs.drain(..).map(|h| {
+							(
+								HTLCSource::PreviousHopData(h.mpp_part.prev_hop),
+								*payment_hash,
+								HTLCHandlingFailureType::Receive { payment_hash: *payment_hash },
+							)
+						}));
 					}
-					true
+					return !mpp_timeout;
 				},
 			);
 
-			for htlc_source in timed_out_mpp_htlcs.drain(..) {
-				let source = HTLCSource::PreviousHopData(htlc_source.0.clone());
+			self.awaiting_trampoline_forwards.lock().unwrap().retain(|payment_hash, payment| {
+				if payment.htlcs.is_empty() {
+					debug_assert!(false);
+					return false;
+				}
+				let mpp_timeout =
+					check_mpp_timeout(payment.htlcs.iter_mut(), &payment.onion_fields);
+				if mpp_timeout {
+					let previous_hop_data =
+						payment.htlcs.drain(..).map(|claimable| claimable.prev_hop).collect();
+
+					timed_out_mpp_htlcs.push((
+						HTLCSource::TrampolineForward { previous_hop_data, outbound_payment: None },
+						*payment_hash,
+						HTLCHandlingFailureType::TrampolineForward {},
+					));
+				}
+				!mpp_timeout
+			});
+
+			for (htlc_source, payment_hash, failure_type) in timed_out_mpp_htlcs.drain(..) {
 				let failure_reason = LocalHTLCFailureReason::MPPTimeout;
 				let reason = HTLCFailReason::from_failure_code(failure_reason);
-				let receiver = HTLCHandlingFailureType::Receive { payment_hash: htlc_source.1 };
-				self.fail_htlc_backwards_internal(&source, &htlc_source.1, &reason, receiver, None);
+				self.fail_htlc_backwards_internal(
+					&htlc_source,
+					&payment_hash,
+					&reason,
+					failure_type,
+					None,
+				);
 			}
 
 			for (err, counterparty_node_id) in handle_errors {
 				let _ = self.handle_error(err, counterparty_node_id);
 			}
 
-			#[cfg(feature = "std")]
+			#[cfg(all(feature = "std", not(fuzzing)))]
 			let duration_since_epoch = std::time::SystemTime::now()
 				.duration_since(std::time::SystemTime::UNIX_EPOCH)
 				.expect("SystemTime::now() should come after SystemTime::UNIX_EPOCH");
-			#[cfg(not(feature = "std"))]
+			#[cfg(any(not(feature = "std"), fuzzing))]
 			let duration_since_epoch = Duration::from_secs(
 				self.highest_seen_timestamp.load(Ordering::Acquire).saturating_sub(7200) as u64,
 			);
@@ -8584,7 +9529,7 @@ impl<
 		if let Some(payment) = removed_source {
 			for htlc in payment.htlcs {
 				let reason = self.get_htlc_fail_reason_from_failure_code(failure_code, &htlc);
-				let source = HTLCSource::PreviousHopData(htlc.prev_hop);
+				let source = HTLCSource::PreviousHopData(htlc.mpp_part.prev_hop);
 				let receiver = HTLCHandlingFailureType::Receive { payment_hash: *payment_hash };
 				self.fail_htlc_backwards_internal(&source, &payment_hash, &reason, receiver, None);
 			}
@@ -8603,7 +9548,7 @@ impl<
 				HTLCFailReason::from_failure_code(failure_code.into())
 			},
 			FailureCode::IncorrectOrUnknownPaymentDetails => {
-				let mut htlc_msat_height_data = htlc.value.to_be_bytes().to_vec();
+				let mut htlc_msat_height_data = htlc.mpp_part.value.to_be_bytes().to_vec();
 				htlc_msat_height_data
 					.extend_from_slice(&self.best_block.read().unwrap().height.to_be_bytes());
 				HTLCFailReason::reason(failure_code.into(), htlc_msat_height_data)
@@ -8675,11 +9620,14 @@ impl<
 
 		for (htlc_src, payment_hash) in htlcs_to_fail.drain(..) {
 			let reason = HTLCFailReason::reason(failure_reason, onion_failure_data.clone());
-			let receiver = HTLCHandlingFailureType::Forward {
-				node_id: Some(counterparty_node_id.clone()),
-				channel_id,
-			};
-			self.fail_htlc_backwards_internal(&htlc_src, &payment_hash, &reason, receiver, None);
+			let failure_type = htlc_src.failure_type(*counterparty_node_id, channel_id);
+			self.fail_htlc_backwards_internal(
+				&htlc_src,
+				&payment_hash,
+				&reason,
+				failure_type,
+				None,
+			);
 		}
 	}
 
@@ -8698,6 +9646,19 @@ impl<
 		for (_, peer) in self.per_peer_state.read().unwrap().iter() {
 			debug_assert_ne!(peer.held_by_thread(), LockHeldState::HeldByThread);
 		}
+
+		let push_forward_htlcs_failure =
+			|prev_outbound_scid_alias: u64, failure: HTLCForwardInfo| {
+				let mut forward_htlcs = self.forward_htlcs.lock().unwrap();
+				match forward_htlcs.entry(prev_outbound_scid_alias) {
+					hash_map::Entry::Occupied(mut entry) => {
+						entry.get_mut().push(failure);
+					},
+					hash_map::Entry::Vacant(entry) => {
+						entry.insert(vec![failure]);
+					},
+				}
+			};
 
 		//TODO: There is a timing attack here where if a node fails an HTLC back to us they can
 		//identify whether we sent it or not based on the (I presume) very different runtime
@@ -8765,49 +9726,90 @@ impl<
 					if blinded_failure.is_some() { "blinded " } else { "" },
 					onion_error
 				);
-				// In case of trampoline + phantom we prioritize the trampoline failure over the phantom failure.
-				// TODO: Correctly wrap the error packet twice if failing back a trampoline + phantom HTLC.
-				let secondary_shared_secret = trampoline_shared_secret.or(*phantom_shared_secret);
-				let failure = match blinded_failure {
-					Some(BlindedFailure::FromIntroductionNode) => {
-						let blinded_onion_error = HTLCFailReason::reason(
-							LocalHTLCFailureReason::InvalidOnionBlinding,
-							vec![0; 32],
-						);
-						let err_packet = blinded_onion_error.get_encrypted_failure_packet(
-							incoming_packet_shared_secret,
-							&secondary_shared_secret,
-						);
-						HTLCForwardInfo::FailHTLC { htlc_id: *htlc_id, err_packet }
-					},
-					Some(BlindedFailure::FromBlindedNode) => HTLCForwardInfo::FailMalformedHTLC {
-						htlc_id: *htlc_id,
-						failure_code: LocalHTLCFailureReason::InvalidOnionBlinding.failure_code(),
-						sha256_of_onion: [0; 32],
-					},
-					None => {
-						let err_packet = onion_error.get_encrypted_failure_packet(
-							incoming_packet_shared_secret,
-							&secondary_shared_secret,
-						);
-						HTLCForwardInfo::FailHTLC { htlc_id: *htlc_id, err_packet }
-					},
-				};
 
-				let mut forward_htlcs = self.forward_htlcs.lock().unwrap();
-				match forward_htlcs.entry(*prev_outbound_scid_alias) {
-					hash_map::Entry::Occupied(mut entry) => {
-						entry.get_mut().push(failure);
-					},
-					hash_map::Entry::Vacant(entry) => {
-						entry.insert(vec![failure]);
-					},
-				}
-				mem::drop(forward_htlcs);
+				push_forward_htlcs_failure(
+					*prev_outbound_scid_alias,
+					get_htlc_forward_failure(
+						blinded_failure,
+						onion_error,
+						incoming_packet_shared_secret,
+						trampoline_shared_secret,
+						phantom_shared_secret,
+						*htlc_id,
+					),
+				);
+
 				let mut pending_events = self.pending_events.lock().unwrap();
 				pending_events.push_back((
 					events::Event::HTLCHandlingFailed {
-						prev_channel_id: *channel_id,
+						prev_channel_ids: vec![*channel_id],
+						failure_type,
+						failure_reason: Some(onion_error.into()),
+					},
+					None,
+				));
+			},
+			HTLCSource::TrampolineForward { previous_hop_data, .. } => {
+				let decoded_onion_failure =
+					onion_error.decode_onion_failure(&self.secp_ctx, &self.logger, &source);
+				log_trace!(
+					WithContext::from(&self.logger, None, None, Some(*payment_hash)),
+					"Trampoline forward failed downstream on {}",
+					if let Some(scid) = decoded_onion_failure.short_channel_id {
+						scid.to_string()
+					} else {
+						"unknown channel".to_string()
+					},
+				);
+				// TODO: when we receive a failure from a single outgoing trampoline HTLC, we don't
+				// necessarily want to fail all of our incoming HTLCs back yet. We may have other
+				// outgoing HTLCs that need to resolve first. This will be tracked in our
+				// pending_outbound_payments in a followup.
+				for current_hop_data in previous_hop_data {
+					let HTLCPreviousHopData {
+						prev_outbound_scid_alias,
+						htlc_id,
+						incoming_packet_shared_secret,
+						blinded_failure,
+						channel_id,
+						trampoline_shared_secret,
+						..
+					} = current_hop_data;
+					log_trace!(
+						WithContext::from(&self.logger, None, Some(*channel_id), Some(*payment_hash)),
+						"Failing {}HTLC with payment_hash {} backwards from us following Trampoline forwarding failure: {:?}",
+						if blinded_failure.is_some() { "blinded " } else { "" }, &payment_hash, onion_error
+					);
+					let onion_error = HTLCFailReason::reason(
+						LocalHTLCFailureReason::TemporaryTrampolineFailure,
+						Vec::new(),
+					);
+					debug_assert!(
+						trampoline_shared_secret.is_some(),
+						"trampoline hop should have secret"
+					);
+					push_forward_htlcs_failure(
+						*prev_outbound_scid_alias,
+						get_htlc_forward_failure(
+							blinded_failure,
+							&onion_error,
+							incoming_packet_shared_secret,
+							&trampoline_shared_secret,
+							&None,
+							*htlc_id,
+						),
+					);
+				}
+
+				// We only want to emit a single event for trampoline failures, so we do it once
+				// we've failed back all of our incoming HTLCs.
+				let mut pending_events = self.pending_events.lock().unwrap();
+				pending_events.push_back((
+					events::Event::HTLCHandlingFailed {
+						prev_channel_ids: previous_hop_data
+							.iter()
+							.map(|prev| prev.channel_id)
+							.collect(),
 						failure_type,
 						failure_reason: Some(onion_error.into()),
 					},
@@ -8859,7 +9861,7 @@ impl<
 	}
 
 	fn claim_payment_internal(&self, payment_preimage: PaymentPreimage, custom_tlvs_known: bool) {
-		let payment_hash = PaymentHash(Sha256::hash(&payment_preimage.0).to_byte_array());
+		let payment_hash: PaymentHash = payment_preimage.into();
 
 		let _persistence_guard = PersistenceNotifierGuard::notify_on_drop(self);
 
@@ -8880,7 +9882,7 @@ impl<
 							FailureCode::InvalidOnionPayload(None),
 							&htlc,
 						);
-						let source = HTLCSource::PreviousHopData(htlc.prev_hop);
+						let source = HTLCSource::PreviousHopData(htlc.mpp_part.prev_hop);
 						let receiver = HTLCHandlingFailureType::Receive { payment_hash };
 						self.fail_htlc_backwards_internal(
 							&source,
@@ -8901,28 +9903,21 @@ impl<
 		// amount we told the user in the last `PaymentClaimable`. We also do a sanity-check that
 		// the MPP parts all have the same `total_msat`.
 		let mut claimable_amt_msat = 0;
-		let mut prev_total_msat = None;
 		let mut expected_amt_msat = None;
 		let mut valid_mpp = true;
 		let mut errs = Vec::new();
 		let per_peer_state = self.per_peer_state.read().unwrap();
 		for htlc in sources.iter() {
-			if prev_total_msat.is_some() && prev_total_msat != Some(htlc.total_msat) {
-				log_error!(self.logger, "Somehow ended up with an MPP payment with different expected total amounts - this should not be reachable!");
-				debug_assert!(false);
-				valid_mpp = false;
-				break;
-			}
-			prev_total_msat = Some(htlc.total_msat);
-
-			if expected_amt_msat.is_some() && expected_amt_msat != htlc.total_value_received {
+			if expected_amt_msat.is_some()
+				&& expected_amt_msat != htlc.mpp_part.total_value_received
+			{
 				log_error!(self.logger, "Somehow ended up with an MPP payment with different received total amounts - this should not be reachable!");
 				debug_assert!(false);
 				valid_mpp = false;
 				break;
 			}
-			expected_amt_msat = htlc.total_value_received;
-			claimable_amt_msat += htlc.value;
+			expected_amt_msat = htlc.mpp_part.total_value_received;
+			claimable_amt_msat += htlc.mpp_part.value;
 		}
 		mem::drop(per_peer_state);
 		if sources.is_empty() || expected_amt_msat.is_none() {
@@ -8943,12 +9938,12 @@ impl<
 			let mpp_parts: Vec<_> = sources
 				.iter()
 				.filter_map(|htlc| {
-					if let Some(cp_id) = htlc.prev_hop.counterparty_node_id {
+					if let Some(cp_id) = htlc.mpp_part.prev_hop.counterparty_node_id {
 						Some(MPPClaimHTLCSource {
 							counterparty_node_id: cp_id,
-							funding_txo: htlc.prev_hop.outpoint,
-							channel_id: htlc.prev_hop.channel_id,
-							htlc_id: htlc.prev_hop.htlc_id,
+							funding_txo: htlc.mpp_part.prev_hop.outpoint,
+							channel_id: htlc.mpp_part.prev_hop.channel_id,
+							htlc_id: htlc.mpp_part.prev_hop.htlc_id,
 						})
 					} else {
 						None
@@ -8974,11 +9969,11 @@ impl<
 			for htlc in sources {
 				let this_mpp_claim =
 					pending_mpp_claim_ptr_opt.as_ref().map(|pending_mpp_claim| {
-						let counterparty_id = htlc.prev_hop.counterparty_node_id;
+						let counterparty_id = htlc.mpp_part.prev_hop.counterparty_node_id;
 						let counterparty_id = counterparty_id
 							.expect("Prior to upgrading to LDK 0.1, all pending HTLCs forwarded by LDK 0.0.123 or before must be resolved. It appears at least one claimable payment was not resolved. Please downgrade to LDK 0.0.125 and resolve the HTLC by claiming the payment prior to upgrading.");
 						let claim_ptr = PendingMPPClaimPointer(Arc::clone(pending_mpp_claim));
-						(counterparty_id, htlc.prev_hop.channel_id, claim_ptr)
+						(counterparty_id, htlc.mpp_part.prev_hop.channel_id, claim_ptr)
 					});
 				let raa_blocker = pending_mpp_claim_ptr_opt.as_ref().map(|pending_claim| {
 					RAAMonitorUpdateBlockingAction::ClaimedMPPPayment {
@@ -8990,7 +9985,7 @@ impl<
 				// non-zero value will not make a difference in the penalty that may be applied by the sender. If there
 				// is a phantom hop, we need to double-process.
 				let attribution_data =
-					if let Some(phantom_secret) = htlc.prev_hop.phantom_shared_secret {
+					if let Some(phantom_secret) = htlc.mpp_part.prev_hop.phantom_shared_secret {
 						let attribution_data =
 							process_fulfill_attribution_data(None, &phantom_secret, 0);
 						Some(attribution_data)
@@ -9000,12 +9995,12 @@ impl<
 
 				let attribution_data = process_fulfill_attribution_data(
 					attribution_data,
-					&htlc.prev_hop.incoming_packet_shared_secret,
+					&htlc.mpp_part.prev_hop.incoming_packet_shared_secret,
 					0,
 				);
 
 				self.claim_funds_from_hop(
-					htlc.prev_hop,
+					&htlc.mpp_part.prev_hop,
 					payment_preimage,
 					payment_info.clone(),
 					Some(attribution_data),
@@ -9026,9 +10021,11 @@ impl<
 			}
 		} else {
 			for htlc in sources {
-				let err_data =
-					invalid_payment_err_data(htlc.value, self.best_block.read().unwrap().height);
-				let source = HTLCSource::PreviousHopData(htlc.prev_hop);
+				let err_data = invalid_payment_err_data(
+					htlc.mpp_part.value,
+					self.best_block.read().unwrap().height,
+				);
+				let source = HTLCSource::PreviousHopData(htlc.mpp_part.prev_hop);
 				let reason = HTLCFailReason::reason(
 					LocalHTLCFailureReason::IncorrectPaymentDetails,
 					err_data,
@@ -9046,13 +10043,137 @@ impl<
 		}
 	}
 
+	/// Claims funds for a forwarded HTLC where we are an intermediate hop.
+	///
+	/// Processes attribution data, calculates fees earned, and emits a [`Event::PaymentForwarded`]
+	/// event upon successful claim. `make_payment_forwarded_event` is responsible for creating a
+	/// single [`Event::PaymentForwarded`] event that represents the forward.
+	fn claim_funds_from_htlc_forward_hop(
+		&self, payment_preimage: PaymentPreimage,
+		make_payment_forwarded_event: impl FnOnce(Option<u64>) -> Option<events::Event>,
+		startup_replay: bool, next_channel_counterparty_node_id: PublicKey,
+		next_channel_outpoint: OutPoint, next_channel_id: ChannelId, hop_data: HTLCPreviousHopData,
+		attribution_data: Option<AttributionData>, send_timestamp: Option<Duration>,
+	) {
+		let _prev_channel_id = hop_data.channel_id;
+		let completed_blocker = RAAMonitorUpdateBlockingAction::from_prev_hop_data(&hop_data);
+
+		// Obtain hold time, if available.
+		let hold_time = hold_time_since(send_timestamp).unwrap_or(0);
+
+		// If attribution data was received from downstream, we shift it and get it ready for adding our hold
+		// time. Note that fulfilled HTLCs take a fast path to the incoming side. We don't need to wait for RAA
+		// to record the hold time like we do for failed HTLCs.
+		let attribution_data = process_fulfill_attribution_data(
+			attribution_data,
+			&hop_data.incoming_packet_shared_secret,
+			hold_time,
+		);
+
+		#[cfg(test)]
+		let claiming_chan_funding_outpoint = hop_data.outpoint;
+		self.claim_funds_from_hop(
+			&hop_data,
+			payment_preimage,
+			None,
+			Some(attribution_data),
+			|htlc_claim_value_msat, definitely_duplicate| {
+				let chan_to_release = EventUnblockedChannel {
+					counterparty_node_id: next_channel_counterparty_node_id,
+					funding_txo: next_channel_outpoint,
+					channel_id: next_channel_id,
+					blocking_action: completed_blocker,
+				};
+
+				if definitely_duplicate && startup_replay {
+					// On startup we may get redundant claims which are related to
+					// monitor updates still in flight. In that case, we shouldn't
+					// immediately free, but instead let that monitor update complete
+					// in the background.
+					#[cfg(test)]
+					{
+						let per_peer_state = self.per_peer_state.deadlocking_read();
+						// The channel we'd unblock should already be closed, or...
+						let channel_closed = per_peer_state
+							.get(&next_channel_counterparty_node_id)
+							.map(|lck| lck.deadlocking_lock())
+							.map(|peer| !peer.channel_by_id.contains_key(&next_channel_id))
+							.unwrap_or(true);
+						let background_events = self.pending_background_events.lock().unwrap();
+						// there should be a `BackgroundEvent` pending...
+						let matching_bg_event =
+							background_events.iter().any(|ev| {
+								match ev {
+									// to apply a monitor update that blocked the claiming channel,
+									BackgroundEvent::MonitorUpdateRegeneratedOnStartup {
+										funding_txo,
+										update,
+										..
+									} => {
+										if *funding_txo == claiming_chan_funding_outpoint {
+											assert!(
+												update.updates.iter().any(|upd| {
+													if let ChannelMonitorUpdateStep::PaymentPreimage {
+															payment_preimage: update_preimage, ..
+														} = upd {
+															payment_preimage == *update_preimage
+														} else { false }
+												}),
+												"{:?}",
+												update
+											);
+											true
+										} else {
+											false
+										}
+									},
+									// or the monitor update has completed and will unblock
+									// immediately once we get going.
+									BackgroundEvent::MonitorUpdatesComplete {
+										channel_id, ..
+									} => *channel_id == _prev_channel_id,
+									BackgroundEvent::AttemptUnblockMonitorUpdates { .. } => false,
+								}
+							});
+						assert!(channel_closed || matching_bg_event, "{:?}", *background_events);
+					}
+					(None, None)
+				} else if definitely_duplicate {
+					(
+						Some(MonitorUpdateCompletionAction::FreeDuplicateClaimImmediately {
+							downstream_counterparty_node_id: chan_to_release.counterparty_node_id,
+							downstream_channel_id: chan_to_release.channel_id,
+							blocking_action: chan_to_release.blocking_action,
+						}),
+						None,
+					)
+				} else {
+					let event = make_payment_forwarded_event(htlc_claim_value_msat);
+					if let Some(ref payment_forwarded) = event {
+						debug_assert!(matches!(
+							payment_forwarded,
+							&events::Event::PaymentForwarded { .. }
+						));
+					}
+					(
+						Some(MonitorUpdateCompletionAction::EmitEventOptionAndFreeOtherChannel {
+							event,
+							downstream_counterparty_and_funding_outpoint: chan_to_release,
+						}),
+						None,
+					)
+				}
+			},
+		);
+	}
+
 	fn claim_funds_from_hop<
 		ComplFunc: FnOnce(
 			Option<u64>,
 			bool,
 		) -> (Option<MonitorUpdateCompletionAction>, Option<RAAMonitorUpdateBlockingAction>),
 	>(
-		&self, prev_hop: HTLCPreviousHopData, payment_preimage: PaymentPreimage,
+		&self, prev_hop: &HTLCPreviousHopData, payment_preimage: PaymentPreimage,
 		payment_info: Option<PaymentClaimDetails>, attribution_data: Option<AttributionData>,
 		completion_action: ComplFunc,
 	) {
@@ -9166,7 +10287,7 @@ impl<
 							) {
 								mem::drop(peer_state_lock);
 								mem::drop(per_peer_state);
-								self.handle_post_monitor_update_chan_resume(data);
+								let _ = self.handle_post_monitor_update_chan_resume(data);
 							}
 						},
 						UpdateFulfillCommitFetch::DuplicateClaim {} => {
@@ -9218,7 +10339,7 @@ impl<
 
 							log_trace!(logger, "Completing monitor update completion action as claim was redundant: {:?}",
 								action);
-							if let MonitorUpdateCompletionAction::FreeOtherChannelImmediately {
+							if let MonitorUpdateCompletionAction::FreeDuplicateClaimImmediately {
 								downstream_counterparty_node_id: node_id,
 								blocking_action: blocker,
 								downstream_channel_id: channel_id,
@@ -9226,12 +10347,12 @@ impl<
 							{
 								if let Some(peer_state_mtx) = per_peer_state.get(&node_id) {
 									let mut peer_state = peer_state_mtx.lock().unwrap();
-									if let Some(blockers) = peer_state
+									let entry = peer_state
 										.actions_blocking_raa_monitor_updates
-										.get_mut(&channel_id)
-									{
+										.entry(channel_id);
+									if let btree_map::Entry::Occupied(mut entry) = entry {
 										let mut found_blocker = false;
-										blockers.retain(|iter| {
+										entry.get_mut().retain(|iter| {
 											// Note that we could actually be blocked, in
 											// which case we need to only remove the one
 											// blocker which was added duplicatively.
@@ -9241,6 +10362,9 @@ impl<
 											}
 											*iter != blocker || !first_blocker
 										});
+										if entry.get().is_empty() {
+											entry.remove();
+										}
 										debug_assert!(found_blocker);
 									}
 								} else {
@@ -9350,7 +10474,7 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 				let derived_key;
 				let session_priv = if path.has_trampoline_hops() {
 					let session_priv_hash =
-						Sha256::hash(&session_priv.secret_bytes()).to_byte_array();
+						<Sha256 as CryptoHash>::hash(&session_priv.secret_bytes()).to_byte_array();
 					derived_key = SecretKey::from_slice(&session_priv_hash[..]).unwrap();
 					&derived_key
 				} else {
@@ -9378,7 +10502,7 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 
 	fn claim_funds_internal(
 		&self, source: HTLCSource, payment_preimage: PaymentPreimage,
-		forwarded_htlc_value_msat: Option<u64>, skimmed_fee_msat: Option<u64>, from_onchain: bool,
+		forwarded_htlc_value_msat: u64, skimmed_fee_msat: Option<u64>, from_onchain: bool,
 		next_channel_counterparty_node_id: PublicKey, next_channel_outpoint: OutPoint,
 		next_channel_id: ChannelId, next_user_channel_id: Option<u128>,
 		attribution_data: Option<AttributionData>, send_timestamp: Option<Duration>,
@@ -9441,135 +10565,100 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 				}
 			},
 			HTLCSource::PreviousHopData(hop_data) => {
-				let prev_channel_id = hop_data.channel_id;
-				let prev_user_channel_id = hop_data.user_channel_id;
-				let prev_node_id = hop_data.counterparty_node_id;
-				let completed_blocker =
-					RAAMonitorUpdateBlockingAction::from_prev_hop_data(&hop_data);
-
-				// Obtain hold time, if available.
-				let hold_time = hold_time_since(send_timestamp).unwrap_or(0);
-
-				// If attribution data was received from downstream, we shift it and get it ready for adding our hold
-				// time. Note that fulfilled HTLCs take a fast path to the incoming side. We don't need to wait for RAA
-				// to record the hold time like we do for failed HTLCs.
-				let attribution_data = process_fulfill_attribution_data(
-					attribution_data,
-					&hop_data.incoming_packet_shared_secret,
-					hold_time,
-				);
-
-				#[cfg(test)]
-				let claiming_chan_funding_outpoint = hop_data.outpoint;
-				self.claim_funds_from_hop(
-					hop_data,
+				let event_prev_hop_data = hop_data.clone();
+				self.claim_funds_from_htlc_forward_hop(
 					payment_preimage,
-					None,
-					Some(attribution_data),
-					|htlc_claim_value_msat, definitely_duplicate| {
-						let chan_to_release = Some(EventUnblockedChannel {
-							counterparty_node_id: next_channel_counterparty_node_id,
-							funding_txo: next_channel_outpoint,
-							channel_id: next_channel_id,
-							blocking_action: completed_blocker,
-						});
-
-						if definitely_duplicate && startup_replay {
-							// On startup we may get redundant claims which are related to
-							// monitor updates still in flight. In that case, we shouldn't
-							// immediately free, but instead let that monitor update complete
-							// in the background.
-							#[cfg(test)]
-							{
-								let per_peer_state = self.per_peer_state.deadlocking_read();
-								// The channel we'd unblock should already be closed, or...
-								let channel_closed = per_peer_state
-									.get(&next_channel_counterparty_node_id)
-									.map(|lck| lck.deadlocking_lock())
-									.map(|peer| !peer.channel_by_id.contains_key(&next_channel_id))
-									.unwrap_or(true);
-								let background_events =
-									self.pending_background_events.lock().unwrap();
-								// there should be a `BackgroundEvent` pending...
-								let matching_bg_event =
-									background_events.iter().any(|ev| {
-										match ev {
-											// to apply a monitor update that blocked the claiming channel,
-											BackgroundEvent::MonitorUpdateRegeneratedOnStartup {
-												funding_txo, update, ..
-											} => {
-												if *funding_txo == claiming_chan_funding_outpoint {
-													assert!(update.updates.iter().any(|upd|
-														if let ChannelMonitorUpdateStep::PaymentPreimage {
-															payment_preimage: update_preimage, ..
-														} = upd {
-															payment_preimage == *update_preimage
-														} else { false }
-													), "{:?}", update);
-													true
-												} else { false }
-											},
-											// or the monitor update has completed and will unblock
-											// immediately once we get going.
-											BackgroundEvent::MonitorUpdatesComplete {
-												channel_id, ..
-											} =>
-												*channel_id == prev_channel_id,
-										}
-									});
-								assert!(
-									channel_closed || matching_bg_event,
-									"{:?}",
-									*background_events
-								);
-							}
-							(None, None)
-						} else if definitely_duplicate {
-							if let Some(other_chan) = chan_to_release {
-								(Some(MonitorUpdateCompletionAction::FreeOtherChannelImmediately {
-									downstream_counterparty_node_id: other_chan.counterparty_node_id,
-									downstream_channel_id: other_chan.channel_id,
-									blocking_action: other_chan.blocking_action,
-								}), None)
+					|htlc_claim_value_msat: Option<u64>| -> Option<events::Event> {
+						let total_fee_earned_msat =
+							if let Some(claimed_htlc_value) = htlc_claim_value_msat {
+								Some(claimed_htlc_value - forwarded_htlc_value_msat)
 							} else {
-								(None, None)
-							}
-						} else {
-							let total_fee_earned_msat =
-								if let Some(forwarded_htlc_value) = forwarded_htlc_value_msat {
-									if let Some(claimed_htlc_value) = htlc_claim_value_msat {
-										Some(claimed_htlc_value - forwarded_htlc_value)
-									} else {
-										None
-									}
-								} else {
-									None
-								};
-							debug_assert!(
-								skimmed_fee_msat <= total_fee_earned_msat,
-								"skimmed_fee_msat must always be included in total_fee_earned_msat"
-							);
-							(
-								Some(MonitorUpdateCompletionAction::EmitEventAndFreeOtherChannel {
-									event: events::Event::PaymentForwarded {
-										prev_channel_id: Some(prev_channel_id),
-										next_channel_id: Some(next_channel_id),
-										prev_user_channel_id,
-										next_user_channel_id,
-										prev_node_id,
-										next_node_id: Some(next_channel_counterparty_node_id),
-										total_fee_earned_msat,
-										skimmed_fee_msat,
-										claim_from_onchain_tx: from_onchain,
-										outbound_amount_forwarded_msat: forwarded_htlc_value_msat,
-									},
-									downstream_counterparty_and_funding_outpoint: chan_to_release,
-								}),
-								None,
-							)
-						}
+								None
+							};
+						debug_assert!(
+							skimmed_fee_msat <= total_fee_earned_msat,
+							"skimmed_fee_msat must always be included in total_fee_earned_msat"
+						);
+						let prev_htlc_amount_msat =
+							event_prev_hop_data.amount_msat.or(htlc_claim_value_msat);
+
+						Some(events::Event::PaymentForwarded {
+							prev_htlcs: vec![
+								event_prev_hop_data.htlc_locator(prev_htlc_amount_msat)
+							],
+							next_htlcs: vec![events::HTLCLocator {
+								channel_id: next_channel_id,
+								amount_msat: Some(forwarded_htlc_value_msat),
+								user_channel_id: next_user_channel_id,
+								node_id: Some(next_channel_counterparty_node_id),
+							}],
+							total_fee_earned_msat,
+							skimmed_fee_msat,
+							claim_from_onchain_tx: from_onchain,
+							outbound_amount_forwarded_msat: forwarded_htlc_value_msat,
+						})
 					},
+					startup_replay,
+					next_channel_counterparty_node_id,
+					next_channel_outpoint,
+					next_channel_id,
+					hop_data,
+					attribution_data,
+					send_timestamp,
 				);
+			},
+			HTLCSource::TrampolineForward { previous_hop_data, .. } => {
+				// Only emit a single event for trampoline claims.
+				let mut event_prev_htlcs = Some(
+					previous_hop_data.iter().map(|hop| hop.htlc_locator(hop.amount_msat)).collect(),
+				);
+				for (i, current_previous_hop_data) in previous_hop_data.into_iter().enumerate() {
+					self.claim_funds_from_htlc_forward_hop(
+						payment_preimage,
+						|_: Option<u64>| -> Option<events::Event> {
+							if i == 0 {
+								let Some(prev_htlcs) = event_prev_htlcs.take() else {
+									debug_assert!(
+										false,
+										"trampoline forward event already emitted"
+									);
+									return None;
+								};
+								Some(events::Event::PaymentForwarded {
+									prev_htlcs,
+									// TODO: When trampoline payments are tracked in our
+									// pending_outbound_payments, we'll be able to provide all the
+									// outgoing htlcs for this forward.
+									next_htlcs: vec![events::HTLCLocator {
+										channel_id: next_channel_id,
+										amount_msat: Some(forwarded_htlc_value_msat),
+										user_channel_id: next_user_channel_id,
+										node_id: Some(next_channel_counterparty_node_id),
+									}],
+									// TODO: When trampoline payments are tracked in our
+									// pending_outbound_payments, we'll be able to lookup our total
+									// fee earnings.
+									total_fee_earned_msat: None,
+									skimmed_fee_msat,
+									claim_from_onchain_tx: from_onchain,
+									// TODO: When trampoline payments are tracked in our
+									// pending_outbound_payments, set to the total amount sent (not
+									// just the amount of the outgoing htlc that was first settled).
+									outbound_amount_forwarded_msat: forwarded_htlc_value_msat,
+								})
+							} else {
+								None
+							}
+						},
+						startup_replay,
+						next_channel_counterparty_node_id,
+						next_channel_outpoint,
+						next_channel_id,
+						current_previous_hop_data,
+						attribution_data.clone(),
+						send_timestamp,
+					);
+				}
 			},
 		}
 	}
@@ -9582,11 +10671,9 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 	/// Handles actions which need to complete after a [`ChannelMonitorUpdate`] has been applied
 	/// which can happen after the per-peer state lock has been dropped.
 	fn post_monitor_update_unlock(
-		&self, channel_id: ChannelId, counterparty_node_id: PublicKey,
-		unbroadcasted_batch_funding_txid: Option<Txid>,
-		update_actions: Vec<MonitorUpdateCompletionAction>,
-		htlc_forwards: Option<PerSourcePendingForward>,
-		decode_update_add_htlcs: Option<(u64, Vec<msgs::UpdateAddHTLC>)>,
+		&self, channel_id: ChannelId, counterparty_node_id: PublicKey, funding_txo: OutPoint,
+		user_channel_id: u128, unbroadcasted_batch_funding_txid: Option<Txid>,
+		update_actions: Vec<MonitorUpdateCompletionAction>, htlc_forwards: Vec<PendingAddHTLCInfo>,
 		finalized_claimed_htlcs: Vec<(HTLCSource, Option<AttributionData>)>,
 		failed_htlcs: Vec<(HTLCSource, PaymentHash, HTLCFailReason)>,
 		committed_outbound_htlc_sources: Vec<(HTLCPreviousHopData, u64)>,
@@ -9646,21 +10733,25 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 
 		self.handle_monitor_update_completion_actions(update_actions);
 
-		if let Some(forwards) = htlc_forwards {
-			self.forward_htlcs(&mut [forwards][..]);
-		}
-		if let Some(decode) = decode_update_add_htlcs {
-			self.push_decode_update_add_htlcs(decode);
-		}
+		self.forward_htlcs(htlc_forwards);
 		self.finalize_claims(finalized_claimed_htlcs);
 		for failure in failed_htlcs {
-			let receiver = HTLCHandlingFailureType::Forward {
-				node_id: Some(counterparty_node_id),
-				channel_id,
-			};
-			self.fail_htlc_backwards_internal(&failure.0, &failure.1, &failure.2, receiver, None);
+			let failure_type = failure.0.failure_type(counterparty_node_id, channel_id);
+			self.fail_htlc_backwards_internal(
+				&failure.0,
+				&failure.1,
+				&failure.2,
+				failure_type,
+				None,
+			);
 		}
-		self.prune_persisted_inbound_htlc_onions(committed_outbound_htlc_sources);
+		self.prune_persisted_inbound_htlc_onions(
+			channel_id,
+			counterparty_node_id,
+			funding_txo,
+			user_channel_id,
+			committed_outbound_htlc_sources,
+		);
 	}
 
 	fn handle_monitor_update_completion_actions<
@@ -9755,7 +10846,7 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 							receiver_node_id: Some(receiver_node_id),
 							htlcs,
 							sender_intended_total_msat,
-							onion_fields,
+							onion_fields: Some(onion_fields),
 							payment_id,
 						};
 						let action = if let Some((outpoint, counterparty_node_id, channel_id)) =
@@ -9785,20 +10876,20 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 						}
 					}
 				},
-				MonitorUpdateCompletionAction::EmitEventAndFreeOtherChannel {
+				MonitorUpdateCompletionAction::EmitEventOptionAndFreeOtherChannel {
 					event,
 					downstream_counterparty_and_funding_outpoint,
 				} => {
-					self.pending_events.lock().unwrap().push_back((event, None));
-					if let Some(unblocked) = downstream_counterparty_and_funding_outpoint {
-						self.handle_monitor_update_release(
-							unblocked.counterparty_node_id,
-							unblocked.channel_id,
-							Some(unblocked.blocking_action),
-						);
+					if let Some(event) = event {
+						self.pending_events.lock().unwrap().push_back((event, None));
 					}
+					self.handle_monitor_update_release(
+						downstream_counterparty_and_funding_outpoint.counterparty_node_id,
+						downstream_counterparty_and_funding_outpoint.channel_id,
+						Some(downstream_counterparty_and_funding_outpoint.blocking_action),
+					);
 				},
-				MonitorUpdateCompletionAction::FreeOtherChannelImmediately {
+				MonitorUpdateCompletionAction::FreeDuplicateClaimImmediately {
 					downstream_counterparty_node_id,
 					downstream_channel_id,
 					blocking_action,
@@ -9840,11 +10931,12 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 		// During startup, we push monitor updates as background events through to here in
 		// order to replay updates that were in-flight when we shut down. Thus, we have to
 		// filter for uniqueness here.
-		let update_idx =
-			in_flight_updates.iter().position(|upd| upd == &new_update).unwrap_or_else(|| {
-				in_flight_updates.push(new_update);
-				in_flight_updates.len() - 1
-			});
+		let existing_idx = in_flight_updates.iter().position(|upd| upd == &new_update);
+		let is_replay = existing_idx.is_some();
+		let update_idx = existing_idx.unwrap_or_else(|| {
+			in_flight_updates.push(new_update);
+			in_flight_updates.len() - 1
+		});
 
 		if self.background_events_processed_since_startup.load(Ordering::Acquire) {
 			let update_res =
@@ -9854,6 +10946,22 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 			let update_completed = self.handle_monitor_update_res(update_res, logger);
 			if update_completed {
 				let _ = in_flight_updates.remove(update_idx);
+			}
+			// A Watch implementation must not return Completed while prior updates are
+			// still InProgress, as this would violate the async persistence contract.
+			// We skip this check for replayed updates (startup background events)
+			// because during startup replay, the remaining in-flight updates may not
+			// have been submitted to the Watch yet and will be processed by subsequent
+			// background events. This is specifically necessary when switching from
+			// async to sync persistence across a restart: the replayed update
+			// returns Completed from the now-sync Watch while earlier in-flight
+			// updates are still queued as background events.
+			#[cfg(test)]
+			let skip_check = self.skip_monitor_update_assertion.load(Ordering::Relaxed);
+			#[cfg(not(test))]
+			let skip_check = false;
+			if !skip_check && !is_replay && update_completed && !in_flight_updates.is_empty() {
+				panic!("Watch::update_channel returned Completed while prior updates are still InProgress");
 			}
 			(update_completed, update_completed && in_flight_updates.is_empty())
 		} else {
@@ -9920,23 +11028,13 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 				panic!("{}", err_str);
 			},
 			ChannelMonitorUpdateStatus::InProgress => {
-				#[cfg(not(any(test, feature = "_externalize_tests")))]
-				if self.monitor_update_type.swap(1, Ordering::Relaxed) == 2 {
-					panic!("Cannot use both ChannelMonitorUpdateStatus modes InProgress and Completed without restart");
-				}
 				log_debug!(
 					logger,
 					"ChannelMonitor update in flight, holding messages until the update completes.",
 				);
 				false
 			},
-			ChannelMonitorUpdateStatus::Completed => {
-				#[cfg(not(any(test, feature = "_externalize_tests")))]
-				if self.monitor_update_type.swap(2, Ordering::Relaxed) == 1 {
-					panic!("Cannot use both ChannelMonitorUpdateStatus modes InProgress and Completed without restart");
-				}
-				true
-			},
+			ChannelMonitorUpdateStatus::Completed => true,
 		}
 	}
 
@@ -10042,7 +11140,11 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 	///
 	/// If the channel has no more blocked monitor updates, this resumes normal operation by
 	/// calling [`Self::handle_channel_resumption`] and returns the remaining work to process
-	/// after locks are released. If blocked updates remain, only the update actions are returned.
+	/// after locks are released. If blocked updates remain, only the update actions are returned
+	/// and the caller should persist if any are present.
+	///
+	/// This method also determines whether the prepared work mutates `ChannelManager` state in a
+	/// way that should be persisted before returning control to the caller.
 	///
 	/// Note: This method takes individual fields from [`PeerState`] rather than the whole struct
 	/// to avoid borrow checker issues when the channel is borrowed from `peer_state.channel_by_id`.
@@ -10077,7 +11179,7 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 		} else {
 			log_debug!(logger, "Channel is open and awaiting update, resuming it");
 			let updates = chan.monitor_updating_restored(
-				&&logger,
+				&logger,
 				&self.node_signer,
 				self.chain_hash,
 				&*self.config.read().unwrap(),
@@ -10104,6 +11206,12 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 				None
 			};
 
+			let unbroadcasted_batch_funding_txid =
+				chan.context.unbroadcasted_batch_funding_txid(&chan.funding);
+			let mut needs_persist = updates.requires_channel_manager_persistence
+				|| !update_actions.is_empty()
+				|| unbroadcasted_batch_funding_txid.is_some();
+
 			let (htlc_forwards, decode_update_add_htlcs) = self.handle_channel_resumption(
 				pending_msg_events,
 				chan,
@@ -10115,24 +11223,30 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 				updates.funding_broadcastable,
 				updates.channel_ready,
 				updates.announcement_sigs,
-				updates.tx_signatures,
+				updates.funding_tx_signed,
 				None,
 				updates.channel_ready_order,
+				TxSignaturesOrder::SignaturesFirst,
 			);
+			needs_persist |= !htlc_forwards.is_empty();
+
 			if let Some(upd) = channel_update {
 				pending_msg_events.push(upd);
 			}
 
-			let unbroadcasted_batch_funding_txid =
-				chan.context.unbroadcasted_batch_funding_txid(&chan.funding);
+			if let Some(update_adds) = decode_update_add_htlcs {
+				self.push_decode_update_add_htlcs(update_adds);
+			}
 
 			PostMonitorUpdateChanResume::Unblocked {
+				needs_persist,
 				channel_id: chan_id,
 				counterparty_node_id,
+				funding_txo: chan.funding_outpoint(),
+				user_channel_id: chan.context.get_user_id(),
 				unbroadcasted_batch_funding_txid,
 				update_actions,
 				htlc_forwards,
-				decode_update_add_htlcs,
 				finalized_claimed_htlcs: updates.finalized_claimed_htlcs,
 				failed_htlcs: updates.failed_htlcs,
 				committed_outbound_htlc_sources: updates.committed_outbound_htlc_sources,
@@ -10144,7 +11258,9 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 	/// HTLC set on `ChannelManager` read. If an HTLC has been irrevocably forwarded to the outbound
 	/// edge, we no longer need to persist the inbound edge's onion and can prune it here.
 	fn prune_persisted_inbound_htlc_onions(
-		&self, committed_outbound_htlc_sources: Vec<(HTLCPreviousHopData, u64)>,
+		&self, outbound_channel_id: ChannelId, outbound_node_id: PublicKey,
+		outbound_funding_txo: OutPoint, outbound_user_channel_id: u128,
+		committed_outbound_htlc_sources: Vec<(HTLCPreviousHopData, u64)>,
 	) {
 		let per_peer_state = self.per_peer_state.read().unwrap();
 		for (source, outbound_amt_msat) in committed_outbound_htlc_sources {
@@ -10161,7 +11277,17 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 			if let Some(chan) =
 				peer_state.channel_by_id.get_mut(&source.channel_id).and_then(|c| c.as_funded_mut())
 			{
-				chan.prune_inbound_htlc_onion(source.htlc_id, source, outbound_amt_msat);
+				chan.prune_inbound_htlc_onion(
+					source.htlc_id,
+					&source,
+					OutboundHop {
+						amt_msat: outbound_amt_msat,
+						channel_id: outbound_channel_id,
+						node_id: outbound_node_id,
+						funding_txo: outbound_funding_txo,
+						user_channel_id: outbound_user_channel_id,
+					},
+				);
 			}
 		}
 	}
@@ -10185,10 +11311,7 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 		let per_peer_state = self.per_peer_state.read().unwrap();
 		let peer_state = per_peer_state.get(&cp_id).map(|state| state.lock().unwrap()).unwrap();
 		let chan = peer_state.channel_by_id.get(&chan_id).and_then(|c| c.as_funded()).unwrap();
-		chan.inbound_committed_unresolved_htlcs()
-			.iter()
-			.filter(|(_, htlc)| matches!(htlc, InboundUpdateAdd::WithOnion { .. }))
-			.count()
+		chan.inbound_htlcs_pending_decode().count()
 	}
 
 	#[cfg(test)]
@@ -10206,7 +11329,13 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 	/// Processes the [`PostMonitorUpdateChanResume`] returned by
 	/// [`Self::try_resume_channel_post_monitor_update`], handling update actions and any
 	/// remaining work that requires locks to be released (e.g., forwarding HTLCs, failing HTLCs).
-	fn handle_post_monitor_update_chan_resume(&self, data: PostMonitorUpdateChanResume) {
+	///
+	/// Returns whether the completed work mutated `ChannelManager` state in a way that should be
+	/// persisted before returning control to the caller. In other words, this method executes the
+	/// prepared post-monitor-update work and reports whether the caller should treat monitor
+	/// completion as requiring `ChannelManager` persistence.
+	#[must_use = "callers must either persist when true or explicitly discard the result"]
+	fn handle_post_monitor_update_chan_resume(&self, data: PostMonitorUpdateChanResume) -> bool {
 		debug_assert_ne!(self.per_peer_state.held_by_thread(), LockHeldState::HeldByThread);
 		#[cfg(debug_assertions)]
 		for (_, peer) in self.per_peer_state.read().unwrap().iter() {
@@ -10215,15 +11344,19 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 
 		match data {
 			PostMonitorUpdateChanResume::Blocked { update_actions } => {
+				let needs_persist = !update_actions.is_empty();
 				self.handle_monitor_update_completion_actions(update_actions);
+				needs_persist
 			},
 			PostMonitorUpdateChanResume::Unblocked {
+				needs_persist,
 				channel_id,
 				counterparty_node_id,
+				funding_txo,
+				user_channel_id,
 				unbroadcasted_batch_funding_txid,
 				update_actions,
 				htlc_forwards,
-				decode_update_add_htlcs,
 				finalized_claimed_htlcs,
 				failed_htlcs,
 				committed_outbound_htlc_sources,
@@ -10231,14 +11364,16 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 				self.post_monitor_update_unlock(
 					channel_id,
 					counterparty_node_id,
+					funding_txo,
+					user_channel_id,
 					unbroadcasted_batch_funding_txid,
 					update_actions,
 					htlc_forwards,
-					decode_update_add_htlcs,
 					finalized_claimed_htlcs,
 					failed_htlcs,
 					committed_outbound_htlc_sources,
 				);
+				needs_persist
 			},
 		}
 	}
@@ -10252,31 +11387,38 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 		pending_forwards: Vec<(PendingHTLCInfo, u64)>, pending_update_adds: Vec<msgs::UpdateAddHTLC>,
 		funding_broadcastable: Option<Transaction>,
 		channel_ready: Option<msgs::ChannelReady>, announcement_sigs: Option<msgs::AnnouncementSignatures>,
-		tx_signatures: Option<msgs::TxSignatures>, tx_abort: Option<msgs::TxAbort>,
-		channel_ready_order: ChannelReadyOrder,
-	) -> (Option<(u64, PublicKey, OutPoint, ChannelId, u128, Vec<(PendingHTLCInfo, u64)>)>, Option<(u64, Vec<msgs::UpdateAddHTLC>)>) {
+		mut funding_tx_signed: Option<FundingTxSigned>, tx_abort: Option<msgs::TxAbort>,
+		channel_ready_order: ChannelReadyOrder, tx_signatures_order: TxSignaturesOrder,
+	) -> (Vec<PendingAddHTLCInfo>, Option<(u64, Vec<msgs::UpdateAddHTLC>)>) {
 		let logger = WithChannelContext::from(&self.logger, &channel.context, None);
-		log_trace!(logger, "Handling channel resumption with {} RAA, {} commitment update, {} pending forwards, {} pending update_add_htlcs, {}broadcasting funding, {} channel ready, {} announcement, {} tx_signatures, {} tx_abort",
+		log_trace!(logger, "Handling channel resumption with {} RAA, {} commitment update, {} pending forwards, {} pending update_add_htlcs, {}broadcasting funding, {} channel ready, {} announcement, {} tx_signatures, {} tx_abort, {} splice_locked",
 			if raa.is_some() { "an" } else { "no" },
 			if commitment_update.is_some() { "a" } else { "no" },
 			pending_forwards.len(), pending_update_adds.len(),
 			if funding_broadcastable.is_some() { "" } else { "not " },
 			if channel_ready.is_some() { "sending" } else { "without" },
 			if announcement_sigs.is_some() { "sending" } else { "without" },
-			if tx_signatures.is_some() { "sending" } else { "without" },
+			if funding_tx_signed.as_ref().map(|v| v.tx_signatures.is_some()).unwrap_or(false) { "sending" } else { "without" },
 			if tx_abort.is_some() { "sending" } else { "without" },
+			if funding_tx_signed.as_ref().map(|v| v.splice_locked.is_some()).unwrap_or(false) { "sending" } else { "without" },
 		);
 
 		let counterparty_node_id = channel.context.get_counterparty_node_id();
 		let outbound_scid_alias = channel.context.outbound_scid_alias();
 
-		let mut htlc_forwards = None;
+		let mut htlc_forwards = Vec::new();
 		if !pending_forwards.is_empty() {
-			htlc_forwards = Some((
-				outbound_scid_alias, channel.context.get_counterparty_node_id(),
-				channel.funding.get_funding_txo().unwrap(), channel.context.channel_id(),
-				channel.context.get_user_id(), pending_forwards
-			));
+			htlc_forwards = pending_forwards.into_iter().map(|(forward_info, prev_htlc_id)| {
+				PendingAddHTLCInfo {
+					forward_info,
+					prev_outbound_scid_alias: outbound_scid_alias,
+					prev_htlc_id,
+					prev_counterparty_node_id: counterparty_node_id,
+					prev_channel_id: channel.context.channel_id(),
+					prev_funding_outpoint: channel.funding.get_funding_txo().unwrap(),
+					prev_user_channel_id: channel.context.get_user_id(),
+				}
+			}).collect();
 		}
 		let mut decode_update_add_htlcs = None;
 		if !pending_update_adds.is_empty() {
@@ -10295,6 +11437,27 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 						msg: msg.clone(),
 					});
 				}
+			}
+
+			if let Some(funding_tx_signed) = funding_tx_signed.as_ref() {
+				// These [`FundingTxSigned`] fields are only expected as a result of calling
+				// [`ChannelManager::funding_transaction_signed`].
+				debug_assert!(funding_tx_signed.commitment_signed.is_none());
+				debug_assert!(funding_tx_signed.counterparty_initial_commitment_signed_result.is_none());
+			}
+			if let TxSignaturesOrder::SignaturesFirst = tx_signatures_order {
+				if let Some(msg) = funding_tx_signed.as_mut().and_then(|v| v.tx_signatures.take()) {
+					pending_msg_events.push(MessageSendEvent::SendTxSignatures {
+						node_id: counterparty_node_id,
+						msg,
+					});
+				}
+			}
+			if let Some(msg) = funding_tx_signed.as_mut().and_then(|v| v.splice_locked.take()) {
+				pending_msg_events.push(MessageSendEvent::SendSpliceLocked {
+					node_id: counterparty_node_id,
+					msg,
+				});
 			}
 
 			macro_rules! handle_cs { () => {
@@ -10325,11 +11488,13 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 				},
 			}
 
-			if let Some(msg) = tx_signatures {
-				pending_msg_events.push(MessageSendEvent::SendTxSignatures {
-					node_id: counterparty_node_id,
-					msg,
-				});
+			if let TxSignaturesOrder::CommitmentFirst = tx_signatures_order {
+				if let Some(msg) = funding_tx_signed.as_mut().and_then(|v| v.tx_signatures.take()) {
+					pending_msg_events.push(MessageSendEvent::SendTxSignatures {
+						node_id: counterparty_node_id,
+						msg,
+					});
+				}
 			}
 			if let Some(msg) = tx_abort {
 				pending_msg_events.push(MessageSendEvent::SendTxAbort {
@@ -10354,6 +11519,9 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 			self.send_channel_ready(pending_msg_events, channel, msg);
 		}
 
+		// If we just finished a pending interactive funding negotiation and are ready to broadcast
+		// the transaction, `funding_broadcastable` will only contain the transaction for a
+		// dual-funded channel. Splice transactions need to be broadcast separately.
 		if let Some(tx) = funding_broadcastable {
 			if channel.context.is_manual_broadcast() {
 				log_info!(logger, "Not broadcasting funding transaction with txid {} as it is manually managed", tx.compute_txid());
@@ -10368,31 +11536,61 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 					}
 				};
 			} else {
+				if let Some((funding_tx, tx_type)) = funding_tx_signed.as_ref().and_then(|v| v.funding_tx.as_ref()) {
+					debug_assert_eq!(&tx, funding_tx);
+					debug_assert!(matches!(tx_type, TransactionType::Funding { .. }));
+				}
 				log_info!(logger, "Broadcasting funding transaction with txid {}", tx.compute_txid());
 				self.tx_broadcaster.broadcast_transactions(&[(
 					&tx,
 					TransactionType::Funding { channels: vec![(counterparty_node_id, channel.context.channel_id())] },
 				)]);
 			}
+		} else if let Some((tx, tx_type)) = funding_tx_signed
+			.as_mut()
+			.and_then(|v| v.funding_tx.take())
+			.filter(|(_, tx_type)| matches!(tx_type, TransactionType::InteractiveFunding { .. }))
+		{
+			log_info!(logger, "Broadcasting interactively funded transaction with txid {}", tx.compute_txid());
+			self.tx_broadcaster.broadcast_transactions(&[(&tx, tx_type)]);
 		}
 
 		{
 			let mut pending_events = self.pending_events.lock().unwrap();
 			emit_channel_pending_event!(pending_events, channel);
 			emit_initial_channel_ready_event!(pending_events, channel);
+			if let Some(splice_negotiated) = funding_tx_signed
+				.as_mut()
+				.and_then(|v| v.splice_negotiated.take())
+			{
+				if splice_negotiated.has_local_contribution {
+					pending_events.push_back((
+						events::Event::SpliceNegotiated {
+							channel_id: channel.context.channel_id(),
+							counterparty_node_id,
+							user_channel_id: channel.context.get_user_id(),
+							new_funding_txo: splice_negotiated.funding_txo,
+							channel_type: splice_negotiated.channel_type,
+							new_funding_redeem_script: splice_negotiated.funding_redeem_script,
+						},
+						None,
+					));
+				}
+			}
 		}
 
 		(htlc_forwards, decode_update_add_htlcs)
 	}
 
 	#[rustfmt::skip]
-	fn channel_monitor_updated(&self, channel_id: &ChannelId, highest_applied_update_id: Option<u64>, counterparty_node_id: &PublicKey) {
+	#[must_use = "callers must either persist when true or explicitly discard the result"]
+	fn channel_monitor_updated(&self, channel_id: &ChannelId, highest_applied_update_id: Option<u64>, counterparty_node_id: &PublicKey) -> bool {
 		debug_assert!(self.total_consistency_lock.try_write().is_err()); // Caller holds read lock
 
 		let per_peer_state = self.per_peer_state.read().unwrap();
 		let mut peer_state_lock;
 		let peer_state_mutex_opt = per_peer_state.get(counterparty_node_id);
-		if peer_state_mutex_opt.is_none() { return }
+		if peer_state_mutex_opt.is_none() { return false; }
 		peer_state_lock = peer_state_mutex_opt.unwrap().lock().unwrap();
 		let peer_state = &mut *peer_state_lock;
 
@@ -10424,7 +11622,7 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 			} else { 0 };
 
 		if remaining_in_flight != 0 {
-			return;
+			return false;
 		}
 
 		if let Some(chan) = peer_state.channel_by_id
@@ -10445,10 +11643,12 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 				mem::drop(peer_state_lock);
 				mem::drop(per_peer_state);
 
-				self.handle_post_monitor_update_chan_resume(completion_data);
+				let needs_persist = self.handle_post_monitor_update_chan_resume(completion_data);
 				self.handle_holding_cell_free_result(holding_cell_res);
+				needs_persist
 			} else {
 				log_trace!(logger, "Channel is open but not awaiting update");
+				false
 			}
 		} else {
 			let update_actions = peer_state.monitor_update_blocked_actions
@@ -10456,7 +11656,12 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 			log_trace!(logger, "Channel is closed, applying {} post-update actions", update_actions.len());
 			mem::drop(peer_state_lock);
 			mem::drop(per_peer_state);
-			self.handle_monitor_update_completion_actions(update_actions);
+			if !update_actions.is_empty() {
+				self.handle_monitor_update_completion_actions(update_actions);
+				true
+			} else {
+				false
+			}
 		}
 	}
 
@@ -10468,10 +11673,10 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 	///
 	/// The `user_channel_id` parameter will be provided back in
 	/// [`Event::ChannelClosed::user_channel_id`] to allow tracking of which events correspond
-	/// with which `accept_inbound_channel`/`accept_inbound_channel_from_trusted_peer_0conf` call.
+	/// with which `accept_inbound_channel`/`accept_inbound_channel_from_trusted_peer` call.
 	///
 	/// Note that this method will return an error and reject the channel, if it requires support
-	/// for zero confirmations. Instead, `accept_inbound_channel_from_trusted_peer_0conf` must be
+	/// for zero confirmations. Instead, `accept_inbound_channel_from_trusted_peer` must be
 	/// used to accept such channels.
 	///
 	/// NOTE: LDK makes no attempt to prevent the counterparty from using non-standard inputs which
@@ -10487,38 +11692,32 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 		self.do_accept_inbound_channel(
 			temporary_channel_id,
 			counterparty_node_id,
-			false,
+			None,
 			user_channel_id,
 			config_overrides,
 		)
 	}
 
-	/// Accepts a request to open a channel after a [`Event::OpenChannelRequest`], treating
-	/// it as confirmed immediately.
+	/// Accepts a request to open a channel after a [`Event::OpenChannelRequest`]. Unlike
+	/// [`ChannelManager::accept_inbound_channel`], this method allows some combination of the
+	/// zero-conf and zero-reserve features to be set for the channel, see a description of these
+	/// features in [`TrustedChannelFeatures`].
 	///
 	/// The `user_channel_id` parameter will be provided back in
 	/// [`Event::ChannelClosed::user_channel_id`] to allow tracking of which events correspond
-	/// with which `accept_inbound_channel`/`accept_inbound_channel_from_trusted_peer_0conf` call.
-	///
-	/// Unlike [`ChannelManager::accept_inbound_channel`], this method accepts the incoming channel
-	/// and (if the counterparty agrees), enables forwarding of payments immediately.
-	///
-	/// This fully trusts that the counterparty has honestly and correctly constructed the funding
-	/// transaction and blindly assumes that it will eventually confirm.
-	///
-	/// If it does not confirm before we decide to close the channel, or if the funding transaction
-	/// does not pay to the correct script the correct amount, *you will lose funds*.
+	/// with which `accept_inbound_channel`/`accept_inbound_channel_from_trusted_peer` call.
 	///
 	/// [`Event::OpenChannelRequest`]: events::Event::OpenChannelRequest
 	/// [`Event::ChannelClosed::user_channel_id`]: events::Event::ChannelClosed::user_channel_id
-	pub fn accept_inbound_channel_from_trusted_peer_0conf(
+	pub fn accept_inbound_channel_from_trusted_peer(
 		&self, temporary_channel_id: &ChannelId, counterparty_node_id: &PublicKey,
-		user_channel_id: u128, config_overrides: Option<ChannelConfigOverrides>,
+		user_channel_id: u128, trusted_channel_features: TrustedChannelFeatures,
+		config_overrides: Option<ChannelConfigOverrides>,
 	) -> Result<(), APIError> {
 		self.do_accept_inbound_channel(
 			temporary_channel_id,
 			counterparty_node_id,
-			true,
+			Some(trusted_channel_features),
 			user_channel_id,
 			config_overrides,
 		)
@@ -10527,7 +11726,7 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 	/// TODO(dual_funding): Allow contributions, pass intended amount and inputs
 	fn do_accept_inbound_channel(
 		&self, temporary_channel_id: &ChannelId, counterparty_node_id: &PublicKey,
-		accept_0conf: bool, user_channel_id: u128,
+		trusted_channel_features: Option<TrustedChannelFeatures>, user_channel_id: u128,
 		config_overrides: Option<ChannelConfigOverrides>,
 	) -> Result<(), APIError> {
 		let mut config = self.config.read().unwrap().clone();
@@ -10550,11 +11749,7 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 		let per_peer_state = self.per_peer_state.read().unwrap();
 		let peer_state_mutex = per_peer_state.get(counterparty_node_id).ok_or_else(|| {
 			log_error!(logger, "Can't find peer matching the passed counterparty node_id");
-
-			let err_str = format!(
-				"Can't find a peer matching the passed counterparty node_id {counterparty_node_id}"
-			);
-			APIError::ChannelUnavailable { err: err_str }
+			APIError::no_such_peer(counterparty_node_id)
 		})?;
 		let mut peer_state_lock = peer_state_mutex.lock().unwrap();
 		let peer_state = &mut *peer_state_lock;
@@ -10580,7 +11775,7 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 						&config,
 						best_block_height,
 						&self.logger,
-						accept_0conf,
+						trusted_channel_features,
 					)
 					.map_err(|err| {
 						MsgHandleErrInternal::from_chan_no_close(err, *temporary_channel_id)
@@ -10609,6 +11804,7 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 						&config,
 						best_block_height,
 						&self.logger,
+						trusted_channel_features,
 					)
 					.map_err(|e| {
 						let channel_id = open_channel_msg.common_fields.temporary_channel_id;
@@ -10635,29 +11831,14 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 			},
 		};
 
-		// We have to match below instead of map_err on the above as in the map_err closure the borrow checker
-		// would consider peer_state moved even though we would bail out with the `?` operator.
-		let (channel_id, mut channel, message_send_event) = match res {
-			Ok(res) => res,
-			Err(err) => {
-				mem::drop(peer_state_lock);
-				mem::drop(per_peer_state);
-				// TODO(dunxen): Find/make less icky way to do this.
-				match self.handle_error(
-					Result::<(), MsgHandleErrInternal>::Err(err),
-					*counterparty_node_id,
-				) {
-					Ok(_) => {
-						unreachable!("`handle_error` only returns Err as we've passed in an Err")
-					},
-					Err(e) => {
-						return Err(APIError::ChannelUnavailable { err: e.err });
-					},
-				}
-			},
+		let Ok((channel_id, mut channel, message_send_event)) = res else {
+			mem::drop(peer_state_lock);
+			mem::drop(per_peer_state);
+			let e = self.handle_error::<()>(res.map(|_| ()), *counterparty_node_id).unwrap_err();
+			return Err(APIError::ChannelUnavailable { err: e.err });
 		};
 
-		if accept_0conf {
+		if trusted_channel_features.is_some_and(|f| f.is_0conf()) {
 			// This should have been correctly configured by the call to Inbound(V1/V2)Channel::new.
 			debug_assert!(channel.minimum_depth().unwrap() == 0);
 		} else if channel.funding().get_channel_type().requires_zero_conf() {
@@ -10672,7 +11853,7 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 			};
 			debug_assert!(peer_state.is_connected);
 			peer_state.pending_msg_events.push(send_msg_err_event);
-			let err_str = "Please use accept_inbound_channel_from_trusted_peer_0conf to accept channels with zero confirmations.".to_owned();
+			let err_str = "Please use accept_inbound_channel_from_trusted_peer to accept channels with zero confirmations.".to_owned();
 			log_error!(logger, "{}", err_str);
 
 			return Err(APIError::APIMisuseError { err: err_str });
@@ -10811,10 +11992,10 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 
 		let per_peer_state = self.per_peer_state.read().unwrap();
 		let peer_state_mutex = per_peer_state.get(counterparty_node_id).ok_or_else(|| {
-			debug_assert!(false);
-			MsgHandleErrInternal::send_err_msg_no_close(
-					format!("Can't find a peer matching the passed counterparty node_id {counterparty_node_id}"),
-					common_fields.temporary_channel_id)
+			MsgHandleErrInternal::unreachable_no_such_peer(
+				counterparty_node_id,
+				common_fields.temporary_channel_id,
+			)
 		})?;
 		let mut peer_state_lock = peer_state_mutex.lock().unwrap();
 		let peer_state = &mut *peer_state_lock;
@@ -10881,11 +12062,12 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 		// likely to be lost on restart!
 		let (value, output_script, user_id) = {
 			let per_peer_state = self.per_peer_state.read().unwrap();
-			let peer_state_mutex = per_peer_state.get(counterparty_node_id)
-				.ok_or_else(|| {
-					debug_assert!(false);
-					MsgHandleErrInternal::send_err_msg_no_close(format!("Can't find a peer matching the passed counterparty node_id {counterparty_node_id}"), msg.common_fields.temporary_channel_id)
-				})?;
+			let peer_state_mutex = per_peer_state.get(counterparty_node_id).ok_or_else(|| {
+				MsgHandleErrInternal::unreachable_no_such_peer(
+					counterparty_node_id,
+					msg.common_fields.temporary_channel_id,
+				)
+			})?;
 			let mut peer_state_lock = peer_state_mutex.lock().unwrap();
 			let peer_state = &mut *peer_state_lock;
 			match peer_state.channel_by_id.entry(msg.common_fields.temporary_channel_id) {
@@ -10905,7 +12087,7 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 						}
 					}
 				},
-				hash_map::Entry::Vacant(_) => return Err(MsgHandleErrInternal::send_err_msg_no_close(format!("Got a message for a channel from the wrong node! No such channel for the passed counterparty_node_id {}", counterparty_node_id), msg.common_fields.temporary_channel_id))
+				hash_map::Entry::Vacant(_) => return Err(MsgHandleErrInternal::no_such_channel_for_peer(counterparty_node_id, msg.common_fields.temporary_channel_id))
 			}
 		};
 		let mut pending_events = self.pending_events.lock().unwrap();
@@ -10925,49 +12107,61 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 		let best_block = *self.best_block.read().unwrap();
 
 		let per_peer_state = self.per_peer_state.read().unwrap();
-		let peer_state_mutex = per_peer_state.get(counterparty_node_id)
-			.ok_or_else(|| {
-				debug_assert!(false);
-				MsgHandleErrInternal::send_err_msg_no_close(format!("Can't find a peer matching the passed counterparty node_id {counterparty_node_id}"), msg.temporary_channel_id)
-			})?;
+		let peer_state_mutex = per_peer_state.get(counterparty_node_id).ok_or_else(|| {
+			MsgHandleErrInternal::unreachable_no_such_peer(
+				counterparty_node_id,
+				msg.temporary_channel_id,
+			)
+		})?;
 
 		let mut peer_state_lock = peer_state_mutex.lock().unwrap();
 		let peer_state = &mut *peer_state_lock;
-		let (mut chan, funding_msg_opt, monitor) =
-			match peer_state.channel_by_id.remove(&msg.temporary_channel_id)
-				.map(Channel::into_unfunded_inbound_v1)
-			{
-				Some(Ok(inbound_chan)) => {
-					let logger = WithChannelContext::from(&self.logger, &inbound_chan.context, None);
-					match inbound_chan.funding_created(msg, best_block, &self.signer_provider, &&logger) {
-						Ok(res) => res,
-						Err((inbound_chan, err)) => {
-							// We've already removed this inbound channel from the map in `PeerState`
-							// above so at this point we just need to clean up any lingering entries
-							// concerning this channel as it is safe to do so.
-							debug_assert!(matches!(err, ChannelError::Close(_)));
-							let mut chan = Channel::from(inbound_chan);
-							return Err(self.locked_handle_force_close(
+		let (mut chan, funding_msg_opt, monitor) = match peer_state
+			.channel_by_id
+			.remove(&msg.temporary_channel_id)
+			.map(Channel::into_unfunded_inbound_v1)
+		{
+			Some(Ok(inbound_chan)) => {
+				let logger = WithChannelContext::from(&self.logger, &inbound_chan.context, None);
+				match inbound_chan.funding_created(msg, best_block, &self.signer_provider, &&logger)
+				{
+					Ok(res) => res,
+					Err((inbound_chan, err)) => {
+						// We've already removed this inbound channel from the map in `PeerState`
+						// above so at this point we just need to clean up any lingering entries
+						// concerning this channel as it is safe to do so.
+						debug_assert!(matches!(err, ChannelError::Close(_)));
+						let mut chan = Channel::from(inbound_chan);
+						return Err(self
+							.locked_handle_force_close(
 								&mut peer_state.closed_channel_monitor_update_ids,
 								&mut peer_state.in_flight_monitor_updates,
 								err,
 								&mut chan,
-							).1);
-						},
-					}
-				},
-				Some(Err(mut chan)) => {
-					let err_msg = format!("Got an unexpected funding_created message from peer with counterparty_node_id {}", counterparty_node_id);
-					let err = ChannelError::close(err_msg);
-					return Err(self.locked_handle_force_close(
+							)
+							.1);
+					},
+				}
+			},
+			Some(Err(mut chan)) => {
+				let err_msg = format!("Got an unexpected funding_created message from peer with counterparty_node_id {}", counterparty_node_id);
+				let err = ChannelError::close(err_msg);
+				return Err(self
+					.locked_handle_force_close(
 						&mut peer_state.closed_channel_monitor_update_ids,
 						&mut peer_state.in_flight_monitor_updates,
 						err,
 						&mut chan,
-					).1);
-				},
-				None => return Err(MsgHandleErrInternal::send_err_msg_no_close(format!("Got a message for a channel from the wrong node! No such channel for the passed counterparty_node_id {}", counterparty_node_id), msg.temporary_channel_id))
-			};
+					)
+					.1);
+			},
+			None => {
+				return Err(MsgHandleErrInternal::no_such_channel_for_peer(
+					counterparty_node_id,
+					msg.temporary_channel_id,
+				))
+			},
+		};
 
 		let funded_channel_id = chan.context.channel_id();
 
@@ -11013,7 +12207,7 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 						) {
 							mem::drop(peer_state_lock);
 							mem::drop(per_peer_state);
-							self.handle_post_monitor_update_chan_resume(data);
+							let _ = self.handle_post_monitor_update_chan_resume(data);
 						}
 					} else {
 						unreachable!("This must be a funded channel as we just inserted it.");
@@ -11111,11 +12305,9 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 	#[rustfmt::skip]
 	fn internal_peer_storage(&self, counterparty_node_id: PublicKey, msg: msgs::PeerStorage) -> Result<(), MsgHandleErrInternal> {
 		let per_peer_state = self.per_peer_state.read().unwrap();
-		let peer_state_mutex = per_peer_state.get(&counterparty_node_id)
-			.ok_or_else(|| {
-				debug_assert!(false);
-				MsgHandleErrInternal::send_err_msg_no_close(format!("Can't find a peer matching the passed counterparty node_id {counterparty_node_id}"), ChannelId([0; 32]))
-			})?;
+		let peer_state_mutex = per_peer_state.get(&counterparty_node_id).ok_or_else(|| {
+			MsgHandleErrInternal::unreachable_no_such_peer(&counterparty_node_id, ChannelId([0; 32]))
+		})?;
 
 		let mut peer_state_lock = peer_state_mutex.lock().unwrap();
 		let peer_state = &mut *peer_state_lock;
@@ -11149,11 +12341,9 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 	fn internal_funding_signed(&self, counterparty_node_id: &PublicKey, msg: &msgs::FundingSigned) -> Result<(), MsgHandleErrInternal> {
 		let best_block = *self.best_block.read().unwrap();
 		let per_peer_state = self.per_peer_state.read().unwrap();
-		let peer_state_mutex = per_peer_state.get(counterparty_node_id)
-			.ok_or_else(|| {
-				debug_assert!(false);
-				MsgHandleErrInternal::send_err_msg_no_close(format!("Can't find a peer matching the passed counterparty node_id {counterparty_node_id}"), msg.channel_id)
-			})?;
+		let peer_state_mutex = per_peer_state.get(counterparty_node_id).ok_or_else(|| {
+			MsgHandleErrInternal::unreachable_no_such_peer(counterparty_node_id, msg.channel_id)
+		})?;
 
 		let mut peer_state_lock = peer_state_mutex.lock().unwrap();
 		let peer_state = &mut *peer_state_lock;
@@ -11187,7 +12377,7 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 						) {
 							mem::drop(peer_state_lock);
 							mem::drop(per_peer_state);
-							self.handle_post_monitor_update_chan_resume(data);
+							let _ = self.handle_post_monitor_update_chan_resume(data);
 						}
 						Ok(())
 					},
@@ -11198,21 +12388,41 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 		}
 	}
 
+	fn handle_interactive_tx_msg_err(
+		&self, err: InteractiveTxMsgError, channel_id: ChannelId, counterparty_node_id: &PublicKey,
+		user_channel_id: u128,
+	) -> MsgHandleErrInternal {
+		let (err, splice_failure) = err.into_parts();
+		if let Some((splice_funding_failed, reason)) = splice_failure {
+			let (funding_info, contribution) = splice_funding_failed.into_parts();
+			let pending_events = &mut self.pending_events.lock().unwrap();
+			if let Some(funding_info) = funding_info {
+				pending_events
+					.push_back((events::Event::DiscardFunding { channel_id, funding_info }, None));
+			}
+			pending_events.push_back((
+				events::Event::SpliceNegotiationFailed {
+					channel_id,
+					counterparty_node_id: *counterparty_node_id,
+					user_channel_id,
+					contribution: Some(contribution),
+					reason,
+				},
+				None,
+			));
+		}
+		MsgHandleErrInternal::from_chan_no_close(err, channel_id)
+	}
+
 	fn internal_tx_msg<
-		HandleTxMsgFn: Fn(
-			&mut Channel<SP>,
-		) -> Result<InteractiveTxMessageSend, (ChannelError, Option<SpliceFundingFailed>)>,
+		HandleTxMsgFn: Fn(&mut Channel<SP>) -> Result<InteractiveTxMessageSend, InteractiveTxMsgError>,
 	>(
 		&self, counterparty_node_id: &PublicKey, channel_id: ChannelId,
 		tx_msg_handler: HandleTxMsgFn,
-	) -> Result<NotifyOption, MsgHandleErrInternal> {
+	) -> Result<(), MsgHandleErrInternal> {
 		let per_peer_state = self.per_peer_state.read().unwrap();
 		let peer_state_mutex = per_peer_state.get(counterparty_node_id).ok_or_else(|| {
-			debug_assert!(false);
-			MsgHandleErrInternal::send_err_msg_no_close(
-				format!("Can't find a peer matching the passed counterparty node_id {counterparty_node_id}"),
-				channel_id,
-			)
+			MsgHandleErrInternal::unreachable_no_such_peer(counterparty_node_id, channel_id)
 		})?;
 		let mut peer_state_lock = peer_state_mutex.lock().unwrap();
 		let peer_state = &mut *peer_state_lock;
@@ -11223,37 +12433,29 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 					Ok(msg_send) => {
 						let msg_send_event = msg_send.into_msg_send_event(*counterparty_node_id);
 						peer_state.pending_msg_events.push(msg_send_event);
-						Ok(NotifyOption::SkipPersistHandleEvents)
+						Ok(())
 					},
-					Err((error, splice_funding_failed)) => {
-						if let Some(splice_funding_failed) = splice_funding_failed {
-							let pending_events = &mut self.pending_events.lock().unwrap();
-							pending_events.push_back((events::Event::SpliceFailed {
-								channel_id,
-								counterparty_node_id: *counterparty_node_id,
-								user_channel_id: channel.context().get_user_id(),
-								abandoned_funding_txo: splice_funding_failed.funding_txo,
-								channel_type: splice_funding_failed.channel_type.clone(),
-								contributed_inputs: splice_funding_failed.contributed_inputs,
-								contributed_outputs: splice_funding_failed.contributed_outputs,
-							}, None));
-						}
-						Err(MsgHandleErrInternal::from_chan_no_close(error, channel_id))
+					Err(err) => {
+						let user_channel_id = channel.context().get_user_id();
+						Err(self.handle_interactive_tx_msg_err(
+							err,
+							channel_id,
+							counterparty_node_id,
+							user_channel_id,
+						))
 					},
 				}
 			},
-			hash_map::Entry::Vacant(_) => {
-				Err(MsgHandleErrInternal::send_err_msg_no_close(format!(
-					"Got a message for a channel from the wrong node! No such channel for the passed counterparty_node_id {}",
-					counterparty_node_id), channel_id)
-				)
-			}
+			hash_map::Entry::Vacant(_) => Err(MsgHandleErrInternal::no_such_channel_for_peer(
+				counterparty_node_id,
+				channel_id,
+			)),
 		}
 	}
 
 	fn internal_tx_add_input(
 		&self, counterparty_node_id: PublicKey, msg: &msgs::TxAddInput,
-	) -> Result<NotifyOption, MsgHandleErrInternal> {
+	) -> Result<(), MsgHandleErrInternal> {
 		self.internal_tx_msg(&counterparty_node_id, msg.channel_id, |channel: &mut Channel<SP>| {
 			channel.tx_add_input(msg, &self.logger)
 		})
@@ -11261,7 +12463,7 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 
 	fn internal_tx_add_output(
 		&self, counterparty_node_id: PublicKey, msg: &msgs::TxAddOutput,
-	) -> Result<NotifyOption, MsgHandleErrInternal> {
+	) -> Result<(), MsgHandleErrInternal> {
 		self.internal_tx_msg(&counterparty_node_id, msg.channel_id, |channel: &mut Channel<SP>| {
 			channel.tx_add_output(msg, &self.logger)
 		})
@@ -11269,7 +12471,7 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 
 	fn internal_tx_remove_input(
 		&self, counterparty_node_id: PublicKey, msg: &msgs::TxRemoveInput,
-	) -> Result<NotifyOption, MsgHandleErrInternal> {
+	) -> Result<(), MsgHandleErrInternal> {
 		self.internal_tx_msg(&counterparty_node_id, msg.channel_id, |channel: &mut Channel<SP>| {
 			channel.tx_remove_input(msg, &self.logger)
 		})
@@ -11277,22 +12479,19 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 
 	fn internal_tx_remove_output(
 		&self, counterparty_node_id: PublicKey, msg: &msgs::TxRemoveOutput,
-	) -> Result<NotifyOption, MsgHandleErrInternal> {
+	) -> Result<(), MsgHandleErrInternal> {
 		self.internal_tx_msg(&counterparty_node_id, msg.channel_id, |channel: &mut Channel<SP>| {
 			channel.tx_remove_output(msg, &self.logger)
 		})
 	}
 
-	#[rustfmt::skip]
-	fn internal_tx_complete(&self, counterparty_node_id: PublicKey, msg: &msgs::TxComplete) -> Result<NotifyOption, MsgHandleErrInternal> {
+	fn internal_tx_complete(
+		&self, counterparty_node_id: PublicKey, msg: &msgs::TxComplete,
+	) -> Result<(), MsgHandleErrInternal> {
 		let per_peer_state = self.per_peer_state.read().unwrap();
-		let peer_state_mutex = per_peer_state.get(&counterparty_node_id)
-			.ok_or_else(|| {
-				debug_assert!(false);
-				MsgHandleErrInternal::send_err_msg_no_close(
-					format!("Can't find a peer matching the passed counterparty node_id {counterparty_node_id}"),
-					msg.channel_id)
-			})?;
+		let peer_state_mutex = per_peer_state.get(&counterparty_node_id).ok_or_else(|| {
+			MsgHandleErrInternal::unreachable_no_such_peer(&counterparty_node_id, msg.channel_id)
+		})?;
 		let mut peer_state_lock = peer_state_mutex.lock().unwrap();
 		let peer_state = &mut *peer_state_lock;
 		match peer_state.channel_by_id.entry(msg.channel_id) {
@@ -11300,12 +12499,12 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 				let chan = chan_entry.get_mut();
 				match chan.tx_complete(msg, &self.fee_estimator, &self.logger) {
 					Ok(tx_complete_result) => {
-						let mut persist = NotifyOption::SkipPersistNoEvents;
-
-						if let Some(interactive_tx_msg_send) = tx_complete_result.interactive_tx_msg_send {
-							let msg_send_event = interactive_tx_msg_send.into_msg_send_event(counterparty_node_id);
+						if let Some(interactive_tx_msg_send) =
+							tx_complete_result.interactive_tx_msg_send
+						{
+							let msg_send_event =
+								interactive_tx_msg_send.into_msg_send_event(counterparty_node_id);
 							peer_state.pending_msg_events.push(msg_send_event);
-							persist = NotifyOption::SkipPersistHandleEvents;
 						};
 
 						if let Some(unsigned_transaction) = tx_complete_result.event_unsigned_tx {
@@ -11318,9 +12517,9 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 								},
 								None,
 							));
-							//
 							// We have a successful signing session that we need to persist.
-							persist = NotifyOption::DoPersist;
+							self.needs_persist_flag.store(true, Ordering::Release);
+							self.event_persist_notifier.notify()
 						}
 
 						if let Some(FundingTxSigned {
@@ -11356,172 +12555,224 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 								});
 							}
 							if let Some(tx_signatures) = tx_signatures {
-								peer_state.pending_msg_events.push(MessageSendEvent::SendTxSignatures {
-									node_id: counterparty_node_id,
-									msg: tx_signatures,
-								});
+								peer_state.pending_msg_events.push(
+									MessageSendEvent::SendTxSignatures {
+										node_id: counterparty_node_id,
+										msg: tx_signatures,
+									},
+								);
 							}
 
 							// We have a successful signing session that we need to persist.
-							persist = NotifyOption::DoPersist;
+							self.needs_persist_flag.store(true, Ordering::Release);
+							self.event_persist_notifier.notify()
 						}
 
-						Ok(persist)
+						Ok(())
 					},
-					Err((error, splice_funding_failed)) => {
-						if let Some(splice_funding_failed) = splice_funding_failed {
-							let pending_events = &mut self.pending_events.lock().unwrap();
-							pending_events.push_back((events::Event::SpliceFailed {
-								channel_id: msg.channel_id,
-								counterparty_node_id,
-								user_channel_id: chan.context().get_user_id(),
-								abandoned_funding_txo: splice_funding_failed.funding_txo,
-								channel_type: splice_funding_failed.channel_type.clone(),
-								contributed_inputs: splice_funding_failed.contributed_inputs,
-								contributed_outputs: splice_funding_failed.contributed_outputs,
-							}, None));
-						}
-						Err(MsgHandleErrInternal::from_chan_no_close(error, msg.channel_id))
+					Err(err) => {
+						let user_channel_id = chan.context().get_user_id();
+						Err(self.handle_interactive_tx_msg_err(
+							err,
+							msg.channel_id,
+							&counterparty_node_id,
+							user_channel_id,
+						))
 					},
 				}
 			},
-			hash_map::Entry::Vacant(_) => {
-				Err(MsgHandleErrInternal::send_err_msg_no_close(format!("Got a message for a channel from the wrong node! No such channel for the passed counterparty_node_id {}", counterparty_node_id), msg.channel_id))
-			}
+			hash_map::Entry::Vacant(_) => Err(MsgHandleErrInternal::no_such_channel_for_peer(
+				&counterparty_node_id,
+				msg.channel_id,
+			)),
 		}
 	}
 
-	#[rustfmt::skip]
-	fn internal_tx_signatures(&self, counterparty_node_id: &PublicKey, msg: &msgs::TxSignatures)
-	-> Result<(), MsgHandleErrInternal> {
-		let per_peer_state = self.per_peer_state.read().unwrap();
-		let peer_state_mutex = per_peer_state.get(counterparty_node_id)
-			.ok_or_else(|| {
-				debug_assert!(false);
-				MsgHandleErrInternal::send_err_msg_no_close(
-					format!("Can't find a peer matching the passed counterparty node_id {counterparty_node_id}"),
-					msg.channel_id)
+	fn internal_tx_signatures(
+		&self, counterparty_node_id: &PublicKey, msg: &msgs::TxSignatures,
+	) -> Result<(), MsgHandleErrInternal> {
+		let (result, holding_cell_res) = {
+			let per_peer_state = self.per_peer_state.read().unwrap();
+			let peer_state_mutex = per_peer_state.get(counterparty_node_id).ok_or_else(|| {
+				MsgHandleErrInternal::unreachable_no_such_peer(counterparty_node_id, msg.channel_id)
 			})?;
-		let mut peer_state_lock = peer_state_mutex.lock().unwrap();
-		let peer_state = &mut *peer_state_lock;
-		match peer_state.channel_by_id.entry(msg.channel_id) {
-			hash_map::Entry::Occupied(mut chan_entry) => {
-				match chan_entry.get_mut().as_funded_mut() {
-					Some(chan) => {
-						let best_block_height = self.best_block.read().unwrap().height;
-						let FundingTxSigned {
-							commitment_signed,
-							counterparty_initial_commitment_signed_result,
-							tx_signatures,
-							funding_tx,
-							splice_negotiated,
-							splice_locked,
-						} = try_channel_entry!(
-							self,
-							peer_state,
-							chan.tx_signatures(msg, best_block_height, &self.logger),
-							chan_entry
-						);
+			let mut peer_state_lock = peer_state_mutex.lock().unwrap();
+			let peer_state = &mut *peer_state_lock;
+			match peer_state.channel_by_id.entry(msg.channel_id) {
+				hash_map::Entry::Occupied(mut chan_entry) => {
+					match chan_entry.get_mut().as_funded_mut() {
+						Some(chan) => {
+							let best_block_height = self.best_block.read().unwrap().height;
+							let FundingTxSigned {
+								commitment_signed,
+								counterparty_initial_commitment_signed_result,
+								tx_signatures,
+								funding_tx,
+								splice_negotiated,
+								splice_locked,
+							} = try_channel_entry!(
+								self,
+								peer_state,
+								chan.tx_signatures(msg, best_block_height, &self.logger),
+								chan_entry
+							);
 
-						// We should never be sending a `commitment_signed` in response to their
-						// `tx_signatures`.
-						debug_assert!(commitment_signed.is_none());
-						debug_assert!(counterparty_initial_commitment_signed_result.is_none());
+							// We should never be sending a `commitment_signed` in response to their
+							// `tx_signatures`.
+							debug_assert!(commitment_signed.is_none());
+							debug_assert!(counterparty_initial_commitment_signed_result.is_none());
 
-						if let Some(tx_signatures) = tx_signatures {
-							peer_state.pending_msg_events.push(MessageSendEvent::SendTxSignatures {
-								node_id: *counterparty_node_id,
-								msg: tx_signatures,
-							});
-						}
-						if let Some(splice_locked) = splice_locked {
-							peer_state.pending_msg_events.push(MessageSendEvent::SendSpliceLocked {
-								node_id: *counterparty_node_id,
-								msg: splice_locked,
-							});
-						}
-						if let Some((ref funding_tx, ref tx_type)) = funding_tx {
-							self.broadcast_interactive_funding(chan, funding_tx, Some(tx_type.clone()), &self.logger);
-						}
-						if let Some(splice_negotiated) = splice_negotiated {
-							self.pending_events.lock().unwrap().push_back((
-								events::Event::SplicePending {
+							if let Some(tx_signatures) = tx_signatures {
+								peer_state.pending_msg_events.push(
+									MessageSendEvent::SendTxSignatures {
+										node_id: *counterparty_node_id,
+										msg: tx_signatures,
+									},
+								);
+							}
+							if let Some(splice_locked) = splice_locked {
+								peer_state.pending_msg_events.push(
+									MessageSendEvent::SendSpliceLocked {
+										node_id: *counterparty_node_id,
+										msg: splice_locked,
+									},
+								);
+							}
+							if let Some((ref funding_tx, ref tx_type)) = funding_tx {
+								self.broadcast_interactive_funding(
+									chan,
+									funding_tx,
+									Some(tx_type.clone()),
+									&self.logger,
+								);
+							}
+							// We consider a splice negotiated when we exchange `tx_signatures`,
+							// which also terminates quiescence.
+							let needs_holding_cell_release = splice_negotiated.is_some();
+							if let Some(splice_negotiated) = splice_negotiated {
+								if splice_negotiated.has_local_contribution {
+									self.pending_events.lock().unwrap().push_back((
+										events::Event::SpliceNegotiated {
+											channel_id: msg.channel_id,
+											counterparty_node_id: *counterparty_node_id,
+											user_channel_id: chan.context.get_user_id(),
+											new_funding_txo: splice_negotiated.funding_txo,
+											channel_type: splice_negotiated.channel_type,
+											new_funding_redeem_script: splice_negotiated
+												.funding_redeem_script,
+										},
+										None,
+									));
+								}
+							}
+							let holding_cell_res = if needs_holding_cell_release {
+								self.check_free_peer_holding_cells(peer_state)
+							} else {
+								Vec::new()
+							};
+							(Ok(()), holding_cell_res)
+						},
+						None => {
+							let msg = "Got an unexpected tx_signatures message";
+							let reason = ClosureReason::ProcessingError { err: msg.to_owned() };
+							let err = ChannelError::Close((msg.to_owned(), reason));
+							try_channel_entry!(self, peer_state, Err(err), chan_entry)
+						},
+					}
+				},
+				hash_map::Entry::Vacant(_) => (
+					Err(MsgHandleErrInternal::no_such_channel_for_peer(
+						counterparty_node_id,
+						msg.channel_id,
+					)),
+					Vec::new(),
+				),
+			}
+		};
+
+		self.handle_holding_cell_free_result(holding_cell_res);
+		result
+	}
+
+	fn internal_tx_abort(
+		&self, counterparty_node_id: &PublicKey, msg: &msgs::TxAbort,
+	) -> Result<NotifyOption, MsgHandleErrInternal> {
+		let (result, holding_cell_res) = {
+			let per_peer_state = self.per_peer_state.read().unwrap();
+			let peer_state_mutex = per_peer_state.get(counterparty_node_id).ok_or_else(|| {
+				MsgHandleErrInternal::unreachable_no_such_peer(counterparty_node_id, msg.channel_id)
+			})?;
+			let mut peer_state_lock = peer_state_mutex.lock().unwrap();
+			let peer_state = &mut *peer_state_lock;
+			match peer_state.channel_by_id.entry(msg.channel_id) {
+				hash_map::Entry::Occupied(mut chan_entry) => {
+					let res = chan_entry.get_mut().tx_abort(msg, &self.logger);
+					let (tx_abort, splice_failed) =
+						try_channel_entry!(self, peer_state, res, chan_entry);
+
+					let persist = if tx_abort.is_some() || splice_failed.is_some() {
+						NotifyOption::DoPersist
+					} else {
+						NotifyOption::SkipPersistNoEvents
+					};
+
+					// Release any HTLCs held during quiescence now that we're
+					// exiting via tx_abort.
+					let needs_holding_cell_release = tx_abort.is_some();
+					if let Some(tx_abort_msg) = tx_abort {
+						peer_state.pending_msg_events.push(MessageSendEvent::SendTxAbort {
+							node_id: *counterparty_node_id,
+							msg: tx_abort_msg,
+						});
+					}
+
+					if let Some(splice_funding_failed) = splice_failed {
+						let (funding_info, contribution) = splice_funding_failed.into_parts();
+						let pending_events = &mut self.pending_events.lock().unwrap();
+						if let Some(funding_info) = funding_info {
+							pending_events.push_back((
+								events::Event::DiscardFunding {
 									channel_id: msg.channel_id,
-									counterparty_node_id: *counterparty_node_id,
-									user_channel_id: chan.context.get_user_id(),
-									new_funding_txo: splice_negotiated.funding_txo,
-									channel_type: splice_negotiated.channel_type,
-									new_funding_redeem_script: splice_negotiated.funding_redeem_script,
+									funding_info,
 								},
 								None,
 							));
 						}
-					},
-					None => {
-						let msg = "Got an unexpected tx_signatures message";
-						let reason = ClosureReason::ProcessingError { err: msg.to_owned() };
-						let err = ChannelError::Close((msg.to_owned(), reason));
-						try_channel_entry!(self, peer_state, Err(err), chan_entry)
-					},
-				}
-				Ok(())
-			},
-			hash_map::Entry::Vacant(_) => {
-				Err(MsgHandleErrInternal::send_err_msg_no_close(format!("Got a message for a channel from the wrong node! No such channel for the passed counterparty_node_id {}", counterparty_node_id), msg.channel_id))
+						pending_events.push_back((
+							events::Event::SpliceNegotiationFailed {
+								channel_id: msg.channel_id,
+								counterparty_node_id: *counterparty_node_id,
+								user_channel_id: chan_entry.get().context().get_user_id(),
+								contribution: Some(contribution),
+								reason: events::NegotiationFailureReason::CounterpartyAborted {
+									msg: UntrustedString(
+										String::from_utf8_lossy(&msg.data).to_string(),
+									),
+								},
+							},
+							None,
+						));
+					}
+
+					let holding_cell_res = if needs_holding_cell_release {
+						self.check_free_peer_holding_cells(peer_state)
+					} else {
+						Vec::new()
+					};
+					(Ok(persist), holding_cell_res)
+				},
+				hash_map::Entry::Vacant(_) => (
+					Err(MsgHandleErrInternal::no_such_channel_for_peer(
+						counterparty_node_id,
+						msg.channel_id,
+					)),
+					Vec::new(),
+				),
 			}
-		}
-	}
+		};
 
-	#[rustfmt::skip]
-	fn internal_tx_abort(&self, counterparty_node_id: &PublicKey, msg: &msgs::TxAbort)
-	-> Result<NotifyOption, MsgHandleErrInternal> {
-		let per_peer_state = self.per_peer_state.read().unwrap();
-		let peer_state_mutex = per_peer_state.get(counterparty_node_id)
-			.ok_or_else(|| {
-				debug_assert!(false);
-				MsgHandleErrInternal::send_err_msg_no_close(
-					format!("Can't find a peer matching the passed counterparty node_id {counterparty_node_id}"),
-					msg.channel_id)
-			})?;
-		let mut peer_state_lock = peer_state_mutex.lock().unwrap();
-		let peer_state = &mut *peer_state_lock;
-		match peer_state.channel_by_id.entry(msg.channel_id) {
-			hash_map::Entry::Occupied(mut chan_entry) => {
-				let res = chan_entry.get_mut().tx_abort(msg, &self.logger);
-				let (tx_abort, splice_failed) = try_channel_entry!(self, peer_state, res, chan_entry);
-
-				let persist = if tx_abort.is_some() || splice_failed.is_some() {
-					NotifyOption::DoPersist
-				} else {
-					NotifyOption::SkipPersistNoEvents
-				};
-
-				if let Some(tx_abort_msg) = tx_abort {
-					peer_state.pending_msg_events.push(MessageSendEvent::SendTxAbort {
-						node_id: *counterparty_node_id,
-						msg: tx_abort_msg,
-					});
-				}
-
-				if let Some(splice_funding_failed) = splice_failed {
-					let pending_events = &mut self.pending_events.lock().unwrap();
-					pending_events.push_back((events::Event::SpliceFailed {
-						channel_id: msg.channel_id,
-						counterparty_node_id: *counterparty_node_id,
-						user_channel_id: chan_entry.get().context().get_user_id(),
-						abandoned_funding_txo: splice_funding_failed.funding_txo,
-						channel_type: splice_funding_failed.channel_type,
-						contributed_inputs: splice_funding_failed.contributed_inputs,
-						contributed_outputs: splice_funding_failed.contributed_outputs,
-					}, None));
-				}
-
-				Ok(persist)
-			},
-			hash_map::Entry::Vacant(_) => {
-				Err(MsgHandleErrInternal::send_err_msg_no_close(format!("Got a message for a channel from the wrong node! No such channel for the passed counterparty_node_id {}", counterparty_node_id), msg.channel_id))
-			}
-		}
+		self.handle_holding_cell_free_result(holding_cell_res);
+		result
 	}
 
 	#[rustfmt::skip]
@@ -11529,53 +12780,21 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 		// Note that the ChannelManager is NOT re-persisted on disk after this (unless we error
 		// closing a channel), so any changes are likely to be lost on restart!
 		let per_peer_state = self.per_peer_state.read().unwrap();
-		let peer_state_mutex = per_peer_state.get(counterparty_node_id)
-			.ok_or_else(|| {
-				debug_assert!(false);
-				MsgHandleErrInternal::send_err_msg_no_close(format!("Can't find a peer matching the passed counterparty node_id {counterparty_node_id}"), msg.channel_id)
-			})?;
+		let peer_state_mutex = per_peer_state.get(counterparty_node_id).ok_or_else(|| {
+			MsgHandleErrInternal::unreachable_no_such_peer(counterparty_node_id, msg.channel_id)
+		})?;
 		let mut peer_state_lock = peer_state_mutex.lock().unwrap();
 		let peer_state = &mut *peer_state_lock;
 		match peer_state.channel_by_id.entry(msg.channel_id) {
 			hash_map::Entry::Occupied(mut chan_entry) => {
 				if let Some(chan) = chan_entry.get_mut().as_funded_mut() {
-					let logger = WithChannelContext::from(&self.logger, &chan.context, None);
-					let res = chan.channel_ready(
-						&msg,
-						&self.node_signer,
-						self.chain_hash,
-						&self.config.read().unwrap(),
-						&self.best_block.read().unwrap(),
-						&&logger
+					let res = self.internal_channel_ready_with_funded_channel(
+						counterparty_node_id,
+						msg,
+						chan,
+						&mut peer_state.pending_msg_events,
 					);
-					let announcement_sigs_opt =
-						try_channel_entry!(self, peer_state, res, chan_entry);
-					if let Some(announcement_sigs) = announcement_sigs_opt {
-						log_trace!(logger, "Sending announcement_signatures");
-						peer_state.pending_msg_events.push(MessageSendEvent::SendAnnouncementSignatures {
-							node_id: counterparty_node_id.clone(),
-							msg: announcement_sigs,
-						});
-					} else if chan.context.is_usable() {
-						// If we're sending an announcement_signatures, we'll send the (public)
-						// channel_update after sending a channel_announcement when we receive our
-						// counterparty's announcement_signatures. Thus, we only bother to send a
-						// channel_update here if the channel is not public, i.e. we're not sending an
-						// announcement_signatures.
-						log_trace!(logger, "Sending private initial channel_update for our counterparty");
-						if let Ok((msg, _, _)) = self.get_channel_update_for_unicast(chan) {
-							peer_state.pending_msg_events.push(MessageSendEvent::SendChannelUpdate {
-								node_id: counterparty_node_id.clone(),
-								msg,
-							});
-						}
-					}
-
-					{
-						let mut pending_events = self.pending_events.lock().unwrap();
-						emit_initial_channel_ready_event!(pending_events, chan);
-					}
-
+					try_channel_entry!(self, peer_state, res, chan_entry);
 					Ok(())
 				} else {
 					try_channel_entry!(self, peer_state, Err(ChannelError::close(
@@ -11583,9 +12802,52 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 				}
 			},
 			hash_map::Entry::Vacant(_) => {
-				Err(MsgHandleErrInternal::send_err_msg_no_close(format!("Got a message for a channel from the wrong node! No such channel for the passed counterparty_node_id {}", counterparty_node_id), msg.channel_id))
+				Err(MsgHandleErrInternal::no_such_channel_for_peer(counterparty_node_id, msg.channel_id))
 			}
 		}
+	}
+
+	#[rustfmt::skip]
+	fn internal_channel_ready_with_funded_channel(
+		&self, counterparty_node_id: &PublicKey, msg: &msgs::ChannelReady,
+		chan: &mut FundedChannel<SP>, pending_msg_events: &mut Vec<MessageSendEvent>,
+	) -> Result<(), ChannelError> {
+		let logger = WithChannelContext::from(&self.logger, &chan.context, None);
+		let announcement_sigs_opt = chan.channel_ready(
+			&msg,
+			&self.node_signer,
+			self.chain_hash,
+			&self.config.read().unwrap(),
+			&self.best_block.read().unwrap(),
+			&&logger
+		)?;
+		if let Some(announcement_sigs) = announcement_sigs_opt {
+			log_trace!(logger, "Sending announcement_signatures");
+			pending_msg_events.push(MessageSendEvent::SendAnnouncementSignatures {
+				node_id: counterparty_node_id.clone(),
+				msg: announcement_sigs,
+			});
+		} else if chan.context.is_usable() {
+			// If we're sending an announcement_signatures, we'll send the (public)
+			// channel_update after sending a channel_announcement when we receive our
+			// counterparty's announcement_signatures. Thus, we only bother to send a
+			// channel_update here if the channel is not public, i.e. we're not sending an
+			// announcement_signatures.
+			log_trace!(logger, "Sending private initial channel_update for our counterparty");
+			if let Ok((msg, _, _)) = self.get_channel_update_for_unicast(chan) {
+				pending_msg_events.push(MessageSendEvent::SendChannelUpdate {
+					node_id: counterparty_node_id.clone(),
+					msg,
+				});
+			}
+		}
+
+		{
+			let mut pending_events = self.pending_events.lock().unwrap();
+			emit_initial_channel_ready_event!(pending_events, chan);
+		}
+
+		Ok(())
 	}
 
 	fn internal_shutdown(
@@ -11595,14 +12857,7 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 		{
 			let per_peer_state = self.per_peer_state.read().unwrap();
 			let peer_state_mutex = per_peer_state.get(counterparty_node_id).ok_or_else(|| {
-				debug_assert!(false);
-				MsgHandleErrInternal::send_err_msg_no_close(
-					format!(
-						"Can't find a peer matching the passed counterparty node_id {}",
-						counterparty_node_id
-					),
-					msg.channel_id,
-				)
+				MsgHandleErrInternal::unreachable_no_such_peer(counterparty_node_id, msg.channel_id)
 			})?;
 			let mut peer_state_lock = peer_state_mutex.lock().unwrap();
 			let peer_state = &mut *peer_state_lock;
@@ -11626,18 +12881,39 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 						}
 
 						let funding_txo_opt = chan.funding.get_funding_txo();
-						let (shutdown, monitor_update_opt, htlcs) = try_channel_entry!(
-							self,
-							peer_state,
-							chan.shutdown(
-								&self.logger,
-								&self.signer_provider,
-								&peer_state.latest_features,
-								&msg
-							),
-							chan_entry
+						let res = chan.shutdown(
+							&self.logger,
+							&self.signer_provider,
+							&peer_state.latest_features,
+							&msg,
 						);
+						let (shutdown, monitor_update_opt, htlcs, splice_funding_failed) =
+							try_channel_entry!(self, peer_state, res, chan_entry);
 						dropped_htlcs = htlcs;
+
+						if let Some(splice_funding_failed) = splice_funding_failed {
+							let (funding_info, contribution) = splice_funding_failed.into_parts();
+							let mut pending_events = self.pending_events.lock().unwrap();
+							if let Some(funding_info) = funding_info {
+								pending_events.push_back((
+									events::Event::DiscardFunding {
+										channel_id: msg.channel_id,
+										funding_info,
+									},
+									None,
+								));
+							}
+							pending_events.push_back((
+								events::Event::SpliceNegotiationFailed {
+									channel_id: msg.channel_id,
+									counterparty_node_id: *counterparty_node_id,
+									user_channel_id: chan.context().get_user_id(),
+									contribution: Some(contribution),
+									reason: events::NegotiationFailureReason::ChannelClosing,
+								},
+								None,
+							));
+						}
 
 						if let Some(msg) = shutdown {
 							// We can send the `shutdown` message before updating the `ChannelMonitor`
@@ -11661,7 +12937,7 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 							) {
 								mem::drop(peer_state_lock);
 								mem::drop(per_peer_state);
-								self.handle_post_monitor_update_chan_resume(data);
+								let _ = self.handle_post_monitor_update_chan_resume(data);
 							}
 						}
 					},
@@ -11681,17 +12957,17 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 					},
 				}
 			} else {
-				return Err(MsgHandleErrInternal::send_err_msg_no_close(format!("Got a message for a channel from the wrong node! No such channel for the passed counterparty_node_id {}", counterparty_node_id), msg.channel_id));
+				return Err(MsgHandleErrInternal::no_such_channel_for_peer(
+					counterparty_node_id,
+					msg.channel_id,
+				));
 			}
 		}
 		for htlc_source in dropped_htlcs.drain(..) {
-			let receiver = HTLCHandlingFailureType::Forward {
-				node_id: Some(counterparty_node_id.clone()),
-				channel_id: msg.channel_id,
-			};
-			let reason = HTLCFailReason::from_failure_code(LocalHTLCFailureReason::ChannelClosed);
 			let (source, hash) = htlc_source;
-			self.fail_htlc_backwards_internal(&source, &hash, &reason, receiver, None);
+			let failure_type = source.failure_type(*counterparty_node_id, msg.channel_id);
+			let reason = HTLCFailReason::from_failure_code(LocalHTLCFailureReason::ChannelClosed);
+			self.fail_htlc_backwards_internal(&source, &hash, &reason, failure_type, None);
 		}
 
 		Ok(())
@@ -11702,14 +12978,7 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 	) -> Result<(), MsgHandleErrInternal> {
 		let per_peer_state = self.per_peer_state.read().unwrap();
 		let peer_state_mutex = per_peer_state.get(counterparty_node_id).ok_or_else(|| {
-			debug_assert!(false);
-			MsgHandleErrInternal::send_err_msg_no_close(
-				format!(
-					"Can't find a peer matching the passed counterparty node_id {}",
-					counterparty_node_id
-				),
-				msg.channel_id,
-			)
+			MsgHandleErrInternal::unreachable_no_such_peer(counterparty_node_id, msg.channel_id)
 		})?;
 		let logger;
 		let tx_err: Option<(_, Result<Infallible, _>)> = {
@@ -11724,10 +12993,12 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 							try_channel_entry!(self, peer_state, res, chan_entry);
 						debug_assert_eq!(tx_shutdown_result.is_some(), chan.is_shutdown());
 						if let Some(msg) = closing_signed {
-							peer_state.pending_msg_events.push(MessageSendEvent::SendClosingSigned {
-								node_id: counterparty_node_id.clone(),
-								msg,
-							});
+							peer_state.pending_msg_events.push(
+								MessageSendEvent::SendClosingSigned {
+									node_id: counterparty_node_id.clone(),
+									msg,
+								},
+							);
 						}
 						if let Some((tx, close_res)) = tx_shutdown_result {
 							// We're done with this channel, we've got a signed closing transaction and
@@ -11735,18 +13006,34 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 							// also implies there are no pending HTLCs left on the channel, so we can
 							// fully delete it from tracking (the channel monitor is still around to
 							// watch for old state broadcasts)!
-							let err = self.locked_handle_funded_coop_close(&mut peer_state.closed_channel_monitor_update_ids, &mut peer_state.in_flight_monitor_updates, close_res, chan);
+							let err = self.locked_handle_funded_coop_close(
+								&mut peer_state.closed_channel_monitor_update_ids,
+								&mut peer_state.in_flight_monitor_updates,
+								close_res,
+								chan,
+							);
 							chan_entry.remove();
 							Some((tx, Err(err)))
 						} else {
 							None
 						}
 					} else {
-						return try_channel_entry!(self, peer_state, Err(ChannelError::close(
-							"Got a closing_signed message for an unfunded channel!".into())), chan_entry);
+						return try_channel_entry!(
+							self,
+							peer_state,
+							Err(ChannelError::close(
+								"Got a closing_signed message for an unfunded channel!".into()
+							)),
+							chan_entry
+						);
 					}
 				},
-				hash_map::Entry::Vacant(_) => return Err(MsgHandleErrInternal::send_err_msg_no_close(format!("Got a message for a channel from the wrong node! No such channel for the passed counterparty_node_id {}", counterparty_node_id), msg.channel_id))
+				hash_map::Entry::Vacant(_) => {
+					return Err(MsgHandleErrInternal::no_such_channel_for_peer(
+						counterparty_node_id,
+						msg.channel_id,
+					))
+				},
 			}
 		};
 		mem::drop(per_peer_state);
@@ -11793,11 +13080,9 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 		// closing a channel), so any changes are likely to be lost on restart!
 
 		let per_peer_state = self.per_peer_state.read().unwrap();
-		let peer_state_mutex = per_peer_state.get(counterparty_node_id)
-			.ok_or_else(|| {
-				debug_assert!(false);
-				MsgHandleErrInternal::send_err_msg_no_close(format!("Can't find a peer matching the passed counterparty node_id {counterparty_node_id}"), msg.channel_id)
-			})?;
+		let peer_state_mutex = per_peer_state.get(counterparty_node_id).ok_or_else(|| {
+			MsgHandleErrInternal::unreachable_no_such_peer(counterparty_node_id, msg.channel_id)
+		})?;
 		let mut peer_state_lock = peer_state_mutex.lock().unwrap();
 		let peer_state = &mut *peer_state_lock;
 		match peer_state.channel_by_id.entry(msg.channel_id) {
@@ -11809,7 +13094,7 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 						"Got an update_add_htlc message for an unfunded channel!".into())), chan_entry);
 				}
 			},
-			hash_map::Entry::Vacant(_) => return Err(MsgHandleErrInternal::send_err_msg_no_close(format!("Got a message for a channel from the wrong node! No such channel for the passed counterparty_node_id {}", counterparty_node_id), msg.channel_id))
+			hash_map::Entry::Vacant(_) => return Err(MsgHandleErrInternal::no_such_channel_for_peer(counterparty_node_id, msg.channel_id))
 		}
 		Ok(())
 	}
@@ -11822,51 +13107,67 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 		let (htlc_source, forwarded_htlc_value, skimmed_fee_msat, send_timestamp) = {
 			let per_peer_state = self.per_peer_state.read().unwrap();
 			let peer_state_mutex = per_peer_state.get(counterparty_node_id).ok_or_else(|| {
-				debug_assert!(false);
-				MsgHandleErrInternal::send_err_msg_no_close(
-					format!(
-						"Can't find a peer matching the passed counterparty node_id {}",
-						counterparty_node_id
-					),
-					msg.channel_id,
-				)
+				MsgHandleErrInternal::unreachable_no_such_peer(counterparty_node_id, msg.channel_id)
 			})?;
 			let mut peer_state_lock = peer_state_mutex.lock().unwrap();
 			let peer_state = &mut *peer_state_lock;
 			match peer_state.channel_by_id.entry(msg.channel_id) {
 				hash_map::Entry::Occupied(mut chan_entry) => {
 					if let Some(chan) = chan_entry.get_mut().as_funded_mut() {
-						let res = try_channel_entry!(self, peer_state, chan.update_fulfill_htlc(&msg), chan_entry);
-						if let HTLCSource::PreviousHopData(prev_hop) = &res.0 {
-							let logger = WithChannelContext::from(&self.logger, &chan.context, None);
+						let res = try_channel_entry!(
+							self,
+							peer_state,
+							chan.update_fulfill_htlc(&msg),
+							chan_entry
+						);
+						let logger = WithChannelContext::from(&self.logger, &chan.context, None);
+						for prev_hop in res.0.previous_hop_data() {
 							log_trace!(logger,
 								"Holding the next revoke_and_ack until the preimage is durably persisted in the inbound edge's ChannelMonitor",
-								);
-							peer_state.actions_blocking_raa_monitor_updates.entry(msg.channel_id)
+							);
+							peer_state
+								.actions_blocking_raa_monitor_updates
+								.entry(msg.channel_id)
 								.or_insert_with(Vec::new)
-								.push(RAAMonitorUpdateBlockingAction::from_prev_hop_data(&prev_hop));
+								.push(RAAMonitorUpdateBlockingAction::from_prev_hop_data(prev_hop));
 						}
+
 						// Note that we do not need to push an `actions_blocking_raa_monitor_updates`
 						// entry here, even though we *do* need to block the next RAA monitor update.
 						// We do this instead in the `claim_funds_internal` by attaching a
 						// `ReleaseRAAChannelMonitorUpdate` action to the event generated when the
 						// outbound HTLC is claimed. This is guaranteed to all complete before we
 						// process the RAA as messages are processed from single peers serially.
-						funding_txo = chan.funding.get_funding_txo().expect("We won't accept a fulfill until funded");
+						funding_txo = chan
+							.funding
+							.get_funding_txo()
+							.expect("We won't accept a fulfill until funded");
 						next_user_channel_id = chan.context.get_user_id();
 						res
 					} else {
-						return try_channel_entry!(self, peer_state, Err(ChannelError::close(
-							"Got an update_fulfill_htlc message for an unfunded channel!".into())), chan_entry);
+						return try_channel_entry!(
+							self,
+							peer_state,
+							Err(ChannelError::close(
+								"Got an update_fulfill_htlc message for an unfunded channel!"
+									.into()
+							)),
+							chan_entry
+						);
 					}
 				},
-				hash_map::Entry::Vacant(_) => return Err(MsgHandleErrInternal::send_err_msg_no_close(format!("Got a message for a channel from the wrong node! No such channel for the passed counterparty_node_id {}", counterparty_node_id), msg.channel_id))
+				hash_map::Entry::Vacant(_) => {
+					return Err(MsgHandleErrInternal::no_such_channel_for_peer(
+						counterparty_node_id,
+						msg.channel_id,
+					))
+				},
 			}
 		};
 		self.claim_funds_internal(
 			htlc_source,
 			msg.payment_preimage.clone(),
-			Some(forwarded_htlc_value),
+			forwarded_htlc_value,
 			skimmed_fee_msat,
 			false,
 			*counterparty_node_id,
@@ -11885,11 +13186,9 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 		// Note that the ChannelManager is NOT re-persisted on disk after this (unless we error
 		// closing a channel), so any changes are likely to be lost on restart!
 		let per_peer_state = self.per_peer_state.read().unwrap();
-		let peer_state_mutex = per_peer_state.get(counterparty_node_id)
-			.ok_or_else(|| {
-				debug_assert!(false);
-				MsgHandleErrInternal::send_err_msg_no_close(format!("Can't find a peer matching the passed counterparty node_id {counterparty_node_id}"), msg.channel_id)
-			})?;
+		let peer_state_mutex = per_peer_state.get(counterparty_node_id).ok_or_else(|| {
+			MsgHandleErrInternal::unreachable_no_such_peer(counterparty_node_id, msg.channel_id)
+		})?;
 		let mut peer_state_lock = peer_state_mutex.lock().unwrap();
 		let peer_state = &mut *peer_state_lock;
 		match peer_state.channel_by_id.entry(msg.channel_id) {
@@ -11901,7 +13200,7 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 						"Got an update_fail_htlc message for an unfunded channel!".into())), chan_entry);
 				}
 			},
-			hash_map::Entry::Vacant(_) => return Err(MsgHandleErrInternal::send_err_msg_no_close(format!("Got a message for a channel from the wrong node! No such channel for the passed counterparty_node_id {}", counterparty_node_id), msg.channel_id))
+			hash_map::Entry::Vacant(_) => return Err(MsgHandleErrInternal::no_such_channel_for_peer(counterparty_node_id, msg.channel_id))
 		}
 		Ok(())
 	}
@@ -11911,11 +13210,9 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 		// Note that the ChannelManager is NOT re-persisted on disk after this (unless we error
 		// closing a channel), so any changes are likely to be lost on restart!
 		let per_peer_state = self.per_peer_state.read().unwrap();
-		let peer_state_mutex = per_peer_state.get(counterparty_node_id)
-			.ok_or_else(|| {
-				debug_assert!(false);
-				MsgHandleErrInternal::send_err_msg_no_close(format!("Can't find a peer matching the passed counterparty node_id {counterparty_node_id}"), msg.channel_id)
-			})?;
+		let peer_state_mutex = per_peer_state.get(counterparty_node_id).ok_or_else(|| {
+			MsgHandleErrInternal::unreachable_no_such_peer(counterparty_node_id, msg.channel_id)
+		})?;
 		let mut peer_state_lock = peer_state_mutex.lock().unwrap();
 		let peer_state = &mut *peer_state_lock;
 		match peer_state.channel_by_id.entry(msg.channel_id) {
@@ -11932,19 +13229,18 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 				}
 				Ok(())
 			},
-			hash_map::Entry::Vacant(_) => return Err(MsgHandleErrInternal::send_err_msg_no_close(format!("Got a message for a channel from the wrong node! No such channel for the passed counterparty_node_id {}", counterparty_node_id), msg.channel_id))
+			hash_map::Entry::Vacant(_) => return Err(MsgHandleErrInternal::no_such_channel_for_peer(counterparty_node_id, msg.channel_id))
 		}
 	}
 
-	#[rustfmt::skip]
-	fn internal_commitment_signed(&self, counterparty_node_id: &PublicKey, msg: &msgs::CommitmentSigned) -> Result<(), MsgHandleErrInternal> {
+	fn internal_commitment_signed(
+		&self, counterparty_node_id: &PublicKey, msg: &msgs::CommitmentSigned,
+	) -> Result<(), MsgHandleErrInternal> {
 		let best_block = *self.best_block.read().unwrap();
 		let per_peer_state = self.per_peer_state.read().unwrap();
-		let peer_state_mutex = per_peer_state.get(counterparty_node_id)
-			.ok_or_else(|| {
-				debug_assert!(false);
-				MsgHandleErrInternal::send_err_msg_no_close(format!("Can't find a peer matching the passed counterparty node_id {counterparty_node_id}"), msg.channel_id)
-			})?;
+		let peer_state_mutex = per_peer_state.get(counterparty_node_id).ok_or_else(|| {
+			MsgHandleErrInternal::unreachable_no_such_peer(counterparty_node_id, msg.channel_id)
+		})?;
 		let mut peer_state_lock = peer_state_mutex.lock().unwrap();
 		let peer_state = &mut *peer_state_lock;
 		match peer_state.channel_by_id.entry(msg.channel_id) {
@@ -11952,13 +13248,20 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 				let chan = chan_entry.get_mut();
 				let logger = WithChannelContext::from(&self.logger, &chan.context(), None);
 				let funding_txo = chan.funding().get_funding_txo();
-				let (monitor_opt, monitor_update_opt) = try_channel_entry!(
-					self, peer_state, chan.commitment_signed(msg, best_block, &self.signer_provider, &self.fee_estimator, &&logger),
-					chan_entry);
+				let res = chan.commitment_signed(
+					msg,
+					best_block,
+					&self.signer_provider,
+					&self.fee_estimator,
+					&&logger,
+				);
+				let (monitor_opt, monitor_update_opt) =
+					try_channel_entry!(self, peer_state, res, chan_entry);
 
 				if let Some(chan) = chan.as_funded_mut() {
 					if let Some(monitor) = monitor_opt {
-						let monitor_res = self.chain_monitor.watch_channel(monitor.channel_id(), monitor);
+						let monitor_res =
+							self.chain_monitor.watch_channel(monitor.channel_id(), monitor);
 						if let Ok(persist_state) = monitor_res {
 							if let Some(data) = self.handle_initial_monitor(
 								&mut peer_state.in_flight_monitor_updates,
@@ -11970,10 +13273,11 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 							) {
 								mem::drop(peer_state_lock);
 								mem::drop(per_peer_state);
-								self.handle_post_monitor_update_chan_resume(data);
+								let _ = self.handle_post_monitor_update_chan_resume(data);
 							}
 						} else {
-							let logger = WithChannelContext::from(&self.logger, &chan.context, None);
+							let logger =
+								WithChannelContext::from(&self.logger, &chan.context, None);
 							log_error!(logger, "Persisting initial ChannelMonitor failed, implying the channel ID was duplicated");
 							let msg = "Channel ID was a duplicate";
 							let reason = ClosureReason::ProcessingError { err: msg.to_owned() };
@@ -11992,24 +13296,25 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 						) {
 							mem::drop(peer_state_lock);
 							mem::drop(per_peer_state);
-							self.handle_post_monitor_update_chan_resume(data);
+							let _ = self.handle_post_monitor_update_chan_resume(data);
 						}
 					}
 				}
 				Ok(())
 			},
-			hash_map::Entry::Vacant(_) => Err(MsgHandleErrInternal::send_err_msg_no_close(format!("Got a message for a channel from the wrong node! No such channel for the passed counterparty_node_id {}", counterparty_node_id), msg.channel_id))
+			hash_map::Entry::Vacant(_) => Err(MsgHandleErrInternal::no_such_channel_for_peer(
+				counterparty_node_id,
+				msg.channel_id,
+			)),
 		}
 	}
 
 	#[rustfmt::skip]
 	fn internal_commitment_signed_batch(&self, counterparty_node_id: &PublicKey, channel_id: ChannelId, batch: Vec<msgs::CommitmentSigned>) -> Result<(), MsgHandleErrInternal> {
 		let per_peer_state = self.per_peer_state.read().unwrap();
-		let peer_state_mutex = per_peer_state.get(counterparty_node_id)
-			.ok_or_else(|| {
-				debug_assert!(false);
-				MsgHandleErrInternal::send_err_msg_no_close(format!("Can't find a peer matching the passed counterparty node_id {counterparty_node_id}"), channel_id)
-			})?;
+		let peer_state_mutex = per_peer_state.get(counterparty_node_id).ok_or_else(|| {
+			MsgHandleErrInternal::unreachable_no_such_peer(counterparty_node_id, channel_id)
+		})?;
 		let mut peer_state_lock = peer_state_mutex.lock().unwrap();
 		let peer_state = &mut *peer_state_lock;
 		match peer_state.channel_by_id.entry(channel_id) {
@@ -12034,13 +13339,13 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 						) {
 							mem::drop(peer_state_lock);
 							mem::drop(per_peer_state);
-							self.handle_post_monitor_update_chan_resume(data);
+							let _ = self.handle_post_monitor_update_chan_resume(data);
 						}
 					}
 				}
 				Ok(())
 			},
-			hash_map::Entry::Vacant(_) => Err(MsgHandleErrInternal::send_err_msg_no_close(format!("Got a message for a channel from the wrong node! No such channel for the passed counterparty_node_id {}", counterparty_node_id), channel_id))
+			hash_map::Entry::Vacant(_) => Err(MsgHandleErrInternal::no_such_channel_for_peer(counterparty_node_id, channel_id))
 		}
 	}
 
@@ -12058,44 +13363,22 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 	}
 
 	#[inline]
-	fn forward_htlcs(&self, per_source_pending_forwards: &mut [PerSourcePendingForward]) {
-		for &mut (
-			prev_outbound_scid_alias,
-			prev_counterparty_node_id,
-			prev_funding_outpoint,
-			prev_channel_id,
-			prev_user_channel_id,
-			ref mut pending_forwards,
-		) in per_source_pending_forwards
-		{
-			if !pending_forwards.is_empty() {
-				for (forward_info, prev_htlc_id) in pending_forwards.drain(..) {
-					let scid = match forward_info.routing {
-						PendingHTLCRouting::Forward { short_channel_id, .. } => short_channel_id,
-						PendingHTLCRouting::TrampolineForward { .. }
-						| PendingHTLCRouting::Receive { .. }
-						| PendingHTLCRouting::ReceiveKeysend { .. } => 0,
-					};
+	fn forward_htlcs<I: IntoIterator<Item = PendingAddHTLCInfo>>(&self, pending_forwards: I) {
+		for htlc in pending_forwards.into_iter() {
+			let scid = match htlc.forward_info.routing {
+				PendingHTLCRouting::Forward { short_channel_id, .. } => short_channel_id,
+				PendingHTLCRouting::TrampolineForward { .. }
+				| PendingHTLCRouting::Receive { .. }
+				| PendingHTLCRouting::ReceiveKeysend { .. } => 0,
+			};
 
-					let pending_add = PendingAddHTLCInfo {
-						prev_outbound_scid_alias,
-						prev_counterparty_node_id,
-						prev_funding_outpoint,
-						prev_channel_id,
-						prev_htlc_id,
-						prev_user_channel_id,
-						forward_info,
-					};
-
-					match self.forward_htlcs.lock().unwrap().entry(scid) {
-						hash_map::Entry::Occupied(mut entry) => {
-							entry.get_mut().push(HTLCForwardInfo::AddHTLC(pending_add));
-						},
-						hash_map::Entry::Vacant(entry) => {
-							entry.insert(vec![HTLCForwardInfo::AddHTLC(pending_add)]);
-						},
-					}
-				}
+			match self.forward_htlcs.lock().unwrap().entry(scid) {
+				hash_map::Entry::Occupied(mut entry) => {
+					entry.get_mut().push(HTLCForwardInfo::AddHTLC(htlc));
+				},
+				hash_map::Entry::Vacant(entry) => {
+					entry.insert(vec![HTLCForwardInfo::AddHTLC(htlc)]);
+				},
 			}
 		}
 	}
@@ -12147,11 +13430,9 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 	fn internal_revoke_and_ack(&self, counterparty_node_id: &PublicKey, msg: &msgs::RevokeAndACK) -> Result<(), MsgHandleErrInternal> {
 		let (htlcs_to_fail, static_invoices) = {
 			let per_peer_state = self.per_peer_state.read().unwrap();
-			let mut peer_state_lock = per_peer_state.get(counterparty_node_id)
-				.ok_or_else(|| {
-					debug_assert!(false);
-					MsgHandleErrInternal::send_err_msg_no_close(format!("Can't find a peer matching the passed counterparty node_id {counterparty_node_id}"), msg.channel_id)
-				}).map(|mtx| mtx.lock().unwrap())?;
+			let mut peer_state_lock = per_peer_state.get(counterparty_node_id).ok_or_else(|| {
+				MsgHandleErrInternal::unreachable_no_such_peer(counterparty_node_id, msg.channel_id)
+			}).map(|mtx| mtx.lock().unwrap())?;
 			let peer_state = &mut *peer_state_lock;
 			match peer_state.channel_by_id.entry(msg.channel_id) {
 				hash_map::Entry::Occupied(mut chan_entry) => {
@@ -12177,7 +13458,7 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 							) {
 								mem::drop(peer_state_lock);
 								mem::drop(per_peer_state);
-								self.handle_post_monitor_update_chan_resume(data);
+								let _ = self.handle_post_monitor_update_chan_resume(data);
 							}
 						}
 						(htlcs_to_fail, static_invoices)
@@ -12186,7 +13467,7 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 							"Got a revoke_and_ack message for an unfunded channel!".into())), chan_entry);
 					}
 				},
-				hash_map::Entry::Vacant(_) => return Err(MsgHandleErrInternal::send_err_msg_no_close(format!("Got a message for a channel from the wrong node! No such channel for the passed counterparty_node_id {}", counterparty_node_id), msg.channel_id))
+				hash_map::Entry::Vacant(_) => return Err(MsgHandleErrInternal::no_such_channel_for_peer(counterparty_node_id, msg.channel_id))
 			}
 		};
 		self.fail_holding_cell_htlcs(htlcs_to_fail, msg.channel_id, counterparty_node_id);
@@ -12200,11 +13481,9 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 	#[rustfmt::skip]
 	fn internal_update_fee(&self, counterparty_node_id: &PublicKey, msg: &msgs::UpdateFee) -> Result<(), MsgHandleErrInternal> {
 		let per_peer_state = self.per_peer_state.read().unwrap();
-		let peer_state_mutex = per_peer_state.get(counterparty_node_id)
-			.ok_or_else(|| {
-				debug_assert!(false);
-				MsgHandleErrInternal::send_err_msg_no_close(format!("Can't find a peer matching the passed counterparty node_id {counterparty_node_id}"), msg.channel_id)
-			})?;
+		let peer_state_mutex = per_peer_state.get(counterparty_node_id).ok_or_else(|| {
+			MsgHandleErrInternal::unreachable_no_such_peer(counterparty_node_id, msg.channel_id)
+		})?;
 		let mut peer_state_lock = peer_state_mutex.lock().unwrap();
 		let peer_state = &mut *peer_state_lock;
 		match peer_state.channel_by_id.entry(msg.channel_id) {
@@ -12217,7 +13496,7 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 						"Got an update_fee message for an unfunded channel!".into())), chan_entry);
 				}
 			},
-			hash_map::Entry::Vacant(_) => return Err(MsgHandleErrInternal::send_err_msg_no_close(format!("Got a message for a channel from the wrong node! No such channel for the passed counterparty_node_id {}", counterparty_node_id), msg.channel_id))
+			hash_map::Entry::Vacant(_) => return Err(MsgHandleErrInternal::no_such_channel_for_peer(counterparty_node_id, msg.channel_id))
 		}
 		Ok(())
 	}
@@ -12226,11 +13505,7 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 	fn internal_stfu(&self, counterparty_node_id: &PublicKey, msg: &msgs::Stfu) -> Result<bool, MsgHandleErrInternal> {
 		let per_peer_state = self.per_peer_state.read().unwrap();
 		let peer_state_mutex = per_peer_state.get(counterparty_node_id).ok_or_else(|| {
-			debug_assert!(false);
-			MsgHandleErrInternal::send_err_msg_no_close(
-				format!("Can't find a peer matching the passed counterparty node_id {counterparty_node_id}"),
-				msg.channel_id
-			)
+			MsgHandleErrInternal::unreachable_no_such_peer(counterparty_node_id, msg.channel_id)
 		})?;
 		let mut peer_state_lock = peer_state_mutex.lock().unwrap();
 		let peer_state = &mut *peer_state_lock;
@@ -12249,6 +13524,16 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 					);
 
 					let res = chan.stfu(&msg, &&logger);
+					let (res, quiescent_error) = match res {
+						Ok(resp) => (Ok(resp), QuiescentError::DoNothing),
+						Err((chan_err, quiescent_err)) => (Err(chan_err), quiescent_err),
+					};
+					self.handle_quiescent_error(
+						chan_entry.get().context().channel_id(),
+						*counterparty_node_id,
+						chan_entry.get().context().get_user_id(),
+						quiescent_error,
+					);
 					let resp = try_channel_entry!(self, peer_state, res, chan_entry);
 					match resp {
 						None => Ok(false),
@@ -12266,6 +13551,13 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 							});
 							Ok(true)
 						},
+						Some(StfuResponse::TxInitRbf(msg)) => {
+							peer_state.pending_msg_events.push(MessageSendEvent::SendTxInitRbf {
+								node_id: *counterparty_node_id,
+								msg,
+							});
+							Ok(true)
+						},
 					}
 				} else {
 					let msg = "Peer sent `stfu` for an unfunded channel";
@@ -12275,9 +13567,7 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 					return try_channel_entry!(self, peer_state, err, chan_entry);
 				}
 			},
-			hash_map::Entry::Vacant(_) => return Err(MsgHandleErrInternal::send_err_msg_no_close(
-				format!("Got a message for a channel from the wrong node! No such channel for the passed counterparty_node_id {}", counterparty_node_id),
-				msg.channel_id
+			hash_map::Entry::Vacant(_) => return Err(MsgHandleErrInternal::no_such_channel_for_peer(counterparty_node_id, msg.channel_id
 			))
 		}
 	}
@@ -12285,11 +13575,9 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 	#[rustfmt::skip]
 	fn internal_announcement_signatures(&self, counterparty_node_id: &PublicKey, msg: &msgs::AnnouncementSignatures) -> Result<(), MsgHandleErrInternal> {
 		let per_peer_state = self.per_peer_state.read().unwrap();
-		let peer_state_mutex = per_peer_state.get(counterparty_node_id)
-			.ok_or_else(|| {
-				debug_assert!(false);
-				MsgHandleErrInternal::send_err_msg_no_close(format!("Can't find a peer matching the passed counterparty node_id {counterparty_node_id}"), msg.channel_id)
-			})?;
+		let peer_state_mutex = per_peer_state.get(counterparty_node_id).ok_or_else(|| {
+			MsgHandleErrInternal::unreachable_no_such_peer(counterparty_node_id, msg.channel_id)
+		})?;
 		let mut peer_state_lock = peer_state_mutex.lock().unwrap();
 		let peer_state = &mut *peer_state_lock;
 		match peer_state.channel_by_id.entry(msg.channel_id) {
@@ -12307,18 +13595,22 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 						msg,
 						&self.config.read().unwrap(),
 					);
-					peer_state.pending_msg_events.push(MessageSendEvent::BroadcastChannelAnnouncement {
-						msg: try_channel_entry!(self, peer_state, res, chan_entry),
-						// Note that announcement_signatures fails if the channel cannot be announced,
-						// so get_channel_update_for_broadcast will never fail by the time we get here.
-						update_msg: Some(self.get_channel_update_for_broadcast(chan).unwrap().0),
-					});
+					let announcement_msg = try_channel_entry!(self, peer_state, res, chan_entry);
+					// Note that announcement_signatures fails if the channel cannot be announced,
+					// so get_channel_update_for_broadcast will never fail by the time we get here.
+					let update_msg = self.get_channel_update_for_broadcast(chan).unwrap().0;
+					self.pending_broadcast_messages.lock().unwrap().push(
+						MessageSendEvent::BroadcastChannelAnnouncement {
+							msg: announcement_msg,
+							update_msg: Some(update_msg),
+						},
+					);
 				} else {
 					return try_channel_entry!(self, peer_state, Err(ChannelError::close(
 						"Got an announcement_signatures message for an unfunded channel!".into())), chan_entry);
 				}
 			},
-			hash_map::Entry::Vacant(_) => return Err(MsgHandleErrInternal::send_err_msg_no_close(format!("Got a message for a channel from the wrong node! No such channel for the passed counterparty_node_id {}", counterparty_node_id), msg.channel_id))
+			hash_map::Entry::Vacant(_) => return Err(MsgHandleErrInternal::no_such_channel_for_peer(counterparty_node_id, msg.channel_id))
 		}
 		Ok(())
 	}
@@ -12381,21 +13673,16 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 
 	#[rustfmt::skip]
 	fn internal_channel_reestablish(&self, counterparty_node_id: &PublicKey, msg: &msgs::ChannelReestablish) -> Result<(), MsgHandleErrInternal> {
-		let (inferred_splice_locked, need_lnd_workaround, holding_cell_res) = {
+		let (post_splice_locked_update, holding_cell_res) = {
 			let per_peer_state = self.per_peer_state.read().unwrap();
 
-			let peer_state_mutex = per_peer_state.get(counterparty_node_id)
-				.ok_or_else(|| {
-					debug_assert!(false);
-					MsgHandleErrInternal::send_err_msg_no_close(
-						format!("Can't find a peer matching the passed counterparty node_id {counterparty_node_id}"),
-						msg.channel_id
-					)
-				})?;
+			let peer_state_mutex = per_peer_state.get(counterparty_node_id).ok_or_else(|| {
+				MsgHandleErrInternal::unreachable_no_such_peer(counterparty_node_id, msg.channel_id)
+			})?;
 			let logger = WithContext::from(&self.logger, Some(*counterparty_node_id), Some(msg.channel_id), None);
 			let mut peer_state_lock = peer_state_mutex.lock().unwrap();
 			let peer_state = &mut *peer_state_lock;
-			match peer_state.channel_by_id.entry(msg.channel_id) {
+			let post_splice_locked_update = match peer_state.channel_by_id.entry(msg.channel_id) {
 				hash_map::Entry::Occupied(mut chan_entry) => {
 					if let Some(chan) = chan_entry.get_mut().as_funded_mut() {
 						// Currently, we expect all holding cell update_adds to be dropped on peer
@@ -12431,19 +13718,58 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 							}
 						}
 						let need_lnd_workaround = chan.context.workaround_lnd_bug_4006.take();
+						let inferred_splice_locked = responses.inferred_splice_locked;
+						let (tx_signatures_order, tx_signatures) = responses
+							.tx_signatures
+							.map(|(order, msg)| (order, Some(msg)))
+							.unwrap_or((TxSignaturesOrder::CommitmentFirst, None));
+						let funding_tx_signed = if tx_signatures.is_some() || responses.splice_locked.is_some() {
+							Some(FundingTxSigned {
+								tx_signatures,
+								splice_locked: responses.splice_locked,
+								..Default::default()
+							})
+						} else {
+							None
+						};
 						let (htlc_forwards, decode_update_add_htlcs) = self.handle_channel_resumption(
 							&mut peer_state.pending_msg_events, chan, responses.raa, responses.commitment_update, responses.commitment_order,
 							Vec::new(), Vec::new(), None, responses.channel_ready, responses.announcement_sigs,
-							responses.tx_signatures, responses.tx_abort, responses.channel_ready_order,
+							funding_tx_signed, responses.tx_abort, responses.channel_ready_order, tx_signatures_order,
 						);
-						debug_assert!(htlc_forwards.is_none());
+						debug_assert!(htlc_forwards.is_empty());
 						debug_assert!(decode_update_add_htlcs.is_none());
 						if let Some(upd) = channel_update {
 							peer_state.pending_msg_events.push(upd);
 						}
 
-						let holding_cell_res = self.check_free_peer_holding_cells(peer_state);
-						(responses.inferred_splice_locked, need_lnd_workaround, holding_cell_res)
+						if let Some(channel_ready_msg) = need_lnd_workaround {
+							let res = self.internal_channel_ready_with_funded_channel(
+								counterparty_node_id,
+								&channel_ready_msg,
+								chan,
+								&mut peer_state.pending_msg_events,
+							);
+							try_channel_entry!(self, peer_state, res, chan_entry);
+						}
+
+						// A reestablish may infer a missed `splice_locked`; apply it before freeing
+						// holding cells so we don't generate commitment updates against stale splice
+						// state.
+						if let Some(splice_locked) = inferred_splice_locked {
+							let result = self.internal_splice_locked_with_funded_channel(
+								counterparty_node_id,
+								&splice_locked,
+								chan,
+								&mut peer_state.in_flight_monitor_updates,
+								&mut peer_state.monitor_update_blocked_actions,
+								&mut peer_state.pending_msg_events,
+								peer_state.is_connected,
+							);
+							try_channel_entry!(self, peer_state, result, chan_entry)
+						} else {
+							None
+						}
 					} else {
 						return try_channel_entry!(self, peer_state, Err(ChannelError::close(
 							"Got a channel_reestablish message for an unfunded channel!".into())), chan_entry);
@@ -12478,105 +13804,234 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 							my_current_funding_locked: None,
 						},
 					});
-					return Err(MsgHandleErrInternal::send_err_msg_no_close(
-						format!("Got a message for a channel from the wrong node! No such channel for the passed counterparty_node_id {}",
-							counterparty_node_id), msg.channel_id)
+					return Err(MsgHandleErrInternal::no_such_channel_for_peer(counterparty_node_id, msg.channel_id)
 					)
 				}
-			}
+			};
+
+			let holding_cell_res = self.check_free_peer_holding_cells(peer_state);
+			(post_splice_locked_update, holding_cell_res)
 		};
 
+		if let Some(data) = post_splice_locked_update {
+			let _ = self.handle_post_monitor_update_chan_resume(data);
+		}
 		self.handle_holding_cell_free_result(holding_cell_res);
-
-		if let Some(channel_ready_msg) = need_lnd_workaround {
-			self.internal_channel_ready(counterparty_node_id, &channel_ready_msg)?;
-		}
-
-		if let Some(splice_locked) = inferred_splice_locked {
-			self.internal_splice_locked(counterparty_node_id, &splice_locked)?;
-		}
 
 		Ok(())
 	}
 
 	/// Handle incoming splice request, transition channel to splice-pending (unless some check fails).
-	#[rustfmt::skip]
-	fn internal_splice_init(&self, counterparty_node_id: &PublicKey, msg: &msgs::SpliceInit) -> Result<(), MsgHandleErrInternal> {
+	fn internal_splice_init(
+		&self, counterparty_node_id: &PublicKey, msg: &msgs::SpliceInit,
+	) -> Result<(), MsgHandleErrInternal> {
 		let per_peer_state = self.per_peer_state.read().unwrap();
-		let peer_state_mutex = per_peer_state.get(counterparty_node_id)
-			.ok_or_else(|| {
-				debug_assert!(false);
-				MsgHandleErrInternal::send_err_msg_no_close(format!("Can't find a peer matching the passed counterparty node_id {counterparty_node_id}"), msg.channel_id)
-			})?;
+		let peer_state_mutex = per_peer_state.get(counterparty_node_id).ok_or_else(|| {
+			MsgHandleErrInternal::unreachable_no_such_peer(counterparty_node_id, msg.channel_id)
+		})?;
 		let mut peer_state_lock = peer_state_mutex.lock().unwrap();
 		let peer_state = &mut *peer_state_lock;
 
-		// TODO(splicing): Currently not possible to contribute on the splicing-acceptor side
-		let our_funding_contribution = 0i64;
-
 		// Look for the channel
 		match peer_state.channel_by_id.entry(msg.channel_id) {
-			hash_map::Entry::Vacant(_) => return Err(MsgHandleErrInternal::send_err_msg_no_close(format!(
-					"Got a message for a channel from the wrong node! No such channel for the passed counterparty_node_id {}, channel_id {}",
-					counterparty_node_id, msg.channel_id,
-				), msg.channel_id)),
+			hash_map::Entry::Vacant(_) => {
+				return Err(MsgHandleErrInternal::no_such_channel_for_peer(
+					counterparty_node_id,
+					msg.channel_id,
+				))
+			},
 			hash_map::Entry::Occupied(mut chan_entry) => {
 				if self.config.read().unwrap().reject_inbound_splices {
 					let err = ChannelError::WarnAndDisconnect(
-						"Inbound channel splices are currently not allowed".to_owned()
+						"Inbound channel splices are currently not allowed".to_owned(),
 					);
 					return Err(MsgHandleErrInternal::from_chan_no_close(err, msg.channel_id));
 				}
 
 				if let Some(ref mut funded_channel) = chan_entry.get_mut().as_funded_mut() {
-					let init_res = funded_channel.splice_init(
-						msg, our_funding_contribution, &self.signer_provider, &self.entropy_source,
-						&self.get_our_node_id(), &self.logger
-					);
-					let splice_ack_msg = try_channel_entry!(self, peer_state, init_res, chan_entry);
-					peer_state.pending_msg_events.push(MessageSendEvent::SendSpliceAck {
-						node_id: *counterparty_node_id,
-						msg: splice_ack_msg,
-					});
-					Ok(())
+					let user_channel_id = funded_channel.context.get_user_id();
+					match funded_channel.splice_init(
+						msg,
+						&self.entropy_source,
+						&self.get_our_node_id(),
+						self.config.read().unwrap().channel_handshake_limits.min_funding_satoshis,
+						&self.logger,
+					) {
+						Ok(splice_ack_msg) => {
+							peer_state.pending_msg_events.push(MessageSendEvent::SendSpliceAck {
+								node_id: *counterparty_node_id,
+								msg: splice_ack_msg,
+							});
+							Ok(())
+						},
+						Err(err) => {
+							debug_assert!(err.splice_funding_failed.is_none());
+							Err(self.handle_interactive_tx_msg_err(
+								err,
+								msg.channel_id,
+								counterparty_node_id,
+								user_channel_id,
+							))
+						},
+					}
 				} else {
-					try_channel_entry!(self, peer_state, Err(ChannelError::close("Channel is not funded, cannot be spliced".into())), chan_entry)
+					try_channel_entry!(
+						self,
+						peer_state,
+						Err(ChannelError::close("Channel is not funded, cannot be spliced".into())),
+						chan_entry
+					)
+				}
+			},
+		}
+	}
+
+	/// Handle incoming tx_init_rbf, start a new round of interactive transaction construction.
+	fn internal_tx_init_rbf(
+		&self, counterparty_node_id: &PublicKey, msg: &msgs::TxInitRbf,
+	) -> Result<(), MsgHandleErrInternal> {
+		let per_peer_state = self.per_peer_state.read().unwrap();
+		let peer_state_mutex = per_peer_state.get(counterparty_node_id).ok_or_else(|| {
+			MsgHandleErrInternal::unreachable_no_such_peer(counterparty_node_id, msg.channel_id)
+		})?;
+		let mut peer_state_lock = peer_state_mutex.lock().unwrap();
+		let peer_state = &mut *peer_state_lock;
+
+		match peer_state.channel_by_id.entry(msg.channel_id) {
+			hash_map::Entry::Vacant(_) => {
+				return Err(MsgHandleErrInternal::no_such_channel_for_peer(
+					counterparty_node_id,
+					msg.channel_id,
+				))
+			},
+			hash_map::Entry::Occupied(mut chan_entry) => {
+				if let Some(ref mut funded_channel) = chan_entry.get_mut().as_funded_mut() {
+					let user_channel_id = funded_channel.context.get_user_id();
+					match funded_channel.tx_init_rbf(
+						msg,
+						&self.entropy_source,
+						&self.get_our_node_id(),
+						&self.fee_estimator,
+						self.config.read().unwrap().channel_handshake_limits.min_funding_satoshis,
+						&self.logger,
+					) {
+						Ok(tx_ack_rbf_msg) => {
+							peer_state.pending_msg_events.push(MessageSendEvent::SendTxAckRbf {
+								node_id: *counterparty_node_id,
+								msg: tx_ack_rbf_msg,
+							});
+							Ok(())
+						},
+						Err(err) => {
+							debug_assert!(err.splice_funding_failed.is_none());
+							Err(self.handle_interactive_tx_msg_err(
+								err,
+								msg.channel_id,
+								counterparty_node_id,
+								user_channel_id,
+							))
+						},
+					}
+				} else {
+					try_channel_entry!(
+						self,
+						peer_state,
+						Err(
+							ChannelError::close("Channel is not funded, cannot RBF splice".into(),)
+						),
+						chan_entry
+					)
 				}
 			},
 		}
 	}
 
 	/// Handle incoming splice request ack, transition channel to splice-pending (unless some check fails).
-	#[rustfmt::skip]
-	fn internal_splice_ack(&self, counterparty_node_id: &PublicKey, msg: &msgs::SpliceAck) -> Result<(), MsgHandleErrInternal> {
+	fn internal_splice_ack(
+		&self, counterparty_node_id: &PublicKey, msg: &msgs::SpliceAck,
+	) -> Result<(), MsgHandleErrInternal> {
 		let per_peer_state = self.per_peer_state.read().unwrap();
-		let peer_state_mutex = per_peer_state.get(counterparty_node_id)
-			.ok_or_else(|| {
-				debug_assert!(false);
-				MsgHandleErrInternal::send_err_msg_no_close(format!("Can't find a peer matching the passed counterparty node_id {counterparty_node_id}"), msg.channel_id)
-			})?;
+		let peer_state_mutex = per_peer_state.get(counterparty_node_id).ok_or_else(|| {
+			MsgHandleErrInternal::unreachable_no_such_peer(counterparty_node_id, msg.channel_id)
+		})?;
 		let mut peer_state_lock = peer_state_mutex.lock().unwrap();
 		let peer_state = &mut *peer_state_lock;
 
 		// Look for the channel
 		match peer_state.channel_by_id.entry(msg.channel_id) {
-			hash_map::Entry::Vacant(_) => Err(MsgHandleErrInternal::send_err_msg_no_close(format!(
-					"Got a message for a channel from the wrong node! No such channel for the passed counterparty_node_id {}",
-					counterparty_node_id
-				), msg.channel_id)),
+			hash_map::Entry::Vacant(_) => Err(MsgHandleErrInternal::no_such_channel_for_peer(
+				counterparty_node_id,
+				msg.channel_id,
+			)),
 			hash_map::Entry::Occupied(mut chan_entry) => {
 				if let Some(ref mut funded_channel) = chan_entry.get_mut().as_funded_mut() {
 					let splice_ack_res = funded_channel.splice_ack(
-						msg, &self.signer_provider, &self.entropy_source,
-						&self.get_our_node_id(), &self.logger
+						msg,
+						&self.entropy_source,
+						&self.get_our_node_id(),
+						self.config.read().unwrap().channel_handshake_limits.min_funding_satoshis,
+						&self.logger,
 					);
-					let tx_msg_opt = try_channel_entry!(self, peer_state, splice_ack_res, chan_entry);
+					let tx_msg_opt =
+						try_channel_entry!(self, peer_state, splice_ack_res, chan_entry);
 					if let Some(tx_msg) = tx_msg_opt {
-						peer_state.pending_msg_events.push(tx_msg.into_msg_send_event(counterparty_node_id.clone()));
+						peer_state
+							.pending_msg_events
+							.push(tx_msg.into_msg_send_event(counterparty_node_id.clone()));
 					}
 					Ok(())
 				} else {
-					try_channel_entry!(self, peer_state, Err(ChannelError::close("Channel is not funded, cannot be spliced".into())), chan_entry)
+					try_channel_entry!(
+						self,
+						peer_state,
+						Err(ChannelError::close("Channel is not funded, cannot be spliced".into())),
+						chan_entry
+					)
+				}
+			},
+		}
+	}
+
+	fn internal_tx_ack_rbf(
+		&self, counterparty_node_id: &PublicKey, msg: &msgs::TxAckRbf,
+	) -> Result<(), MsgHandleErrInternal> {
+		let per_peer_state = self.per_peer_state.read().unwrap();
+		let peer_state_mutex = per_peer_state.get(counterparty_node_id).ok_or_else(|| {
+			MsgHandleErrInternal::unreachable_no_such_peer(counterparty_node_id, msg.channel_id)
+		})?;
+		let mut peer_state_lock = peer_state_mutex.lock().unwrap();
+		let peer_state = &mut *peer_state_lock;
+
+		// Look for the channel
+		match peer_state.channel_by_id.entry(msg.channel_id) {
+			hash_map::Entry::Vacant(_) => Err(MsgHandleErrInternal::no_such_channel_for_peer(
+				counterparty_node_id,
+				msg.channel_id,
+			)),
+			hash_map::Entry::Occupied(mut chan_entry) => {
+				if let Some(ref mut funded_channel) = chan_entry.get_mut().as_funded_mut() {
+					let tx_ack_rbf_res = funded_channel.tx_ack_rbf(
+						msg,
+						&self.entropy_source,
+						&self.get_our_node_id(),
+						self.config.read().unwrap().channel_handshake_limits.min_funding_satoshis,
+						&self.logger,
+					);
+					let tx_msg_opt =
+						try_channel_entry!(self, peer_state, tx_ack_rbf_res, chan_entry);
+					if let Some(tx_msg) = tx_msg_opt {
+						peer_state
+							.pending_msg_events
+							.push(tx_msg.into_msg_send_event(counterparty_node_id.clone()));
+					}
+					Ok(())
+				} else {
+					try_channel_entry!(
+						self,
+						peer_state,
+						Err(ChannelError::close("Channel is not funded, cannot RBF splice".into())),
+						chan_entry
+					)
 				}
 			},
 		}
@@ -12587,96 +14042,30 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 	) -> Result<(), MsgHandleErrInternal> {
 		let per_peer_state = self.per_peer_state.read().unwrap();
 		let peer_state_mutex = per_peer_state.get(counterparty_node_id).ok_or_else(|| {
-			debug_assert!(false);
-			MsgHandleErrInternal::send_err_msg_no_close(
-				format!(
-					"Can't find a peer matching the passed counterparty node_id {}",
-					counterparty_node_id
-				),
-				msg.channel_id,
-			)
+			MsgHandleErrInternal::unreachable_no_such_peer(counterparty_node_id, msg.channel_id)
 		})?;
 		let mut peer_state_lock = peer_state_mutex.lock().unwrap();
 		let peer_state = &mut *peer_state_lock;
-
 		// Look for the channel
-		match peer_state.channel_by_id.entry(msg.channel_id) {
+		let post_update_data = match peer_state.channel_by_id.entry(msg.channel_id) {
 			hash_map::Entry::Vacant(_) => {
-				let err = format!(
-					"Got a message for a channel from the wrong node! No such channel for the passed counterparty_node_id {}",
+				return Err(MsgHandleErrInternal::no_such_channel_for_peer(
 					counterparty_node_id,
-				);
-				return Err(MsgHandleErrInternal::send_err_msg_no_close(err, msg.channel_id));
+					msg.channel_id,
+				));
 			},
 			hash_map::Entry::Occupied(mut chan_entry) => {
 				if let Some(chan) = chan_entry.get_mut().as_funded_mut() {
-					let logger = WithChannelContext::from(&self.logger, &chan.context, None);
-					let result = chan.splice_locked(
+					let result = self.internal_splice_locked_with_funded_channel(
+						counterparty_node_id,
 						msg,
-						&self.node_signer,
-						self.chain_hash,
-						&self.config.read().unwrap(),
-						self.best_block.read().unwrap().height,
-						&&logger,
+						chan,
+						&mut peer_state.in_flight_monitor_updates,
+						&mut peer_state.monitor_update_blocked_actions,
+						&mut peer_state.pending_msg_events,
+						peer_state.is_connected,
 					);
-					let splice_promotion = try_channel_entry!(self, peer_state, result, chan_entry);
-					if let Some(splice_promotion) = splice_promotion {
-						{
-							let mut short_to_chan_info = self.short_to_chan_info.write().unwrap();
-							insert_short_channel_id!(short_to_chan_info, chan);
-						}
-
-						{
-							let mut pending_events = self.pending_events.lock().unwrap();
-							pending_events.push_back((
-								events::Event::ChannelReady {
-									channel_id: chan.context.channel_id(),
-									user_channel_id: chan.context.get_user_id(),
-									counterparty_node_id: chan.context.get_counterparty_node_id(),
-									funding_txo: Some(
-										splice_promotion.funding_txo.into_bitcoin_outpoint(),
-									),
-									channel_type: chan.funding.get_channel_type().clone(),
-								},
-								None,
-							));
-							splice_promotion.discarded_funding.into_iter().for_each(
-								|funding_info| {
-									let event = Event::DiscardFunding {
-										channel_id: chan.context.channel_id(),
-										funding_info,
-									};
-									pending_events.push_back((event, None));
-								},
-							);
-						}
-
-						if let Some(announcement_sigs) = splice_promotion.announcement_sigs {
-							log_trace!(logger, "Sending announcement_signatures",);
-							peer_state.pending_msg_events.push(
-								MessageSendEvent::SendAnnouncementSignatures {
-									node_id: counterparty_node_id.clone(),
-									msg: announcement_sigs,
-								},
-							);
-						}
-
-						if let Some(monitor_update) = splice_promotion.monitor_update {
-							if let Some(data) = self.handle_new_monitor_update(
-								&mut peer_state.in_flight_monitor_updates,
-								&mut peer_state.monitor_update_blocked_actions,
-								&mut peer_state.pending_msg_events,
-								peer_state.is_connected,
-								chan,
-								splice_promotion.funding_txo,
-								monitor_update,
-							) {
-								mem::drop(peer_state_lock);
-								mem::drop(per_peer_state);
-								self.handle_post_monitor_update_chan_resume(data);
-							}
-						}
-					}
+					try_channel_entry!(self, peer_state, result, chan_entry)
 				} else {
 					return Err(MsgHandleErrInternal::send_err_msg_no_close(
 						"Channel is not funded, cannot splice".to_owned(),
@@ -12685,23 +14074,105 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 				}
 			},
 		};
+		mem::drop(peer_state_lock);
+		mem::drop(per_peer_state);
+
+		if let Some(data) = post_update_data {
+			let _ = self.handle_post_monitor_update_chan_resume(data);
+		}
 
 		Ok(())
 	}
 
-	/// Process pending events from the [`chain::Watch`], returning whether any events were processed.
-	fn process_pending_monitor_events(&self) -> bool {
+	fn internal_splice_locked_with_funded_channel(
+		&self, counterparty_node_id: &PublicKey, msg: &msgs::SpliceLocked,
+		chan: &mut FundedChannel<SP>,
+		in_flight_monitor_updates: &mut BTreeMap<ChannelId, (OutPoint, Vec<ChannelMonitorUpdate>)>,
+		monitor_update_blocked_actions: &mut BTreeMap<
+			ChannelId,
+			Vec<MonitorUpdateCompletionAction>,
+		>,
+		pending_msg_events: &mut Vec<MessageSendEvent>, is_connected: bool,
+	) -> Result<Option<PostMonitorUpdateChanResume>, ChannelError> {
+		let logger = WithChannelContext::from(&self.logger, &chan.context, None);
+		let splice_promotion = chan.splice_locked(
+			msg,
+			&self.node_signer,
+			self.chain_hash,
+			&self.config.read().unwrap(),
+			self.best_block.read().unwrap().height,
+			&&logger,
+		)?;
+		let mut post_update_data = None;
+		if let Some(splice_promotion) = splice_promotion {
+			{
+				let mut short_to_chan_info = self.short_to_chan_info.write().unwrap();
+				insert_short_channel_id!(short_to_chan_info, chan);
+			}
+
+			{
+				let mut pending_events = self.pending_events.lock().unwrap();
+				pending_events.push_back((
+					events::Event::ChannelReady {
+						channel_id: chan.context.channel_id(),
+						user_channel_id: chan.context.get_user_id(),
+						counterparty_node_id: chan.context.get_counterparty_node_id(),
+						funding_txo: Some(splice_promotion.funding_txo.into_bitcoin_outpoint()),
+						channel_type: chan.funding.get_channel_type().clone(),
+					},
+					None,
+				));
+				splice_promotion.discarded_funding.into_iter().for_each(|funding_info| {
+					let event = Event::DiscardFunding {
+						channel_id: chan.context.channel_id(),
+						funding_info,
+					};
+					pending_events.push_back((event, None));
+				});
+			}
+
+			if let Some(announcement_sigs) = splice_promotion.announcement_sigs {
+				log_trace!(logger, "Sending announcement_signatures",);
+				pending_msg_events.push(MessageSendEvent::SendAnnouncementSignatures {
+					node_id: counterparty_node_id.clone(),
+					msg: announcement_sigs,
+				});
+			}
+
+			if let Some(monitor_update) = splice_promotion.monitor_update {
+				post_update_data = self.handle_new_monitor_update(
+					in_flight_monitor_updates,
+					monitor_update_blocked_actions,
+					pending_msg_events,
+					is_connected,
+					chan,
+					splice_promotion.funding_txo,
+					monitor_update,
+				);
+			}
+		}
+
+		Ok(post_update_data)
+	}
+
+	/// Process pending events from the [`chain::Watch`], returning the appropriate
+	/// [`NotifyOption`] for persistence and event handling.
+	fn process_pending_monitor_events(&self) -> NotifyOption {
 		debug_assert!(self.total_consistency_lock.try_write().is_err()); // Caller holds read lock
 
 		let mut failed_channels: Vec<(Result<Infallible, _>, _)> = Vec::new();
 		let mut pending_monitor_events = self.chain_monitor.release_pending_monitor_events();
-		let has_pending_monitor_events = !pending_monitor_events.is_empty();
+		if pending_monitor_events.is_empty() {
+			return NotifyOption::SkipPersistNoEvents;
+		}
+		let mut needs_persist = false;
 		for (funding_outpoint, channel_id, mut monitor_events, counterparty_node_id) in
 			pending_monitor_events.drain(..)
 		{
 			for monitor_event in monitor_events.drain(..) {
 				match monitor_event {
 					MonitorEvent::HTLCEvent(htlc_update) => {
+						needs_persist = true;
 						let logger = WithContext::from(
 							&self.logger,
 							Some(counterparty_node_id),
@@ -12719,7 +14190,7 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 							self.claim_funds_internal(
 								htlc_update.source,
 								preimage,
-								htlc_update.htlc_value_satoshis.map(|v| v * 1000),
+								htlc_update.htlc_value_satoshis * 1000,
 								None,
 								true,
 								counterparty_node_id,
@@ -12732,10 +14203,8 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 						} else {
 							log_trace!(logger, "Failing HTLC from our monitor");
 							let failure_reason = LocalHTLCFailureReason::OnChainTimeout;
-							let receiver = HTLCHandlingFailureType::Forward {
-								node_id: Some(counterparty_node_id),
-								channel_id,
-							};
+							let failure_type =
+								htlc_update.source.failure_type(counterparty_node_id, channel_id);
 							let reason = HTLCFailReason::from_failure_code(failure_reason);
 							let completion_update = Some(PaymentCompleteUpdate {
 								counterparty_node_id,
@@ -12747,13 +14216,14 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 								&htlc_update.source,
 								&htlc_update.payment_hash,
 								&reason,
-								receiver,
+								failure_type,
 								completion_update,
 							);
 						}
 					},
 					MonitorEvent::HolderForceClosed(_)
 					| MonitorEvent::HolderForceClosedWithInfo { .. } => {
+						needs_persist = true;
 						let per_peer_state = self.per_peer_state.read().unwrap();
 						if let Some(peer_state_mutex) = per_peer_state.get(&counterparty_node_id) {
 							let mut peer_state_lock = peer_state_mutex.lock().unwrap();
@@ -12786,6 +14256,7 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 						}
 					},
 					MonitorEvent::CommitmentTxConfirmed(_) => {
+						needs_persist = true;
 						let per_peer_state = self.per_peer_state.read().unwrap();
 						if let Some(peer_state_mutex) = per_peer_state.get(&counterparty_node_id) {
 							let mut peer_state_lock = peer_state_mutex.lock().unwrap();
@@ -12807,7 +14278,7 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 						}
 					},
 					MonitorEvent::Completed { channel_id, monitor_update_id, .. } => {
-						self.channel_monitor_updated(
+						needs_persist |= self.channel_monitor_updated(
 							&channel_id,
 							Some(monitor_update_id),
 							&counterparty_node_id,
@@ -12821,7 +14292,11 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 			let _ = self.handle_error(err, counterparty_node_id);
 		}
 
-		has_pending_monitor_events
+		if needs_persist {
+			NotifyOption::DoPersist
+		} else {
+			NotifyOption::SkipPersistHandleEvents
+		}
 	}
 
 	fn handle_holding_cell_free_result(&self, result: FreeHoldingCellsResult) {
@@ -12831,7 +14306,7 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 		);
 		for (chan_id, cp_node_id, post_update_data, failed_htlcs) in result {
 			if let Some(data) = post_update_data {
-				self.handle_post_monitor_update_chan_resume(data);
+				let _ = self.handle_post_monitor_update_chan_resume(data);
 			}
 
 			self.fail_holding_cell_htlcs(failed_htlcs, chan_id, &cp_node_id);
@@ -12914,20 +14389,24 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 	/// [`ChannelSigner`]: crate::sign::ChannelSigner
 	pub fn signer_unblocked(&self, channel_opt: Option<(PublicKey, ChannelId)>) {
 		let _persistence_guard = PersistenceNotifierGuard::notify_on_drop(self);
+		let mut needs_holding_cell_release = false;
 
 		// Returns whether we should remove this channel as it's just been closed.
 		let unblock_chan = |chan: &mut Channel<SP>,
-		                    pending_msg_events: &mut Vec<MessageSendEvent>|
+		                    pending_msg_events: &mut Vec<MessageSendEvent>,
+		                    needs_holding_cell_release: &mut bool|
 		 -> Result<Option<ShutdownResult>, ChannelError> {
 			let channel_id = chan.context().channel_id();
 			let outbound_scid_alias = chan.context().outbound_scid_alias();
 			let logger = WithChannelContext::from(&self.logger, &chan.context(), None);
 			let node_id = chan.context().get_counterparty_node_id();
+			let best_block_height = self.best_block.read().unwrap().height;
 			let cbp = |htlc_id| {
 				self.path_for_release_held_htlc(htlc_id, outbound_scid_alias, &channel_id, &node_id)
 			};
-			let msgs = chan.signer_maybe_unblocked(self.chain_hash, &&logger, cbp)?;
-			if let Some(msgs) = msgs {
+			let msgs =
+				chan.signer_maybe_unblocked(self.chain_hash, best_block_height, &&logger, cbp)?;
+			if let Some(mut msgs) = msgs {
 				if chan.context().is_connected() {
 					if let Some(msg) = msgs.open_channel {
 						pending_msg_events.push(MessageSendEvent::SendOpenChannel { node_id, msg });
@@ -12967,7 +14446,11 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 						pending_msg_events
 							.push(MessageSendEvent::SendFundingSigned { node_id, msg });
 					}
-					if let Some(msg) = msgs.funding_commit_sig {
+					if let Some(msg) = msgs
+						.funding_tx_signed
+						.as_mut()
+						.and_then(|funding_tx_signed| funding_tx_signed.commitment_signed.take())
+					{
 						pending_msg_events.push(MessageSendEvent::UpdateHTLCs {
 							node_id,
 							channel_id,
@@ -12981,7 +14464,11 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 							},
 						});
 					}
-					if let Some(msg) = msgs.tx_signatures {
+					if let Some(msg) = msgs
+						.funding_tx_signed
+						.as_mut()
+						.and_then(|funding_tx_signed| funding_tx_signed.tx_signatures.take())
+					{
 						pending_msg_events
 							.push(MessageSendEvent::SendTxSignatures { node_id, msg });
 					}
@@ -12993,6 +14480,58 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 				if let Some(funded_chan) = chan.as_funded() {
 					if let Some(msg) = msgs.channel_ready {
 						self.send_channel_ready(pending_msg_events, funded_chan, msg);
+					}
+					debug_assert!(msgs
+						.funding_tx_signed
+						.as_ref()
+						.and_then(|funding_tx_signed| {
+							funding_tx_signed.counterparty_initial_commitment_signed_result.as_ref()
+						})
+						.is_none());
+					if let Some(msg) = msgs
+						.funding_tx_signed
+						.as_mut()
+						.and_then(|funding_tx_signed| funding_tx_signed.splice_locked.take())
+					{
+						pending_msg_events
+							.push(MessageSendEvent::SendSpliceLocked { node_id, msg });
+					}
+					if let Some((tx, tx_type)) = msgs
+						.funding_tx_signed
+						.as_mut()
+						.and_then(|funding_tx_signed| funding_tx_signed.funding_tx.take())
+					{
+						debug_assert!(matches!(
+							tx_type,
+							TransactionType::InteractiveFunding { .. }
+						));
+						log_info!(
+							logger,
+							"Broadcasting interactively funded transaction with txid {}",
+							tx.compute_txid(),
+						);
+						self.tx_broadcaster.broadcast_transactions(&[(&tx, tx_type)]);
+					}
+					if let Some(splice_negotiated) = msgs
+						.funding_tx_signed
+						.as_mut()
+						.and_then(|funding_tx_signed| funding_tx_signed.splice_negotiated.take())
+					{
+						*needs_holding_cell_release = true;
+						if splice_negotiated.has_local_contribution {
+							self.pending_events.lock().unwrap().push_back((
+								events::Event::SpliceNegotiated {
+									channel_id,
+									counterparty_node_id: node_id,
+									user_channel_id: funded_chan.context.get_user_id(),
+									new_funding_txo: splice_negotiated.funding_txo,
+									channel_type: splice_negotiated.channel_type,
+									new_funding_redeem_script: splice_negotiated
+										.funding_redeem_script,
+								},
+								None,
+							));
+						}
 					}
 					if let Some(broadcast_tx) = msgs.signed_closing_tx {
 						log_info!(logger, "Broadcasting closing tx {}", log_tx!(broadcast_tx));
@@ -13008,6 +14547,7 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 					// We don't know how to handle a channel_ready or signed_closing_tx for a
 					// non-funded channel.
 					debug_assert!(msgs.channel_ready.is_none());
+					debug_assert!(msgs.funding_tx_signed.is_none());
 					debug_assert!(msgs.signed_closing_tx.is_none());
 				}
 				Ok(msgs.shutdown_result)
@@ -13031,7 +14571,11 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 			peer_state.channel_by_id.retain(|_, chan| {
 				let shutdown_result = match channel_opt {
 					Some((_, channel_id)) if chan.context().channel_id() != channel_id => None,
-					_ => match unblock_chan(chan, &mut peer_state.pending_msg_events) {
+					_ => match unblock_chan(
+						chan,
+						&mut peer_state.pending_msg_events,
+						&mut needs_holding_cell_release,
+					) {
 						Ok(shutdown_result) => shutdown_result,
 						Err(err) => {
 							let (_, err) = self.locked_handle_force_close(
@@ -13072,6 +14616,9 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 			});
 		}
 		drop(per_peer_state);
+		if needs_holding_cell_release {
+			self.check_free_holding_cells();
+		}
 		for (err, counterparty_node_id) in shutdown_results {
 			let _ = self.handle_error(err, counterparty_node_id);
 		}
@@ -13184,24 +14731,18 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 					let logger = WithContext::from(
 						&self.logger, Some(*counterparty_node_id), Some(*channel_id), None
 					);
-					match funded_chan.try_send_stfu(&&logger) {
-						Ok(None) => {},
-						Ok(Some(stfu)) => {
-							pending_msg_events.push(MessageSendEvent::SendStfu {
-								node_id: chan.context().get_counterparty_node_id(),
-								msg: stfu,
-							});
-						},
-						Err(e) => {
-							log_debug!(logger, "Could not advance quiescence handshake: {}", e);
-						}
+					if let Some(stfu) = funded_chan.try_send_stfu(true, &&logger) {
+						pending_msg_events.push(MessageSendEvent::SendStfu {
+							node_id: chan.context().get_counterparty_node_id(),
+							msg: stfu,
+						});
 					}
 				}
 			}
 		}
 	}
 
-	#[cfg(any(test, fuzzing))]
+	#[cfg(any(test, fuzzing, feature = "_test_utils"))]
 	#[rustfmt::skip]
 	pub fn maybe_propose_quiescence(&self, counterparty_node_id: &PublicKey, channel_id: &ChannelId) -> Result<(), APIError> {
 		let mut result = Ok(());
@@ -13211,9 +14752,7 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 			let per_peer_state = self.per_peer_state.read().unwrap();
 			let peer_state_mutex_opt = per_peer_state.get(counterparty_node_id);
 			if peer_state_mutex_opt.is_none() {
-				result = Err(APIError::ChannelUnavailable {
-					err: format!("Can't find a peer matching the passed counterparty node_id {counterparty_node_id}")
-				});
+				result = Err(APIError::no_such_peer(counterparty_node_id));
 				return notify;
 			}
 
@@ -13238,7 +14777,10 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 								});
 								notify = NotifyOption::SkipPersistHandleEvents;
 							},
-							Err(msg) => log_trace!(logger, "{}", msg),
+							Err(e) => {
+								debug_assert!(matches!(e, QuiescentError::DoNothing));
+								log_trace!(logger, "Failed to propose quiescence");
+							},
 						}
 					} else {
 						result = Err(APIError::APIMisuseError {
@@ -13247,10 +14789,10 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 					}
 				},
 				hash_map::Entry::Vacant(_) => {
-					result = Err(APIError::ChannelUnavailable {
-						err: format!("Channel with id {} not found for the passed counterparty node_id {}",
-							channel_id, counterparty_node_id),
-					});
+					result = Err(APIError::no_such_channel_for_peer(
+						channel_id,
+						counterparty_node_id,
+					));
 				},
 			}
 
@@ -13260,7 +14802,7 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 		result
 	}
 
-	#[cfg(any(test, fuzzing))]
+	#[cfg(any(test, fuzzing, feature = "_test_utils"))]
 	#[rustfmt::skip]
 	pub fn exit_quiescence(&self, counterparty_node_id: &PublicKey, channel_id: &ChannelId) -> Result<bool, APIError> {
 		let _read_guard = self.total_consistency_lock.read().unwrap();
@@ -13268,9 +14810,7 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 		let initiator = {
 			let per_peer_state = self.per_peer_state.read().unwrap();
 			let peer_state_mutex = per_peer_state.get(counterparty_node_id)
-				.ok_or_else(|| APIError::ChannelUnavailable {
-					err: format!("Can't find a peer matching the passed counterparty node_id {counterparty_node_id}")
-				})?;
+				.ok_or_else(|| APIError::no_such_peer(counterparty_node_id))?;
 			let mut peer_state = peer_state_mutex.lock().unwrap();
 			match peer_state.channel_by_id.entry(*channel_id) {
 				hash_map::Entry::Occupied(mut chan_entry) => {
@@ -13282,10 +14822,12 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 						})
 					}
 				},
-				hash_map::Entry::Vacant(_) => return Err(APIError::ChannelUnavailable {
-					err: format!("Channel with id {} not found for the passed counterparty node_id {}",
-						channel_id, counterparty_node_id),
-				}),
+				hash_map::Entry::Vacant(_) => {
+					return Err(APIError::no_such_channel_for_peer(
+						channel_id,
+						counterparty_node_id,
+					))
+				},
 			}
 		};
 		self.check_free_holding_cells();
@@ -13302,13 +14844,13 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 	) -> Result<Bolt11Invoice, SignOrCreationError<()>> {
 		let Bolt11InvoiceParameters {
 			amount_msats, description, invoice_expiry_delta_secs, min_final_cltv_expiry_delta,
-			payment_hash,
+			payment_hash, payment_metadata,
 		} = params;
 
 		let currency =
 			Network::from_chain_hash(self.chain_hash).map(Into::into).unwrap_or(Currency::Bitcoin);
 
-		#[cfg(feature = "std")]
+		#[cfg(all(feature = "std", not(fuzzing)))]
 		let duration_since_epoch = {
 			use std::time::SystemTime;
 			SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)
@@ -13318,7 +14860,7 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 		// This may be up to 2 hours in the future because of bitcoin's block time rule or about
 		// 10-30 minutes in the past if a block hasn't been found recently. This should be fine as
 		// the default invoice expiration is 2 hours, though shorter expirations may be problematic.
-		#[cfg(not(feature = "std"))]
+		#[cfg(any(not(feature = "std"), fuzzing))]
 		let duration_since_epoch =
 			Duration::from_secs(self.highest_seen_timestamp.load(Ordering::Acquire) as u64);
 
@@ -13328,22 +14870,24 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 			}
 		}
 
-		let (payment_hash, payment_secret) = match payment_hash {
+		let (payment_hash, payment_secret, payment_metadata) = match payment_hash {
 			Some(payment_hash) => {
-				let payment_secret = self
+				let (payment_secret, payment_metadata) = self
 					.create_inbound_payment_for_hash(
 						payment_hash, amount_msats,
 						invoice_expiry_delta_secs.unwrap_or(DEFAULT_EXPIRY_TIME as u32),
 						min_final_cltv_expiry_delta,
+						payment_metadata,
 					)
 					.map_err(|()| SignOrCreationError::CreationError(CreationError::InvalidAmount))?;
-				(payment_hash, payment_secret)
+				(payment_hash, payment_secret, payment_metadata)
 			},
 			None => {
 				self
 					.create_inbound_payment(
 						amount_msats, invoice_expiry_delta_secs.unwrap_or(DEFAULT_EXPIRY_TIME as u32),
 						min_final_cltv_expiry_delta,
+						payment_metadata,
 					)
 					.map_err(|()| SignOrCreationError::CreationError(CreationError::InvalidAmount))?
 			},
@@ -13382,13 +14926,54 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 			invoice = invoice.private_route(hint);
 		}
 
-		let raw_invoice = invoice.build_raw().map_err(|e| SignOrCreationError::CreationError(e))?;
+		let raw_invoice = if let Some(payment_metadata) = payment_metadata {
+			invoice.payment_metadata(payment_metadata).build_raw()
+		} else {
+			invoice.build_raw()
+		}.map_err(|e| SignOrCreationError::CreationError(e))?;
 		let signature = self.node_signer.sign_invoice(&raw_invoice, Recipient::Node);
 
 		raw_invoice
 			.sign(|_| signature)
 			.map(|invoice| Bolt11Invoice::from_signed(invoice).unwrap())
 			.map_err(|e| SignOrCreationError::SignError(e))
+	}
+}
+
+/// Constructs an HTLC forward failure for sending back to the previous hop, converting to a blinded
+/// failure where appropriate.
+///
+/// When both trampoline and phantom secrets are present, the trampoline secret takes priority
+/// for error encryption.
+fn get_htlc_forward_failure(
+	blinded_failure: &Option<BlindedFailure>, onion_error: &HTLCFailReason,
+	incoming_packet_shared_secret: &[u8; 32], trampoline_shared_secret: &Option<[u8; 32]>,
+	phantom_shared_secret: &Option<[u8; 32]>, htlc_id: u64,
+) -> HTLCForwardInfo {
+	// TODO: Correctly wrap the error packet twice if failing back a trampoline + phantom HTLC.
+	let secondary_shared_secret = trampoline_shared_secret.or(*phantom_shared_secret);
+	match blinded_failure {
+		Some(BlindedFailure::FromIntroductionNode) => {
+			let blinded_onion_error =
+				HTLCFailReason::reason(LocalHTLCFailureReason::InvalidOnionBlinding, vec![0; 32]);
+			let err_packet = blinded_onion_error.get_encrypted_failure_packet(
+				incoming_packet_shared_secret,
+				&secondary_shared_secret,
+			);
+			HTLCForwardInfo::FailHTLC { htlc_id, err_packet }
+		},
+		Some(BlindedFailure::FromBlindedNode) => HTLCForwardInfo::FailMalformedHTLC {
+			htlc_id,
+			failure_code: LocalHTLCFailureReason::InvalidOnionBlinding.failure_code(),
+			sha256_of_onion: [0; 32],
+		},
+		None => {
+			let err_packet = onion_error.get_encrypted_failure_packet(
+				incoming_packet_shared_secret,
+				&secondary_shared_secret,
+			);
+			HTLCForwardInfo::FailHTLC { htlc_id, err_packet }
+		},
 	}
 }
 
@@ -13424,6 +15009,13 @@ pub struct Bolt11InvoiceParameters {
 	/// involving another protocol where the payment hash is also involved outside the scope of
 	/// lightning.
 	pub payment_hash: Option<PaymentHash>,
+
+	/// The `payment_metadata` to include in the invoice. This is provided back to us in the payment
+	/// onion by the sender, available as [`RecipientOnionFields::payment_metadata`] via
+	/// [`Event::PaymentClaimable::onion_fields`].
+	///
+	/// The metadata itself is encrypted and HMAC'd before being stored in the BOLT 11 invoice.
+	pub payment_metadata: Option<Vec<u8>>,
 }
 
 impl Default for Bolt11InvoiceParameters {
@@ -13434,6 +15026,7 @@ impl Default for Bolt11InvoiceParameters {
 			invoice_expiry_delta_secs: None,
 			min_final_cltv_expiry_delta: None,
 			payment_hash: None,
+			payment_metadata: None,
 		}
 	}
 }
@@ -13487,6 +15080,47 @@ macro_rules! create_offer_builder { ($self: ident, $builder: ty) => {
 	) -> Result<$builder, Bolt12SemanticError> {
 		let builder = $self.flow.create_offer_builder_using_router(
 			router, &$self.entropy_source, $self.get_peers_for_blinded_path()
+		)?;
+
+		Ok(builder.into())
+	}
+
+	/// Creates an [`OfferBuilder`] such that the [`Offer`] it builds is recognized by any
+	/// [`ChannelManager`] (or [`OffersMessageFlow`]) using the same [`ExpandedKey`] (as returned
+	/// from [`NodeSigner::get_expanded_key`]). This allows any nodes participating in a BOLT 11
+	/// "phantom node" cluster to also receive BOLT 12 payments.
+	///
+	/// Note that, unlike with BOLT 11 invoices, BOLT 12 "phantom" offers do not in fact have any
+	/// "phantom node" appended to receiving paths. Instead, multiple blinded paths are simply
+	/// included which terminate at different final nodes.
+	///
+	/// `other_nodes_channels` must be set to a list of each participating node's `node_id` (from
+	/// [`NodeSigner::get_node_id`] with a [`Recipient::Node`]) and its channels.
+	///
+	/// `path_count_limit` is used to limit the number of blinded paths included in the resulting
+	/// [`Offer`]. Note that if this is less than the number of participating nodes (i.e.
+	/// `other_nodes_channels.len() + 1`) not all nodes will participate in receiving funds.
+	/// Because the parameterized [`MessageRouter`] will only get a chance to limit the number of
+	/// paths *per-node*, it is important to set this for offers that will be included in a QR
+	/// code.
+	///
+	/// See [`Self::create_offer_builder`] for more details on the blinded path construction.
+	///
+	/// [`ExpandedKey`]: inbound_payment::ExpandedKey
+	pub fn create_phantom_offer_builder(
+		&$self, other_nodes_channels: Vec<(PublicKey, Vec<ChannelDetails>)>,
+		path_count_limit: usize,
+	) -> Result<$builder, Bolt12SemanticError> {
+		let mut peers = Vec::with_capacity(other_nodes_channels.len() + 1);
+		if !other_nodes_channels.iter().any(|(node_id, _)| *node_id == $self.get_our_node_id()) {
+			peers.push(($self.get_our_node_id(), $self.get_peers_for_blinded_path()));
+		}
+		for (node_id, peer_chans) in other_nodes_channels {
+			peers.push((node_id, Self::channel_details_to_forward_nodes(peer_chans)));
+		}
+
+		let builder = $self.flow.create_phantom_offer_builder(
+			&$self.entropy_source, peers, path_count_limit
 		)?;
 
 		Ok(builder.into())
@@ -13689,6 +15323,13 @@ impl<
 	/// - the parameterized [`Router`] is unable to create a blinded reply path for the invoice
 	///   request.
 	///
+	/// In general, you should use the
+	/// [`bitcoin-payment-instructions` crate](https://docs.rs/bitcoin-payment-instructions/) to
+	/// resolve payment instructions strings (e.g. from QR codes, link opens, pasted instructions,
+	/// or typed instructions) into payment instructions and use this when the instructions resolve
+	/// to a BOLT 12 offer or [`Self::pay_for_offer_from_hrn`] when they resolve to a BOLT 12 offer
+	/// via a human-readable name.
+	///
 	/// [`InvoiceRequest`]: crate::offers::invoice_request::InvoiceRequest
 	/// [`InvoiceRequestBuilder`]: crate::offers::invoice_request::InvoiceRequestBuilder
 	/// [`Bolt12Invoice`]: crate::offers::invoice::Bolt12Invoice
@@ -13827,13 +15468,13 @@ impl<
 		let _persistence_guard = PersistenceNotifierGuard::notify_on_drop(self);
 
 		self.flow.enqueue_invoice_request(
-			invoice_request.clone(), payment_id, nonce,
+			invoice_request.clone(), payment_id,
 			self.get_peers_for_blinded_path()
 		)?;
 
 		let retryable_invoice_request = RetryableInvoiceRequest {
 			invoice_request: invoice_request.clone(),
-			nonce,
+			nonce: Some(nonce),
 			needs_retry: true,
 		};
 
@@ -13877,9 +15518,11 @@ impl<
 			refund,
 			self.list_usable_channels(),
 			|amount_msats, relative_expiry| {
-				self.create_inbound_payment(Some(amount_msats), relative_expiry, None)
+				self.create_inbound_payment(Some(amount_msats), relative_expiry, None, None)
 					.map_err(|()| Bolt12SemanticError::InvalidAmount)
+					.map(|(preimage, secret, _no_metadata)| (preimage, secret))
 			},
+			None,
 		)?;
 
 		let invoice = builder.allow_mpp().build_and_sign(secp_ctx)?;
@@ -13888,74 +15531,8 @@ impl<
 		Ok(invoice)
 	}
 
-	/// Pays for an [`Offer`] looked up using [BIP 353] Human Readable Names resolved by the DNS
-	/// resolver(s) at `dns_resolvers` which resolve names according to [bLIP 32].
-	///
-	/// Because most wallets support on-chain or other payment schemes beyond only offers, this is
-	/// deprecated in favor of the [`bitcoin-payment-instructions`] crate, which can be used to
-	/// build an [`OfferFromHrn`] and call [`Self::pay_for_offer_from_hrn`]. Thus, this method is
-	/// deprecated.
-	///
-	/// # Payment
-	///
-	/// The provided `payment_id` is used to ensure that only one invoice is paid for the request
-	/// when received. See [Avoiding Duplicate Payments] for other requirements once the payment has
-	/// been sent.
-	///
-	/// To revoke the request, use [`ChannelManager::abandon_payment`] prior to receiving the
-	/// invoice. If abandoned, or an invoice isn't received in a reasonable amount of time, the
-	/// payment will fail with an [`PaymentFailureReason::UserAbandoned`] or
-	/// [`PaymentFailureReason::InvoiceRequestExpired`], respectively.
-	///
-	/// # Privacy
-	///
-	/// For payer privacy, uses a derived payer id and uses [`MessageRouter::create_blinded_paths`]
-	/// to construct a [`BlindedMessagePath`] for the reply path.
-	///
-	/// # Errors
-	///
-	/// Errors if a duplicate `payment_id` is provided given the caveats in the aforementioned link.
-	///
-	/// [BIP 353]: https://github.com/bitcoin/bips/blob/master/bip-0353.mediawiki
-	/// [bLIP 32]: https://github.com/lightning/blips/blob/master/blip-0032.md
-	/// [`OMNameResolver::resolve_name`]: crate::onion_message::dns_resolution::OMNameResolver::resolve_name
-	/// [`OMNameResolver::handle_dnssec_proof_for_uri`]: crate::onion_message::dns_resolution::OMNameResolver::handle_dnssec_proof_for_uri
-	/// [`bitcoin-payment-instructions`]: https://docs.rs/bitcoin-payment-instructions/
-	/// [Avoiding Duplicate Payments]: #avoiding-duplicate-payments
-	/// [`BlindedMessagePath`]: crate::blinded_path::message::BlindedMessagePath
-	/// [`PaymentFailureReason::UserAbandoned`]: crate::events::PaymentFailureReason::UserAbandoned
-	/// [`PaymentFailureReason::InvoiceRequestRejected`]: crate::events::PaymentFailureReason::InvoiceRequestRejected
-	#[cfg(feature = "dnssec")]
-	#[deprecated(note = "Use bitcoin-payment-instructions and pay_for_offer_from_hrn instead")]
-	pub fn pay_for_offer_from_human_readable_name(
-		&self, name: HumanReadableName, amount_msats: u64, payment_id: PaymentId,
-		optional_params: OptionalOfferPaymentParams, dns_resolvers: Vec<Destination>,
-	) -> Result<(), ()> {
-		let (onion_message, context) =
-			self.flow.hrn_resolver.resolve_name(payment_id, name, &self.entropy_source)?;
-
-		let expiration = StaleExpiration::TimerTicks(1);
-		self.pending_outbound_payments.add_new_awaiting_offer(
-			payment_id,
-			expiration,
-			optional_params.retry_strategy,
-			optional_params.route_params_config,
-			amount_msats,
-			optional_params.payer_note,
-		)?;
-
-		self.flow
-			.enqueue_dns_onion_message(
-				onion_message,
-				context,
-				dns_resolvers,
-				self.get_peers_for_blinded_path(),
-			)
-			.map_err(|_| ())
-	}
-
-	/// Gets a payment secret and payment hash for use in an invoice given to a third party wishing
-	/// to pay us.
+	/// Gets a payment secret, payment hash, and encrypts the `payment_metadata` for use in an
+	/// invoice given to a third party wishing to pay us.
 	///
 	/// This differs from [`create_inbound_payment_for_hash`] only in that it generates the
 	/// [`PaymentHash`] and [`PaymentPreimage`] for you.
@@ -13986,8 +15563,8 @@ impl<
 	/// [`create_inbound_payment_for_hash`]: Self::create_inbound_payment_for_hash
 	pub fn create_inbound_payment(
 		&self, min_value_msat: Option<u64>, invoice_expiry_delta_secs: u32,
-		min_final_cltv_expiry_delta: Option<u16>,
-	) -> Result<(PaymentHash, PaymentSecret), ()> {
+		min_final_cltv_expiry_delta: Option<u16>, payment_metadata: Option<Vec<u8>>,
+	) -> Result<(PaymentHash, PaymentSecret, Option<Vec<u8>>), ()> {
 		inbound_payment::create(
 			&self.inbound_payment_key,
 			min_value_msat,
@@ -13995,11 +15572,12 @@ impl<
 			&self.entropy_source,
 			self.highest_seen_timestamp.load(Ordering::Acquire) as u64,
 			min_final_cltv_expiry_delta,
+			payment_metadata,
 		)
 	}
 
-	/// Gets a [`PaymentSecret`] for a given [`PaymentHash`], for which the payment preimage is
-	/// stored external to LDK.
+	/// Gets a [`PaymentSecret`] for a given [`PaymentHash`] (for which the payment preimage is
+	/// stored external to LDK) and encrypts the `payment_metadata`.
 	///
 	/// A [`PaymentClaimable`] event will only be generated if the [`PaymentSecret`] matches a
 	/// payment secret fetched via this method or [`create_inbound_payment`], and which is at least
@@ -14013,6 +15591,9 @@ impl<
 	/// received for the returned [`PaymentHash`] will be required to be at least `min_value_msat`
 	/// before a [`PaymentClaimable`] event will be generated, ensuring that we do not provide the
 	/// sender "proof-of-payment" unless they have paid the required amount.
+	///
+	/// The returned secret commits to the `payment_metadata` and thus the invoice's metadata must
+	/// match what is provided here.
 	///
 	/// `invoice_expiry_delta_secs` describes the number of seconds that the invoice is valid for
 	/// in excess of the current time. This should roughly match the expiry time set in the invoice.
@@ -14032,41 +15613,42 @@ impl<
 	/// Note that a malicious eavesdropper can intuit whether an inbound payment was created by
 	/// `create_inbound_payment` or `create_inbound_payment_for_hash` based on runtime.
 	///
-	/// # Note
-	///
-	/// If you register an inbound payment with this method, then serialize the `ChannelManager`, then
-	/// deserialize it with a node running 0.0.103 and earlier, the payment will fail to be received.
-	///
 	/// Errors if `min_value_msat` is greater than total bitcoin supply.
-	///
-	/// If `min_final_cltv_expiry_delta` is set to some value, then the payment will not be receivable
-	/// on versions of LDK prior to 0.0.114.
 	///
 	/// [`create_inbound_payment`]: Self::create_inbound_payment
 	/// [`PaymentClaimable`]: events::Event::PaymentClaimable
 	pub fn create_inbound_payment_for_hash(
 		&self, payment_hash: PaymentHash, min_value_msat: Option<u64>,
 		invoice_expiry_delta_secs: u32, min_final_cltv_expiry: Option<u16>,
-	) -> Result<PaymentSecret, ()> {
+		payment_metadata: Option<Vec<u8>>,
+	) -> Result<(PaymentSecret, Option<Vec<u8>>), ()> {
 		inbound_payment::create_from_hash(
 			&self.inbound_payment_key,
 			min_value_msat,
 			payment_hash,
 			invoice_expiry_delta_secs,
+			&self.entropy_source,
 			self.highest_seen_timestamp.load(Ordering::Acquire) as u64,
 			min_final_cltv_expiry,
+			payment_metadata,
 		)
 	}
 
-	/// Gets an LDK-generated payment preimage from a payment hash and payment secret that were
-	/// previously returned from [`create_inbound_payment`].
+	/// Gets an LDK-generated payment preimage from a payment hash and secret and decrypts the
+	/// metadata (if any) that were previously returned from [`create_inbound_payment`].
 	///
 	/// [`create_inbound_payment`]: Self::create_inbound_payment
-	pub fn get_payment_preimage(
+	pub fn get_payment_preimage_decrypt_metadata(
 		&self, payment_hash: PaymentHash, payment_secret: PaymentSecret,
+		payment_metadata: Option<&mut [u8]>,
 	) -> Result<PaymentPreimage, APIError> {
 		let expanded_key = &self.inbound_payment_key;
-		inbound_payment::get_payment_preimage(payment_hash, payment_secret, expanded_key)
+		inbound_payment::get_payment_preimage(
+			payment_hash,
+			payment_secret,
+			payment_metadata,
+			expanded_key,
+		)
 	}
 
 	/// [`BlindedMessagePath`]s for an async recipient to communicate with this node and interactively
@@ -14097,14 +15679,51 @@ impl<
 	}
 
 	pub(super) fn duration_since_epoch(&self) -> Duration {
-		#[cfg(not(feature = "std"))]
+		#[cfg(any(not(feature = "std"), fuzzing))]
 		let now = Duration::from_secs(self.highest_seen_timestamp.load(Ordering::Acquire) as u64);
-		#[cfg(feature = "std")]
+		#[cfg(all(feature = "std", not(fuzzing)))]
 		let now = std::time::SystemTime::now()
 			.duration_since(std::time::SystemTime::UNIX_EPOCH)
 			.expect("SystemTime::now() should come after SystemTime::UNIX_EPOCH");
 
 		now
+	}
+
+	/// Converts a list of channels to a list of peers which may be suitable to receive onion
+	/// messages through.
+	fn channel_details_to_forward_nodes(
+		mut channel_list: Vec<ChannelDetails>,
+	) -> Vec<MessageForwardNode> {
+		channel_list.sort_unstable_by_key(|chan| chan.counterparty.node_id);
+		let mut res = Vec::new();
+		// TODO: When MSRV reaches 1.77 use chunk_by
+		let mut start = 0;
+		while start < channel_list.len() {
+			let counterparty_node_id = channel_list[start].counterparty.node_id;
+			let end = channel_list[start..]
+				.iter()
+				.position(|chan| chan.counterparty.node_id != counterparty_node_id)
+				.map(|pos| start + pos)
+				.unwrap_or(channel_list.len());
+
+			let peer_chans = &channel_list[start..end];
+			if peer_chans.iter().any(|chan| chan.is_usable)
+				&& peer_chans.iter().any(|c| c.counterparty.features.supports_onion_messages())
+			{
+				res.push(MessageForwardNode {
+					node_id: peer_chans[0].counterparty.node_id,
+					short_channel_id: peer_chans
+						.iter()
+						.filter(|chan| chan.is_usable)
+						// Select the channel which has the highest local balance. We assume this
+						// channel is the most likely to stick around.
+						.max_by_key(|chan| chan.inbound_capacity_msat)
+						.and_then(|chan| chan.get_inbound_payment_scid()),
+				})
+			}
+			start = end;
+		}
+		res
 	}
 
 	fn get_peers_for_blinded_path(&self) -> Vec<MessageForwardNode> {
@@ -14121,7 +15740,9 @@ impl<
 					.iter()
 					.filter(|(_, channel)| channel.context().is_usable())
 					.filter_map(|(_, channel)| channel.as_funded())
-					.min_by_key(|funded_channel| funded_channel.context.channel_creation_height)
+					// Select the channel which has the highest local balance. We assume this
+					// channel is the most likely to stick around.
+					.max_by_key(|funded_channel| funded_channel.funding.get_value_to_self_msat())
 					.and_then(|funded_channel| funded_channel.get_inbound_scid()),
 			})
 			.collect::<Vec<_>>()
@@ -14234,6 +15855,22 @@ impl<
 		self.process_pending_events(&event_handler);
 		let collected_events = events.into_inner();
 
+		// When both DiscardFunding and SpliceNegotiationFailed are emitted for the same
+		// channel, DiscardFunding must come first so that inputs are unlocked before any
+		// retry. Each pair is emitted adjacently under a single lock, so checking
+		// adjacent events is sufficient.
+		for window in collected_events.windows(2) {
+			if let events::Event::SpliceNegotiationFailed { channel_id, .. } = &window[0] {
+				if let events::Event::DiscardFunding { channel_id: cid, .. } = &window[1] {
+					assert!(
+						channel_id != cid,
+						"DiscardFunding must precede SpliceNegotiationFailed for channel {}",
+						channel_id,
+					);
+				}
+			}
+		}
+
 		// To expand the coverage and make sure all events are properly serialised and deserialised,
 		// we test all generated events round-trip:
 		for event in &collected_events {
@@ -14313,10 +15950,12 @@ impl<
 				let peer_state = &mut *peer_state_lck;
 				if let Some(blocker) = completed_blocker.take() {
 					// Only do this on the first iteration of the loop.
-					if let Some(blockers) = peer_state.actions_blocking_raa_monitor_updates
-						.get_mut(&channel_id)
-					{
-						blockers.retain(|iter| iter != &blocker);
+					let entry = peer_state.actions_blocking_raa_monitor_updates.entry(channel_id);
+					if let btree_map::Entry::Occupied(mut entry) = entry {
+						entry.get_mut().retain(|iter| iter != &blocker);
+						if entry.get().is_empty() {
+							entry.remove();
+						}
 					}
 				}
 
@@ -14352,7 +15991,7 @@ impl<
 							mem::drop(per_peer_state);
 
 							if let Some(data) = post_update_data {
-								self.handle_post_monitor_update_chan_resume(data);
+								let _ = self.handle_post_monitor_update_chan_resume(data);
 							}
 
 							self.handle_holding_cell_free_result(holding_cell_res);
@@ -14507,14 +16146,19 @@ impl<
 							chan.peer_disconnected_is_resumable(&&logger);
 
 						if let Some(splice_funding_failed) = splice_funding_failed {
-							splice_failed_events.push(events::Event::SpliceFailed {
+							let (funding_info, contribution) = splice_funding_failed.into_parts();
+							if let Some(funding_info) = funding_info {
+								splice_failed_events.push(events::Event::DiscardFunding {
+									channel_id: chan.context().channel_id(),
+									funding_info,
+								});
+							}
+							splice_failed_events.push(events::Event::SpliceNegotiationFailed {
 								channel_id: chan.context().channel_id(),
 								counterparty_node_id,
 								user_channel_id: chan.context().get_user_id(),
-								abandoned_funding_txo: splice_funding_failed.funding_txo,
-								channel_type: splice_funding_failed.channel_type,
-								contributed_inputs: splice_funding_failed.contributed_inputs,
-								contributed_outputs: splice_funding_failed.contributed_outputs,
+								contribution: Some(contribution),
+								reason: events::NegotiationFailureReason::PeerDisconnected,
 							});
 						}
 
@@ -14579,11 +16223,14 @@ impl<
 							&MessageSendEvent::HandleError { .. } => false,
 							// Gossip
 							&MessageSendEvent::SendChannelAnnouncement { .. } => false,
-							&MessageSendEvent::BroadcastChannelAnnouncement { .. } => true,
-							// [`ChannelManager::pending_broadcast_events`] holds the [`BroadcastChannelUpdate`]
-							// This check here is to ensure exhaustivity.
+							// [`ChannelManager::pending_broadcast_messages`] holds broadcast events,
+							// not per-peer queues.
+							&MessageSendEvent::BroadcastChannelAnnouncement { .. } => {
+								debug_assert!(false, "BroadcastChannelAnnouncement should be in pending_broadcast_messages");
+								false
+							},
 							&MessageSendEvent::BroadcastChannelUpdate { .. } => {
-								debug_assert!(false, "This event shouldn't have been here");
+								debug_assert!(false, "BroadcastChannelUpdate should be in pending_broadcast_messages");
 								false
 							},
 							&MessageSendEvent::BroadcastNodeAnnouncement { .. } => true,
@@ -14700,8 +16347,6 @@ impl<
 				}
 			}
 
-			log_debug!(logger, "Generating channel_reestablish events");
-
 			let per_peer_state = self.per_peer_state.read().unwrap();
 			if let Some(peer_state_mutex) = per_peer_state.get(&counterparty_node_id) {
 				let mut peer_state_lock = peer_state_mutex.lock().unwrap();
@@ -14719,22 +16364,45 @@ impl<
 					let logger = WithChannelContext::from(&self.logger, &chan.context(), None);
 					match chan.peer_connected_get_handshake(self.chain_hash, &&logger) {
 						ReconnectionMsg::Reestablish(msg) => {
+							log_debug!(
+								logger,
+								"Generated channel_reestablish event for channel {}",
+								chan.context().channel_id()
+							);
 							pending_msg_events.push(MessageSendEvent::SendChannelReestablish {
 								node_id: chan.context().get_counterparty_node_id(),
 								msg,
 							})
 						},
-						ReconnectionMsg::Open(OpenChannelMessage::V1(msg)) => pending_msg_events
-							.push(MessageSendEvent::SendOpenChannel {
+						ReconnectionMsg::Open(OpenChannelMessage::V1(msg)) => {
+							log_debug!(
+								logger,
+								"Generated open_channel event for channel {}",
+								chan.context().channel_id()
+							);
+							pending_msg_events.push(MessageSendEvent::SendOpenChannel {
 								node_id: chan.context().get_counterparty_node_id(),
 								msg,
-							}),
-						ReconnectionMsg::Open(OpenChannelMessage::V2(msg)) => pending_msg_events
-							.push(MessageSendEvent::SendOpenChannelV2 {
+							});
+						},
+						ReconnectionMsg::Open(OpenChannelMessage::V2(msg)) => {
+							log_debug!(
+								logger,
+								"Generated open_channel_v2 event for channel {}",
+								chan.context().channel_id()
+							);
+							pending_msg_events.push(MessageSendEvent::SendOpenChannelV2 {
 								node_id: chan.context().get_counterparty_node_id(),
 								msg,
-							}),
-						ReconnectionMsg::None => {},
+							});
+						},
+						ReconnectionMsg::None => {
+							log_debug!(
+								logger,
+								"Peer reconnected. No reconnection message for channel {}",
+								chan.context().channel_id()
+							);
+						},
 					}
 				}
 			}
@@ -14760,15 +16428,9 @@ impl<
 	/// the chunks of `MessageSendEvent`s for different peers is random. I.e. if the array contains
 	/// `MessageSendEvent`s  for both `node_a` and `node_b`, the `MessageSendEvent`s for `node_a`
 	/// will randomly be placed first or last in the returned array.
-	///
-	/// Note that even though `BroadcastChannelAnnouncement` and `BroadcastChannelUpdate`
-	/// `MessageSendEvent`s are intended to be broadcasted to all peers, they will be placed among
-	/// the `MessageSendEvent`s to the specific peer they were generated under.
 	fn get_and_clear_pending_msg_events(&self) -> Vec<MessageSendEvent> {
 		let events = RefCell::new(Vec::new());
 		PersistenceNotifierGuard::optionally_notify(self, || {
-			let mut result = NotifyOption::SkipPersistNoEvents;
-
 			// This method is quite performance-sensitive. Not only is it called very often, but it
 			// *is* the critical path between generating a message for a peer and giving it to the
 			// `PeerManager` to send. Thus, we should avoid adding any more logic here than we
@@ -14777,9 +16439,7 @@ impl<
 
 			// TODO: This behavior should be documented. It's unintuitive that we query
 			// ChannelMonitors when clearing other events.
-			if self.process_pending_monitor_events() {
-				result = NotifyOption::DoPersist;
-			}
+			let mut result = self.process_pending_monitor_events();
 
 			if self.maybe_generate_initial_closing_signed() {
 				result = NotifyOption::DoPersist;
@@ -14878,7 +16538,7 @@ impl<
 		self.best_block_updated(header, height);
 	}
 
-	fn blocks_disconnected(&self, fork_point: BestBlock) {
+	fn blocks_disconnected(&self, fork_point: BlockLocator) {
 		let _persistence_guard =
 			PersistenceNotifierGuard::optionally_notify_skipping_background_events(
 				self,
@@ -14955,12 +16615,12 @@ impl<
 		// See the docs for `ChannelManagerReadArgs` for more.
 
 		let block_hash = header.block_hash();
-		log_trace!(self.logger, "New best block: {} at height {}", block_hash, height);
+		log_info!(self.logger, "New best block: {} at height {}", block_hash, height);
 
 		let _persistence_guard =
 			PersistenceNotifierGuard::optionally_notify_skipping_background_events(
 				self, || -> NotifyOption { NotifyOption::DoPersist });
-		*self.best_block.write().unwrap() = BestBlock::new(block_hash, height);
+		self.best_block.write().unwrap().update_for_new_tip(block_hash, height);
 
 		let mut min_anchor_feerate = None;
 		let mut min_non_anchor_feerate = None;
@@ -15120,8 +16780,8 @@ impl<
 								for (source, payment_hash) in timed_out_pending_htlcs.drain(..) {
 									let reason = LocalHTLCFailureReason::CLTVExpiryTooSoon;
 									let data = self.get_htlc_inbound_temp_fail_data(reason);
-									timed_out_htlcs.push((source, payment_hash, HTLCFailReason::reason(reason, data),
-										HTLCHandlingFailureType::Forward { node_id: Some(funded_channel.context.get_counterparty_node_id()), channel_id: *channel_id }));
+									let failure_type = source.failure_type(funded_channel.context.get_counterparty_node_id(), *channel_id);
+									timed_out_htlcs.push((source, payment_hash, HTLCFailReason::reason(reason, data), failure_type));
 								}
 								let logger = WithChannelContext::from(&self.logger, &funded_channel.context, None);
 								match funding_confirmed_opt {
@@ -15216,14 +16876,16 @@ impl<
 										if let Some(announcement) = funded_channel.get_signed_channel_announcement(
 											&self.node_signer, self.chain_hash, height, &self.config.read().unwrap(),
 										) {
-											pending_msg_events.push(MessageSendEvent::BroadcastChannelAnnouncement {
-												msg: announcement,
-												// Note that get_signed_channel_announcement fails
-												// if the channel cannot be announced, so
-												// get_channel_update_for_broadcast will never fail
-												// by the time we get here.
-												update_msg: Some(self.get_channel_update_for_broadcast(funded_channel).unwrap().0),
-											});
+											self.pending_broadcast_messages.lock().unwrap().push(
+												MessageSendEvent::BroadcastChannelAnnouncement {
+													msg: announcement,
+													// Note that get_signed_channel_announcement
+													// fails if the channel cannot be announced, so
+													// get_channel_update_for_broadcast will never
+													// fail by the time we get here.
+													update_msg: Some(self.get_channel_update_for_broadcast(funded_channel).unwrap().0),
+												},
+											);
 										}
 									}
 								}
@@ -15271,38 +16933,62 @@ impl<
 		}
 
 		for (counterparty_node_id, channel_id) in to_process_monitor_update_actions {
-			self.channel_monitor_updated(&channel_id, None, &counterparty_node_id);
+			let _ = self.channel_monitor_updated(&channel_id, None, &counterparty_node_id);
 		}
 
 		if let Some(height) = height_opt {
+			// If height is approaching the number of blocks we think it takes us to get our
+			// commitment transaction confirmed before the HTLC expires, plus the number of blocks
+			// we generally consider it to take to do a commitment update, just give up on it and
+			// fail the HTLC.
 			self.claimable_payments.lock().unwrap().claimable_payments.retain(
 				|payment_hash, payment| {
 					payment.htlcs.retain(|htlc| {
-						// If height is approaching the number of blocks we think it takes us to get
-						// our commitment transaction confirmed before the HTLC expires, plus the
-						// number of blocks we generally consider it to take to do a commitment update,
-						// just give up on it and fail the HTLC.
-						if height >= htlc.cltv_expiry - HTLC_FAIL_BACK_BUFFER {
+						let htlc_timed_out = htlc.mpp_part.check_onchain_timeout(height);
+						if htlc_timed_out {
 							let reason = LocalHTLCFailureReason::PaymentClaimBuffer;
 							timed_out_htlcs.push((
-								HTLCSource::PreviousHopData(htlc.prev_hop.clone()),
+								HTLCSource::PreviousHopData(htlc.mpp_part.prev_hop.clone()),
 								payment_hash.clone(),
 								HTLCFailReason::reason(
 									reason,
-									invalid_payment_err_data(htlc.value, height),
+									invalid_payment_err_data(htlc.mpp_part.value, height),
 								),
 								HTLCHandlingFailureType::Receive {
 									payment_hash: payment_hash.clone(),
 								},
 							));
-							false
-						} else {
-							true
 						}
+						!htlc_timed_out
 					});
 					!payment.htlcs.is_empty() // Only retain this entry if htlcs has at least one entry.
 				},
 			);
+
+			self.awaiting_trampoline_forwards.lock().unwrap().retain(|payment_hash, payment| {
+				if payment.htlcs.is_empty() {
+					debug_assert!(false);
+					return false;
+				}
+				let htlc_timed_out =
+					payment.htlcs.iter().any(|htlc| htlc.check_onchain_timeout(height));
+				if htlc_timed_out {
+					let previous_hop_data =
+						payment.htlcs.drain(..).map(|claimable| claimable.prev_hop).collect();
+
+					let failure_reason = LocalHTLCFailureReason::CLTVExpiryTooSoon;
+					timed_out_htlcs.push((
+						HTLCSource::TrampolineForward { previous_hop_data, outbound_payment: None },
+						*payment_hash,
+						HTLCFailReason::reason(
+							failure_reason,
+							self.get_htlc_inbound_temp_fail_data(failure_reason),
+						),
+						HTLCHandlingFailureType::TrampolineForward {},
+					));
+				}
+				!htlc_timed_out
+			});
 
 			let mut intercepted_htlcs = self.pending_intercepted_htlcs.lock().unwrap();
 			intercepted_htlcs.retain(|_, htlc| {
@@ -15374,7 +17060,7 @@ impl<
 
 	/// Gets the latest best block which was connected either via the [`chain::Listen`] or
 	/// [`chain::Confirm`] interfaces.
-	pub fn current_best_block(&self) -> BestBlock {
+	pub fn current_best_block(&self) -> BlockLocator {
 		self.best_block.read().unwrap().clone()
 	}
 
@@ -15867,62 +17553,47 @@ impl<
 	}
 
 	fn handle_tx_add_input(&self, counterparty_node_id: PublicKey, msg: &msgs::TxAddInput) {
-		let _persistence_guard = PersistenceNotifierGuard::optionally_notify(self, || {
+		let _persistence_guard = PersistenceNotifierGuard::manually_notify(self, || {
 			let res = self.internal_tx_add_input(counterparty_node_id, msg);
-			let persist = match &res {
-				Err(_) => NotifyOption::DoPersist,
-				Ok(persist) => *persist,
-			};
+			debug_assert!(res.as_ref().err().map_or(true, |err| !err.closes_channel()));
 			let _ = self.handle_error(res, counterparty_node_id);
-			persist
+			self.event_persist_notifier.notify();
 		});
 	}
 
 	fn handle_tx_add_output(&self, counterparty_node_id: PublicKey, msg: &msgs::TxAddOutput) {
-		let _persistence_guard = PersistenceNotifierGuard::optionally_notify(self, || {
+		let _persistence_guard = PersistenceNotifierGuard::manually_notify(self, || {
 			let res = self.internal_tx_add_output(counterparty_node_id, msg);
-			let persist = match &res {
-				Err(_) => NotifyOption::DoPersist,
-				Ok(persist) => *persist,
-			};
+			debug_assert!(res.as_ref().err().map_or(true, |err| !err.closes_channel()));
 			let _ = self.handle_error(res, counterparty_node_id);
-			persist
+			self.event_persist_notifier.notify();
 		});
 	}
 
 	fn handle_tx_remove_input(&self, counterparty_node_id: PublicKey, msg: &msgs::TxRemoveInput) {
-		let _persistence_guard = PersistenceNotifierGuard::optionally_notify(self, || {
+		let _persistence_guard = PersistenceNotifierGuard::manually_notify(self, || {
 			let res = self.internal_tx_remove_input(counterparty_node_id, msg);
-			let persist = match &res {
-				Err(_) => NotifyOption::DoPersist,
-				Ok(persist) => *persist,
-			};
+			debug_assert!(res.as_ref().err().map_or(true, |err| !err.closes_channel()));
 			let _ = self.handle_error(res, counterparty_node_id);
-			persist
+			self.event_persist_notifier.notify();
 		});
 	}
 
 	fn handle_tx_remove_output(&self, counterparty_node_id: PublicKey, msg: &msgs::TxRemoveOutput) {
-		let _persistence_guard = PersistenceNotifierGuard::optionally_notify(self, || {
+		let _persistence_guard = PersistenceNotifierGuard::manually_notify(self, || {
 			let res = self.internal_tx_remove_output(counterparty_node_id, msg);
-			let persist = match &res {
-				Err(_) => NotifyOption::DoPersist,
-				Ok(persist) => *persist,
-			};
+			debug_assert!(res.as_ref().err().map_or(true, |err| !err.closes_channel()));
 			let _ = self.handle_error(res, counterparty_node_id);
-			persist
+			self.event_persist_notifier.notify();
 		});
 	}
 
 	fn handle_tx_complete(&self, counterparty_node_id: PublicKey, msg: &msgs::TxComplete) {
-		let _persistence_guard = PersistenceNotifierGuard::optionally_notify(self, || {
+		let _persistence_guard = PersistenceNotifierGuard::manually_notify(self, || {
 			let res = self.internal_tx_complete(counterparty_node_id, msg);
-			let persist = match &res {
-				Err(_) => NotifyOption::DoPersist,
-				Ok(persist) => *persist,
-			};
+			debug_assert!(res.as_ref().err().map_or(true, |err| !err.closes_channel()));
 			let _ = self.handle_error(res, counterparty_node_id);
-			persist
+			self.event_persist_notifier.notify();
 		});
 	}
 
@@ -15933,19 +17604,29 @@ impl<
 	}
 
 	fn handle_tx_init_rbf(&self, counterparty_node_id: PublicKey, msg: &msgs::TxInitRbf) {
-		let err = Err(MsgHandleErrInternal::send_err_msg_no_close(
-			"Dual-funded channels not supported".to_owned(),
-			msg.channel_id.clone(),
-		));
-		let _: Result<(), _> = self.handle_error(err, counterparty_node_id);
+		let _persistence_guard = PersistenceNotifierGuard::optionally_notify(self, || {
+			let res = self.internal_tx_init_rbf(&counterparty_node_id, msg);
+			let persist = match &res {
+				Err(e) if e.closes_channel() => NotifyOption::DoPersist,
+				Err(_) => NotifyOption::SkipPersistHandleEvents,
+				Ok(()) => NotifyOption::SkipPersistHandleEvents,
+			};
+			let _ = self.handle_error(res, counterparty_node_id);
+			persist
+		});
 	}
 
 	fn handle_tx_ack_rbf(&self, counterparty_node_id: PublicKey, msg: &msgs::TxAckRbf) {
-		let err = Err(MsgHandleErrInternal::send_err_msg_no_close(
-			"Dual-funded channels not supported".to_owned(),
-			msg.channel_id.clone(),
-		));
-		let _: Result<(), _> = self.handle_error(err, counterparty_node_id);
+		let _persistence_guard = PersistenceNotifierGuard::optionally_notify(self, || {
+			let res = self.internal_tx_ack_rbf(&counterparty_node_id, msg);
+			let persist = match &res {
+				Err(e) if e.closes_channel() => NotifyOption::DoPersist,
+				Err(_) => NotifyOption::SkipPersistHandleEvents,
+				Ok(()) => NotifyOption::SkipPersistHandleEvents,
+			};
+			let _ = self.handle_error(res, counterparty_node_id);
+			persist
+		});
 	}
 
 	fn handle_tx_abort(&self, counterparty_node_id: PublicKey, msg: &msgs::TxAbort) {
@@ -15968,11 +17649,11 @@ impl<
 		for (payment_id, retryable_invoice_request) in
 			self.pending_outbound_payments.release_invoice_requests_awaiting_invoice()
 		{
-			let RetryableInvoiceRequest { invoice_request, nonce, .. } = retryable_invoice_request;
+			let RetryableInvoiceRequest { invoice_request, .. } = retryable_invoice_request;
 
 			let peers = self.get_peers_for_blinded_path();
 			let enqueue_invreq_res =
-				self.flow.enqueue_invoice_request(invoice_request, payment_id, nonce, peers);
+				self.flow.enqueue_invoice_request(invoice_request, payment_id, peers);
 			if enqueue_invreq_res.is_err() {
 				log_warn!(
 					self.logger,
@@ -16041,6 +17722,13 @@ impl<
 					None => return None,
 				};
 
+				let payment_metadata =
+					if let Some(OffersContext::InvoiceRequest { payment_metadata, .. }) = &context {
+						payment_metadata.clone()
+					} else {
+						None
+					};
+
 				let invoice_request = match self.flow.verify_invoice_request(invoice_request, context) {
 					Ok(InvreqResponseInstructions::SendInvoice(invoice_request)) => invoice_request,
 					Ok(InvreqResponseInstructions::SendStaticInvoice { recipient_id, invoice_slot, invoice_request }) => {
@@ -16057,8 +17745,11 @@ impl<
 					self.create_inbound_payment(
 						Some(amount_msats),
 						relative_expiry,
-						None
-					).map_err(|_| Bolt12SemanticError::InvalidAmount)
+						None,
+						None,
+					)
+					.map_err(|_| Bolt12SemanticError::InvalidAmount)
+					.map(|(preimage, secret, _no_metadata)| (preimage, secret))
 				};
 
 				let (result, context) = match invoice_request {
@@ -16068,6 +17759,7 @@ impl<
 							&request,
 							self.list_usable_channels(),
 							get_payment_info,
+							payment_metadata,
 						);
 
 						match result {
@@ -16092,6 +17784,7 @@ impl<
 							&request,
 							self.list_usable_channels(),
 							get_payment_info,
+							payment_metadata,
 						);
 
 						match result {
@@ -16307,6 +18000,18 @@ impl<
 				htlc_id,
 			} => {
 				let _serialize_guard = PersistenceNotifierGuard::notify_on_drop(self);
+				// It's possible the release_held_htlc message raced ahead of us fully committing to the
+				// HTLC. If that's the case, update the pending update_add to indicate that the HTLC should
+				// be released immediately.
+				let released_pre_commitment_htlc = self
+					.do_funded_channel_callback(prev_outbound_scid_alias, |chan| {
+						chan.release_pending_inbound_held_htlc(htlc_id)
+					})
+					.unwrap_or(false);
+				if released_pre_commitment_htlc {
+					return;
+				}
+
 				// It's possible the release_held_htlc message raced ahead of us transitioning the pending
 				// update_add to `Self::pending_intercept_htlcs`. If that's the case, update the pending
 				// update_add to indicate that the HTLC should be released immediately.
@@ -16366,9 +18071,29 @@ impl<
 				);
 				log_trace!(logger, "Releasing held htlc with intercept_id {}", intercept_id);
 
+				let prev_chan_public = {
+					let per_peer_state = self.per_peer_state.read().unwrap();
+					let peer_state = per_peer_state
+						.get(&htlc.prev_counterparty_node_id)
+						.map(|mtx| mtx.lock().unwrap());
+					let chan_state = peer_state
+						.as_ref()
+						.map(|state| state.channel_by_id.get(&htlc.prev_channel_id))
+						.flatten();
+					if let Some(chan_state) = chan_state {
+						chan_state.context().should_announce()
+					} else {
+						// If the inbound channel has closed since the HTLC was held, we really
+						// shouldn't forward it - forwarding it now would result in, at best,
+						// having to claim the HTLC on chain. Instead, drop the HTLC and let the
+						// counterparty claim their money on chain.
+						return;
+					}
+				};
+
 				let should_intercept = self
 					.do_funded_channel_callback(next_hop_scid, |chan| {
-						self.forward_needs_intercept_to_known_chan(chan)
+						self.forward_needs_intercept_to_known_chan(prev_chan_public, chan)
 					})
 					.unwrap_or_else(|| self.forward_needs_intercept_to_unknown_chan(next_hop_scid));
 
@@ -16406,15 +18131,7 @@ impl<
 						},
 					}
 				} else {
-					let mut per_source_pending_forward = [(
-						htlc.prev_outbound_scid_alias,
-						htlc.prev_counterparty_node_id,
-						htlc.prev_funding_outpoint,
-						htlc.prev_channel_id,
-						htlc.prev_user_channel_id,
-						vec![(htlc.forward_info, htlc.prev_htlc_id)],
-					)];
-					self.forward_htlcs(&mut per_source_pending_forward);
+					self.forward_htlcs([htlc]);
 				}
 			},
 			_ => return,
@@ -16423,65 +18140,6 @@ impl<
 
 	fn release_pending_messages(&self) -> Vec<(AsyncPaymentsMessage, MessageSendInstructions)> {
 		self.flow.release_pending_async_messages()
-	}
-}
-
-#[cfg(feature = "dnssec")]
-impl<
-		M: chain::Watch<SP::EcdsaSigner>,
-		T: BroadcasterInterface,
-		ES: EntropySource,
-		NS: NodeSigner,
-		SP: SignerProvider,
-		F: FeeEstimator,
-		R: Router,
-		MR: MessageRouter,
-		L: Logger,
-	> DNSResolverMessageHandler for ChannelManager<M, T, ES, NS, SP, F, R, MR, L>
-{
-	fn handle_dnssec_query(
-		&self, _message: DNSSECQuery, _responder: Option<Responder>,
-	) -> Option<(DNSResolverMessage, ResponseInstruction)> {
-		None
-	}
-
-	#[rustfmt::skip]
-	fn handle_dnssec_proof(&self, message: DNSSECProof, context: DNSResolverContext) {
-		let offer_opt = self.flow.hrn_resolver.handle_dnssec_proof_for_offer(message, context);
-		#[cfg_attr(not(feature = "_test_utils"), allow(unused_mut))]
-		if let Some((completed_requests, mut offer)) = offer_opt {
-			for (name, payment_id) in completed_requests {
-				#[cfg(feature = "_test_utils")]
-				if let Some(replacement_offer) = self.testing_dnssec_proof_offer_resolution_override.lock().unwrap().remove(&name) {
-					// If we have multiple pending requests we may end up over-using the override
-					// offer, but tests can deal with that.
-					offer = replacement_offer;
-				}
-				if let Ok((amt_msats, payer_note)) = self.pending_outbound_payments.params_for_payment_awaiting_offer(payment_id) {
-					let offer_pay_res =
-						self.pay_for_offer_intern(&offer, None, Some(amt_msats), payer_note, payment_id, Some(name),
-							|retryable_invoice_request| {
-								self.pending_outbound_payments
-									.received_offer(payment_id, Some(retryable_invoice_request))
-									.map_err(|_| Bolt12SemanticError::DuplicatePaymentId)
-						});
-					if offer_pay_res.is_err() {
-						// The offer we tried to pay is the canonical current offer for the name we
-						// wanted to pay. If we can't pay it, there's no way to recover so fail the
-						// payment.
-						// Note that the PaymentFailureReason should be ignored for an
-						// AwaitingInvoice payment.
-						self.pending_outbound_payments.abandon_payment(
-							payment_id, PaymentFailureReason::RouteNotFound, &self.pending_events,
-						);
-					}
-				}
-			}
-		}
-	}
-
-	fn release_pending_messages(&self) -> Vec<(DNSResolverMessage, MessageSendInstructions)> {
-		self.flow.release_pending_dns_messages()
 	}
 }
 
@@ -16584,30 +18242,30 @@ pub fn provided_init_features(config: &UserConfig) -> InitFeatures {
 const SERIALIZATION_VERSION: u8 = 1;
 const MIN_SERIALIZATION_VERSION: u8 = 1;
 
-// We plan to start writing this version in 0.5.
+// We plan to start writing this version a few versions after we start writing inbound committed
+// payment onions in `Channel`, which is already done in tests but not yet switched on in prod.
 //
-// LDK 0.5+ will reconstruct the set of pending HTLCs from `Channel{Monitor}` data that started
-// being written in 0.3, ignoring legacy `ChannelManager` HTLC maps on read and not writing them.
-// LDK 0.5+ will automatically fail to read if the pending HTLC set cannot be reconstructed, i.e.
-// if we were last written with pending HTLCs on 0.2- or if the new 0.3+ fields are missing.
+// If we see this version on read, we will use said onions when reconstructing the set of pending
+// HTLCs, ignoring legacy `ChannelManager` HTLC maps on read and not writing them. We'll also
+// automatically fail to read if the pending HTLC set cannot be reconstructed, i.e. if the new
+// payment onion field is missing.
 //
-// If 0.3 or 0.4 reads this manager version, it knows that the legacy maps were not written and
-// acts accordingly.
-const RECONSTRUCT_HTLCS_FROM_CHANS_VERSION: u8 = 5;
+// Left as `None` for now until we are committed to writing inbound committed onions in `Channel`s.
+const RECONSTRUCT_HTLCS_FROM_CHANS_VERSION: Option<u8> = None;
 
-impl_writeable_tlv_based!(PhantomRouteHints, {
+impl_ser_tlv_based!(PhantomRouteHints, {
 	(2, channels, required_vec),
 	(4, phantom_scid, required),
 	(6, real_node_pubkey, required),
 });
 
-impl_writeable_tlv_based!(BlindedForward, {
+impl_ser_tlv_based!(BlindedForward, {
 	(0, inbound_blinding_point, required),
 	(1, failure, (default_value, BlindedFailure::FromIntroductionNode)),
 	(3, next_blinding_override, option),
 });
 
-impl_writeable_tlv_based_enum!(PendingHTLCRouting,
+impl_ser_tlv_based_enum!(PendingHTLCRouting,
 	(0, Forward) => {
 		(0, onion_packet, required),
 		(1, blinded, option),
@@ -16637,15 +18295,18 @@ impl_writeable_tlv_based_enum!(PendingHTLCRouting,
 		(11, invoice_request, option),
 	},
 	(3, TrampolineForward) => {
-		(0, incoming_shared_secret, required),
+		(0, trampoline_shared_secret, required),
 		(2, onion_packet, required),
 		(4, blinded, option),
 		(6, node_id, required),
 		(8, incoming_cltv_expiry, required),
+		(10, incoming_multipath_data, option),
+		(12, next_trampoline_amt_msat, required),
+		(14, next_trampoline_cltv_expiry, required),
 	}
 );
 
-impl_writeable_tlv_based!(PendingHTLCInfo, {
+impl_ser_tlv_based!(PendingHTLCInfo, {
 	(0, routing, required),
 	(2, incoming_shared_secret, required),
 	(4, payment_hash, required),
@@ -16730,17 +18391,17 @@ impl Readable for HTLCFailureMsg {
 	}
 }
 
-impl_writeable_tlv_based_enum_legacy!(PendingHTLCStatus, ;
+impl_ser_tlv_based_enum_legacy!(PendingHTLCStatus, ;
 	(0, Forward),
 	(1, Fail),
 );
 
-impl_writeable_tlv_based_enum!(BlindedFailure,
+impl_ser_tlv_based_enum!(BlindedFailure,
 	(0, FromIntroductionNode) => {},
 	(2, FromBlindedNode) => {},
 );
 
-impl_writeable_tlv_based!(HTLCPreviousHopData, {
+impl_ser_tlv_based!(HTLCPreviousHopData, {
 	(0, prev_outbound_scid_alias, required),
 	(1, phantom_shared_secret, option),
 	(2, outpoint, required),
@@ -16754,35 +18415,36 @@ impl_writeable_tlv_based!(HTLCPreviousHopData, {
 	(9, channel_id, (default_value, ChannelId::v1_from_funding_outpoint(outpoint.0.unwrap()))),
 	(11, counterparty_node_id, option),
 	(13, trampoline_shared_secret, option),
+	(15, amount_msat, option),
 });
 
-impl Writeable for ClaimableHTLC {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), io::Error> {
-		let (payment_data, keysend_preimage) = match &self.onion_payload {
-			OnionPayload::Invoice { _legacy_hop_data } => (_legacy_hop_data.as_ref(), None),
-			OnionPayload::Spontaneous(preimage) => (None, Some(preimage)),
-		};
-		write_tlv_fields!(writer, {
-			(0, self.prev_hop, required),
-			(1, self.total_msat, required),
-			(2, self.value, required),
-			(3, self.sender_intended_value, required),
-			(4, payment_data, option),
-			(5, self.total_value_received, option),
-			(6, self.cltv_expiry, required),
-			(8, keysend_preimage, option),
-			(10, self.counterparty_skimmed_fee_msat, option),
-		});
-		Ok(())
-	}
+fn write_claimable_htlc<W: Writer>(
+	htlc: &ClaimableHTLC, total_mpp_value_msat: u64, writer: &mut W,
+) -> Result<(), io::Error> {
+	let (payment_data, keysend_preimage) = match &htlc.onion_payload {
+		OnionPayload::Invoice { _legacy_hop_data } => (_legacy_hop_data.as_ref(), None),
+		OnionPayload::Spontaneous(preimage) => (None, Some(preimage)),
+	};
+	write_tlv_fields!(writer, {
+		(0, htlc.mpp_part.prev_hop, required),
+		(1, total_mpp_value_msat, required),
+		(2, htlc.mpp_part.value, required),
+		(3, htlc.mpp_part.sender_intended_value, required),
+		(4, payment_data, option),
+		(5, htlc.mpp_part.total_value_received, option),
+		(6, htlc.mpp_part.cltv_expiry, required),
+		(8, keysend_preimage, option),
+		(10, htlc.counterparty_skimmed_fee_msat, option),
+	});
+	Ok(())
 }
 
-impl Readable for ClaimableHTLC {
+impl Readable for (ClaimableHTLC, u64) {
 	#[rustfmt::skip]
 	fn read<R: Read>(reader: &mut R) -> Result<Self, DecodeError> {
 		_init_and_read_len_prefixed_tlv_fields!(reader, {
 			(0, prev_hop, required),
-			(1, total_msat, option),
+			(1, total_msat, required), // Added and always written in 0.0.107
 			(2, value_ser, required),
 			(3, sender_intended_value, option),
 			(4, payment_data_opt, option),
@@ -16798,32 +18460,22 @@ impl Readable for ClaimableHTLC {
 				if payment_data.is_some() {
 					return Err(DecodeError::InvalidValue)
 				}
-				if total_msat.is_none() {
-					total_msat = Some(value);
-				}
 				OnionPayload::Spontaneous(p)
 			},
-			None => {
-				if total_msat.is_none() {
-					if payment_data.is_none() {
-						return Err(DecodeError::InvalidValue)
-					}
-					total_msat = Some(payment_data.as_ref().unwrap().total_msat);
-				}
-				OnionPayload::Invoice { _legacy_hop_data: payment_data }
-			},
+			None => OnionPayload::Invoice { _legacy_hop_data: payment_data },
 		};
-		Ok(Self {
-			prev_hop: prev_hop.0.unwrap(),
-			timer_ticks: 0,
-			value,
-			sender_intended_value: sender_intended_value.unwrap_or(value),
-			total_value_received,
-			total_msat: total_msat.unwrap(),
+		Ok((ClaimableHTLC {
+			mpp_part: MppPart {
+				prev_hop: prev_hop.0.unwrap(),
+				timer_ticks: 0,
+				value,
+				sender_intended_value: sender_intended_value.unwrap_or(value),
+				total_value_received,
+				cltv_expiry: cltv_expiry.0.unwrap(),
+			},
 			onion_payload,
-			cltv_expiry: cltv_expiry.0.unwrap(),
 			counterparty_skimmed_fee_msat,
-		})
+		}, total_msat.0.expect("required field")))
 	}
 }
 
@@ -16874,6 +18526,8 @@ impl Readable for HTLCSource {
 				})
 			}
 			1 => Ok(HTLCSource::PreviousHopData(Readable::read(reader)?)),
+			// Note: we intentionally do not read HTLCSource::TrampolineForward because we do not
+			// want to allow downgrades with in-flight trampoline forwards.
 			_ => Err(DecodeError::UnknownRequiredFeature),
 		}
 	}
@@ -16906,12 +18560,19 @@ impl Writeable for HTLCSource {
 				1u8.write(writer)?;
 				field.write(writer)?;
 			},
+			HTLCSource::TrampolineForward { ref previous_hop_data, ref outbound_payment } => {
+				2u8.write(writer)?;
+				write_tlv_fields!(writer, {
+					(1, *previous_hop_data, required_vec),
+					(3, outbound_payment, option),
+				});
+			},
 		}
 		Ok(())
 	}
 }
 
-impl_writeable_tlv_based!(PendingAddHTLCInfo, {
+impl_ser_tlv_based!(PendingAddHTLCInfo, {
 	(0, forward_info, required),
 	(1, prev_user_channel_id, (default_value, 0)),
 	(2, prev_outbound_scid_alias, required),
@@ -16921,6 +18582,12 @@ impl_writeable_tlv_based!(PendingAddHTLCInfo, {
 	// filled in, so we can safely unwrap it here.
 	(7, prev_channel_id, (default_value, ChannelId::v1_from_funding_outpoint(prev_funding_outpoint.0.unwrap()))),
 	(9, prev_counterparty_node_id, required),
+});
+
+impl_ser_tlv_based!(TrampolineDispatch, {
+	(1, payment_id, required),
+	(3, path, required),
+	(5, session_priv, required),
 });
 
 impl Writeable for HTLCForwardInfo {
@@ -16994,7 +18661,7 @@ impl Readable for HTLCForwardInfo {
 	}
 }
 
-impl_writeable_tlv_based!(PendingInboundPayment, {
+impl_ser_tlv_based!(PendingInboundPayment, {
 	(0, payment_secret, required),
 	(2, expiry_time, required),
 	(4, user_payment_id, required),
@@ -17073,26 +18740,20 @@ impl<
 			}
 		}
 
-		let mut decode_update_add_htlcs_opt = None;
-		let decode_update_add_htlcs = self.decode_update_add_htlcs.lock().unwrap();
-		if !decode_update_add_htlcs.is_empty() {
-			decode_update_add_htlcs_opt = Some(decode_update_add_htlcs);
-		}
-
 		let claimable_payments = self.claimable_payments.lock().unwrap();
 		let pending_outbound_payments = self.pending_outbound_payments.pending_outbound_payments.lock().unwrap();
 
 		let mut htlc_purposes: Vec<&events::PaymentPurpose> = Vec::new();
-		let mut htlc_onion_fields: Vec<&_> = Vec::new();
+		let mut htlc_onion_fields: Vec<Option<&_>> = Vec::new();
 		(claimable_payments.claimable_payments.len() as u64).write(writer)?;
 		for (payment_hash, payment) in claimable_payments.claimable_payments.iter() {
 			payment_hash.write(writer)?;
 			(payment.htlcs.len() as u64).write(writer)?;
 			for htlc in payment.htlcs.iter() {
-				htlc.write(writer)?;
+				write_claimable_htlc(&htlc, payment.onion_fields.total_mpp_amount_msat, writer)?;
 			}
 			htlc_purposes.push(&payment.purpose);
-			htlc_onion_fields.push(&payment.onion_fields);
+			htlc_onion_fields.push(Some(&payment.onion_fields));
 		}
 
 		let mut monitor_update_blocked_actions_per_peer = None;
@@ -17102,6 +18763,14 @@ impl<
 			// of a lockorder violation deadlock - no other thread can be holding any
 			// per_peer_state lock at all.
 			peer_states.push(peer_state_mutex.unsafe_well_ordered_double_lock_self());
+		}
+
+		let mut decode_update_add_htlcs_opt = None;
+		{
+			let decode_update_add_htlcs = self.decode_update_add_htlcs.lock().unwrap();
+			if !decode_update_add_htlcs.is_empty() {
+				decode_update_add_htlcs_opt = Some(decode_update_add_htlcs);
+			}
 		}
 
 		let mut peer_storage_dir: Vec<(&PublicKey, &Vec<u8>)> = Vec::new();
@@ -17128,23 +18797,32 @@ impl<
 		let our_pending_intercepts = self.pending_intercepted_htlcs.lock().unwrap();
 
 		// Since some FundingNegotiation variants are not persisted, any splice in such state must
-		// be failed upon reload. However, as the necessary information for the SpliceFailed event
-		// is not persisted, the event itself needs to be persisted even though it hasn't been
-		// emitted yet. These are removed after the events are written.
+		// be failed upon reload. However, as the necessary information for the
+		// SpliceNegotiationFailed and DiscardFunding events is not persisted, the events need to
+		// be persisted even though they
+		// haven't been emitted yet. These are removed after the events are written.
 		let mut events = self.pending_events.lock().unwrap();
 		let event_count = events.len();
 		for peer_state in peer_states.iter() {
 			for chan in peer_state.channel_by_id.values().filter_map(Channel::as_funded) {
 				if let Some(splice_funding_failed) = chan.maybe_splice_funding_failed() {
+					let (funding_info, contribution) = splice_funding_failed.into_parts();
+					if let Some(funding_info) = funding_info {
+						events.push_back((
+							events::Event::DiscardFunding {
+								channel_id: chan.context().channel_id(),
+								funding_info,
+							},
+							None,
+						));
+					}
 					events.push_back((
-						events::Event::SpliceFailed {
+						events::Event::SpliceNegotiationFailed {
 							channel_id: chan.context.channel_id(),
 							counterparty_node_id: chan.context.get_counterparty_node_id(),
 							user_channel_id: chan.context.get_user_id(),
-							abandoned_funding_txo: splice_funding_failed.funding_txo,
-							channel_type: splice_funding_failed.channel_type,
-							contributed_inputs: splice_funding_failed.contributed_inputs,
-							contributed_outputs: splice_funding_failed.contributed_outputs,
+							reason: events::NegotiationFailureReason::PeerDisconnected,
+							contribution: Some(contribution),
 						},
 						None,
 					));
@@ -17265,9 +18943,10 @@ impl<
 			(17, in_flight_monitor_updates, option),
 			(19, peer_storage_dir, optional_vec),
 			(21, WithoutLength(&self.flow.writeable_async_receive_offer_cache()), required),
+			(23, self.best_block.read().unwrap().previous_blocks, required),
 		});
 
-		// Remove the SpliceFailed events added earlier.
+		// Remove the SpliceNegotiationFailed and DiscardFunding events added earlier.
 		events.truncate(event_count);
 
 		Ok(())
@@ -17318,12 +18997,23 @@ impl Readable for VecDeque<(Event, Option<EventCompletionAction>)> {
 	}
 }
 
+/// We write the [`ClaimableHTLC`]'s [`RecipientOnionFields`] separately as they were added sometime
+/// later. Because [`RecipientOnionFields`] only implements [`ReadableArgs`] we have to add a
+/// wrapper which reads them without [`RecipientOnionFields::total_mpp_amount_msat`] and then fill
+/// them in later.
+struct AmountlessClaimablePaymentHTLCOnion(RecipientOnionFields);
+
+impl Readable for AmountlessClaimablePaymentHTLCOnion {
+	fn read<R: Read>(reader: &mut R) -> Result<Self, DecodeError> {
+		Ok(Self(ReadableArgs::read(reader, 0)?))
+	}
+}
+
 // Raw deserialized data from a ChannelManager, before validation or reconstruction.
 // This is an internal DTO used in the two-stage deserialization process.
 pub(super) struct ChannelManagerData<SP: SignerProvider> {
 	chain_hash: ChainHash,
-	best_block_height: u32,
-	best_block_hash: BlockHash,
+	best_block: BlockLocator,
 	channels: Vec<FundedChannel<SP>>,
 	claimable_payments: HashMap<PaymentHash, ClaimablePayment>,
 	peer_init_features: Vec<(PublicKey, InitFeatures)>,
@@ -17351,25 +19041,18 @@ pub(super) struct ChannelManagerData<SP: SignerProvider> {
 }
 
 /// Arguments for deserializing [`ChannelManagerData`].
-struct ChannelManagerDataReadArgs<
-	'a,
-	ES: EntropySource,
-	NS: NodeSigner,
-	SP: SignerProvider,
-	L: Logger,
-> {
+struct ChannelManagerDataReadArgs<'a, ES: EntropySource, SP: SignerProvider, L: Logger> {
 	entropy_source: &'a ES,
-	node_signer: &'a NS,
 	signer_provider: &'a SP,
 	config: UserConfig,
 	logger: &'a L,
 }
 
-impl<'a, ES: EntropySource, NS: NodeSigner, SP: SignerProvider, L: Logger>
-	ReadableArgs<ChannelManagerDataReadArgs<'a, ES, NS, SP, L>> for ChannelManagerData<SP>
+impl<'a, ES: EntropySource, SP: SignerProvider, L: Logger>
+	ReadableArgs<ChannelManagerDataReadArgs<'a, ES, SP, L>> for ChannelManagerData<SP>
 {
 	fn read<R: io::Read>(
-		reader: &mut R, args: ChannelManagerDataReadArgs<'a, ES, NS, SP, L>,
+		reader: &mut R, args: ChannelManagerDataReadArgs<'a, ES, SP, L>,
 	) -> Result<Self, DecodeError> {
 		let version = read_ver_prefix!(reader, SERIALIZATION_VERSION);
 
@@ -17394,7 +19077,7 @@ impl<'a, ES: EntropySource, NS: NodeSigner, SP: SignerProvider, L: Logger>
 		}
 
 		let forward_htlcs_legacy: HashMap<u64, Vec<HTLCForwardInfo>> =
-			if version < RECONSTRUCT_HTLCS_FROM_CHANS_VERSION {
+			if RECONSTRUCT_HTLCS_FROM_CHANS_VERSION.map_or(true, |v| version < v) {
 				let forward_htlcs_count: u64 = Readable::read(reader)?;
 				let mut fwds = hash_map_with_capacity(cmp::min(forward_htlcs_count as usize, 128));
 				for _ in 0..forward_htlcs_count {
@@ -17424,10 +19107,20 @@ impl<'a, ES: EntropySource, NS: NodeSigner, SP: SignerProvider, L: Logger>
 				previous_hops_len as usize,
 				MAX_ALLOC_SIZE / mem::size_of::<ClaimableHTLC>(),
 			));
+			let mut total_mpp_value_msat = None;
 			for _ in 0..previous_hops_len {
-				previous_hops.push(<ClaimableHTLC as Readable>::read(reader)?);
+				let (htlc, total_mpp_value_msat_read) =
+					<(ClaimableHTLC, u64) as Readable>::read(reader)?;
+				if total_mpp_value_msat.is_some()
+					&& total_mpp_value_msat != Some(total_mpp_value_msat_read)
+				{
+					return Err(DecodeError::InvalidValue);
+				}
+				total_mpp_value_msat = Some(total_mpp_value_msat_read);
+				previous_hops.push(htlc);
 			}
-			claimable_htlcs_list.push((payment_hash, previous_hops));
+			let total_mpp_value_msat = total_mpp_value_msat.ok_or(DecodeError::InvalidValue)?;
+			claimable_htlcs_list.push((payment_hash, previous_hops, total_mpp_value_msat));
 		}
 
 		let peer_count: u64 = Readable::read(reader)?;
@@ -17510,8 +19203,10 @@ impl<'a, ES: EntropySource, NS: NodeSigner, SP: SignerProvider, L: Logger>
 		let mut fake_scid_rand_bytes: Option<[u8; 32]> = None;
 		let mut probing_cookie_secret: Option<[u8; 32]> = None;
 		let mut claimable_htlc_purposes = None;
-		let mut claimable_htlc_onion_fields = None;
-		let mut pending_claiming_payments = None;
+		let mut amountless_claimable_htlc_onion_fields: Option<
+			Vec<Option<AmountlessClaimablePaymentHTLCOnion>>,
+		> = None;
+		let mut pending_claiming_payments = Some(new_hash_map());
 		let mut monitor_update_blocked_actions_per_peer: Option<Vec<(_, BTreeMap<_, Vec<_>>)>> =
 			None;
 		let mut events_override = None;
@@ -17526,6 +19221,7 @@ impl<'a, ES: EntropySource, NS: NodeSigner, SP: SignerProvider, L: Logger>
 		let mut inbound_payment_id_secret = None;
 		let mut peer_storage_dir: Option<Vec<(PublicKey, Vec<u8>)>> = None;
 		let mut async_receive_offer_cache: AsyncReceiveOfferCache = AsyncReceiveOfferCache::new();
+		let mut best_block_previous_blocks = None;
 		read_tlv_fields!(reader, {
 			(1, pending_outbound_payments_no_retry, option),
 			(2, pending_intercepted_htlcs_legacy, option),
@@ -17538,12 +19234,13 @@ impl<'a, ES: EntropySource, NS: NodeSigner, SP: SignerProvider, L: Logger>
 			(9, claimable_htlc_purposes, optional_vec),
 			(10, legacy_in_flight_monitor_updates, option),
 			(11, probing_cookie_secret, option),
-			(13, claimable_htlc_onion_fields, optional_vec),
+			(13, amountless_claimable_htlc_onion_fields, optional_vec),
 			(14, decode_update_add_htlcs_legacy, option),
 			(15, inbound_payment_id_secret, option),
 			(17, in_flight_monitor_updates, option),
 			(19, peer_storage_dir, optional_vec),
 			(21, async_receive_offer_cache, (default_value, async_receive_offer_cache)),
+			(23, best_block_previous_blocks, option),
 		});
 
 		// Merge legacy pending_outbound_payments fields into a single HashMap.
@@ -17594,83 +19291,55 @@ impl<'a, ES: EntropySource, NS: NodeSigner, SP: SignerProvider, L: Logger>
 		// Resolve events_override: if present, it replaces pending_events.
 		let pending_events_read = events_override.unwrap_or(pending_events_read);
 
-		// Combine claimable_htlcs_list with their purposes and onion fields. For very old data
-		// (pre-0.0.107) that lacks purposes, reconstruct them from legacy hop data.
-		let expanded_inbound_key = args.node_signer.get_expanded_key();
-
+		// Combine claimable_htlcs_list with their purposes and onion fields.
 		let mut claimable_payments = hash_map_with_capacity(claimable_htlcs_list.len());
 		if let Some(purposes) = claimable_htlc_purposes {
 			if purposes.len() != claimable_htlcs_list.len() {
 				return Err(DecodeError::InvalidValue);
 			}
-			if let Some(onion_fields) = claimable_htlc_onion_fields {
+			if let Some(onion_fields) = amountless_claimable_htlc_onion_fields {
 				if onion_fields.len() != claimable_htlcs_list.len() {
 					return Err(DecodeError::InvalidValue);
 				}
-				for (purpose, (onion, (payment_hash, htlcs))) in purposes
+				for (purpose, (onion, (payment_hash, htlcs, total_mpp_value_msat))) in purposes
 					.into_iter()
 					.zip(onion_fields.into_iter().zip(claimable_htlcs_list.into_iter()))
 				{
-					let claimable = ClaimablePayment { purpose, htlcs, onion_fields: onion };
+					let onion_fields = if let Some(mut onion) = onion {
+						if onion.0.total_mpp_amount_msat != 0
+							&& onion.0.total_mpp_amount_msat != total_mpp_value_msat
+						{
+							return Err(DecodeError::InvalidValue);
+						}
+						onion.0.total_mpp_amount_msat = total_mpp_value_msat;
+						onion.0
+					} else {
+						return Err(DecodeError::InvalidValue);
+					};
+					let claimable = ClaimablePayment { purpose, htlcs, onion_fields };
 					let existing_payment = claimable_payments.insert(payment_hash, claimable);
 					if existing_payment.is_some() {
 						return Err(DecodeError::InvalidValue);
 					}
 				}
-			} else {
-				for (purpose, (payment_hash, htlcs)) in
-					purposes.into_iter().zip(claimable_htlcs_list.into_iter())
-				{
-					let claimable = ClaimablePayment { purpose, htlcs, onion_fields: None };
-					let existing_payment = claimable_payments.insert(payment_hash, claimable);
-					if existing_payment.is_some() {
-						return Err(DecodeError::InvalidValue);
-					}
-				}
+			} else if !purposes.is_empty() || !claimable_htlcs_list.is_empty() {
+				// `amountless_claimable_htlc_onion_fields` was first written in LDK 0.0.115. We
+				// haven't supported upgrade from 0.0.115 with pending HTLCs since 0.1.
+				return Err(DecodeError::InvalidValue);
 			}
 		} else {
 			// LDK versions prior to 0.0.107 did not write a `pending_htlc_purposes`, but do
 			// include a `_legacy_hop_data` in the `OnionPayload`.
-			for (payment_hash, htlcs) in claimable_htlcs_list.into_iter() {
-				if htlcs.is_empty() {
-					return Err(DecodeError::InvalidValue);
-				}
-				let purpose = match &htlcs[0].onion_payload {
-					OnionPayload::Invoice { _legacy_hop_data } => {
-						if let Some(hop_data) = _legacy_hop_data {
-							events::PaymentPurpose::Bolt11InvoicePayment {
-								payment_preimage: match inbound_payment::verify(
-									payment_hash,
-									&hop_data,
-									0,
-									&expanded_inbound_key,
-									&args.logger,
-								) {
-									Ok((payment_preimage, _)) => payment_preimage,
-									Err(()) => {
-										log_error!(args.logger, "Failed to read claimable payment data for HTLC with payment hash {} - was not a pending inbound payment and didn't match our payment key", &payment_hash);
-										return Err(DecodeError::InvalidValue);
-									},
-								},
-								payment_secret: hop_data.payment_secret,
-							}
-						} else {
-							return Err(DecodeError::InvalidValue);
-						}
-					},
-					OnionPayload::Spontaneous(payment_preimage) => {
-						events::PaymentPurpose::SpontaneousPayment(*payment_preimage)
-					},
-				};
-				claimable_payments
-					.insert(payment_hash, ClaimablePayment { purpose, htlcs, onion_fields: None });
-			}
+			return Err(DecodeError::InvalidValue);
 		}
 
 		Ok(ChannelManagerData {
 			chain_hash,
-			best_block_height,
-			best_block_hash,
+			best_block: BlockLocator {
+				block_hash: best_block_hash,
+				height: best_block_height,
+				previous_blocks: best_block_previous_blocks.unwrap_or([None; 12]),
+			},
 			channels,
 			forward_htlcs_legacy,
 			claimable_payments,
@@ -17703,7 +19372,7 @@ impl<'a, ES: EntropySource, NS: NodeSigner, SP: SignerProvider, L: Logger>
 /// is:
 /// 1) Deserialize all stored [`ChannelMonitor`]s.
 /// 2) Deserialize the [`ChannelManager`] by filling in this struct and calling:
-///    `<(BlockHash, ChannelManager)>::read(reader, args)`
+///    `<(BlockLocator, ChannelManager)>::read(reader, args)`
 ///    This may result in closing some channels if the [`ChannelMonitor`] is newer than the stored
 ///    [`ChannelManager`] state to ensure no loss of funds. Thus, transactions may be broadcasted.
 /// 3) If you are not fetching full blocks, register all relevant [`ChannelMonitor`] outpoints the
@@ -17904,14 +19573,14 @@ impl<
 		MR: MessageRouter,
 		L: Logger + Clone,
 	> ReadableArgs<ChannelManagerReadArgs<'a, M, T, ES, NS, SP, F, R, MR, L>>
-	for (BlockHash, Arc<ChannelManager<M, T, ES, NS, SP, F, R, MR, L>>)
+	for (BlockLocator, Arc<ChannelManager<M, T, ES, NS, SP, F, R, MR, L>>)
 {
 	fn read<Reader: io::Read>(
 		reader: &mut Reader, args: ChannelManagerReadArgs<'a, M, T, ES, NS, SP, F, R, MR, L>,
 	) -> Result<Self, DecodeError> {
-		let (blockhash, chan_manager) =
-			<(BlockHash, ChannelManager<M, T, ES, NS, SP, F, R, MR, L>)>::read(reader, args)?;
-		Ok((blockhash, Arc::new(chan_manager)))
+		let (best_block, chan_manager) =
+			<(BlockLocator, ChannelManager<M, T, ES, NS, SP, F, R, MR, L>)>::read(reader, args)?;
+		Ok((best_block, Arc::new(chan_manager)))
 	}
 }
 
@@ -17927,7 +19596,7 @@ impl<
 		MR: MessageRouter,
 		L: Logger + Clone,
 	> ReadableArgs<ChannelManagerReadArgs<'a, M, T, ES, NS, SP, F, R, MR, L>>
-	for (BlockHash, ChannelManager<M, T, ES, NS, SP, F, R, MR, L>)
+	for (BlockLocator, ChannelManager<M, T, ES, NS, SP, F, R, MR, L>)
 {
 	fn read<Reader: io::Read>(
 		reader: &mut Reader, args: ChannelManagerReadArgs<'a, M, T, ES, NS, SP, F, R, MR, L>,
@@ -17937,7 +19606,6 @@ impl<
 			reader,
 			ChannelManagerDataReadArgs {
 				entropy_source: &args.entropy_source,
-				node_signer: &args.node_signer,
 				signer_provider: &args.signer_provider,
 				config: args.config.clone(),
 				logger: &args.logger,
@@ -17972,11 +19640,10 @@ impl<
 	pub(super) fn from_channel_manager_data(
 		data: ChannelManagerData<SP>,
 		mut args: ChannelManagerReadArgs<'_, M, T, ES, NS, SP, F, R, MR, L>,
-	) -> Result<(BlockHash, Self), DecodeError> {
+	) -> Result<(BlockLocator, Self), DecodeError> {
 		let ChannelManagerData {
 			chain_hash,
-			best_block_height,
-			best_block_hash,
+			best_block,
 			channels,
 			mut forward_htlcs_legacy,
 			claimable_payments,
@@ -18431,6 +20098,14 @@ impl<
 						log_error!(logger, " Please ensure the chain::Watch API requirements are met and file a bug report at https://github.com/lightningdevkit/rust-lightning");
 						return Err(DecodeError::DangerousValue);
 					}
+					if funded_chan.blocked_monitor_updates_pending() > 0 {
+						pending_background_events.push(
+							BackgroundEvent::AttemptUnblockMonitorUpdates {
+								counterparty_node_id: *counterparty_id,
+								channel_id: *chan_id,
+							},
+						);
+					}
 				} else {
 					// We shouldn't have persisted (or read) any unfunded channel types so none should have been
 					// created in this `channel_by_id` map.
@@ -18548,11 +20223,12 @@ impl<
 		// `reconstruct_manager_from_monitors` is set below. Currently we set in tests randomly to
 		// ensure the legacy codepaths also have test coverage.
 		#[cfg(not(test))]
-		let reconstruct_manager_from_monitors = _version >= RECONSTRUCT_HTLCS_FROM_CHANS_VERSION;
+		let reconstruct_manager_from_monitors =
+			RECONSTRUCT_HTLCS_FROM_CHANS_VERSION.is_some_and(|v| _version >= v);
 		#[cfg(test)]
 		let reconstruct_manager_from_monitors =
 			args.reconstruct_manager_from_monitors.unwrap_or_else(|| {
-				use core::hash::{BuildHasher, Hasher};
+				use core::hash::BuildHasher;
 
 				match std::env::var("LDK_TEST_REBUILD_MGR_FROM_MONITORS") {
 					Ok(val) => match val.as_str() {
@@ -18587,23 +20263,8 @@ impl<
 		// that it is handled.
 		let mut already_forwarded_htlcs: HashMap<
 			(ChannelId, PaymentHash),
-			Vec<(HTLCPreviousHopData, u64)>,
+			Vec<(HTLCPreviousHopData, OutboundHop)>,
 		> = new_hash_map();
-		let prune_forwarded_htlc = |already_forwarded_htlcs: &mut HashMap<
-			(ChannelId, PaymentHash),
-			Vec<(HTLCPreviousHopData, u64)>,
-		>,
-		                            prev_hop: &HTLCPreviousHopData,
-		                            payment_hash: &PaymentHash| {
-			if let hash_map::Entry::Occupied(mut entry) =
-				already_forwarded_htlcs.entry((prev_hop.channel_id, *payment_hash))
-			{
-				entry.get_mut().retain(|(htlc, _)| prev_hop.htlc_id != htlc.htlc_id);
-				if entry.get().is_empty() {
-					entry.remove();
-				}
-			}
-		};
 		{
 			// If we're tracking pending payments, ensure we haven't lost any by looking at the
 			// ChannelMonitor data for any channels for which we do not have authorative state
@@ -18626,33 +20287,26 @@ impl<
 					if reconstruct_manager_from_monitors {
 						if let Some(chan) = peer_state.channel_by_id.get(channel_id) {
 							if let Some(funded_chan) = chan.as_funded() {
+								if funded_chan.has_legacy_inbound_htlcs() {
+									return Err(DecodeError::InvalidValue);
+								}
+								// Reconstruct `ChannelManager::decode_update_add_htlcs` from the serialized
+								// `Channel` as part of removing the requirement to regularly persist the
+								// `ChannelManager`.
 								let scid_alias = funded_chan.context.outbound_scid_alias();
-								let inbound_committed_update_adds =
-									funded_chan.inbound_committed_unresolved_htlcs();
-								for (payment_hash, htlc) in inbound_committed_update_adds {
-									match htlc {
-										InboundUpdateAdd::WithOnion { update_add_htlc } => {
-											// Reconstruct `ChannelManager::decode_update_add_htlcs` from the serialized
-											// `Channel` as part of removing the requirement to regularly persist the
-											// `ChannelManager`.
-											decode_update_add_htlcs
-												.entry(scid_alias)
-												.or_insert_with(Vec::new)
-												.push(update_add_htlc);
-										},
-										InboundUpdateAdd::Forwarded {
-											hop_data,
-											outbound_amt_msat,
-										} => {
-											already_forwarded_htlcs
-												.entry((hop_data.channel_id, payment_hash))
-												.or_insert_with(Vec::new)
-												.push((hop_data, outbound_amt_msat));
-										},
-										InboundUpdateAdd::Legacy => {
-											return Err(DecodeError::InvalidValue)
-										},
-									}
+								for update_add_htlc in funded_chan.inbound_htlcs_pending_decode() {
+									decode_update_add_htlcs
+										.entry(scid_alias)
+										.or_insert_with(Vec::new)
+										.push(update_add_htlc);
+								}
+								for (payment_hash, prev_hop, next_hop) in
+									funded_chan.inbound_forwarded_htlcs()
+								{
+									already_forwarded_htlcs
+										.entry((prev_hop.channel_id, payment_hash))
+										.or_insert_with(Vec::new)
+										.push((prev_hop, next_hop));
 								}
 							}
 						}
@@ -18682,7 +20336,7 @@ impl<
 								htlc.payment_hash,
 								session_priv_bytes,
 								&path,
-								best_block_height,
+								best_block.height,
 								&logger,
 							);
 						}
@@ -18690,14 +20344,16 @@ impl<
 				}
 			}
 			for (channel_id, monitor) in args.channel_monitors.iter() {
-				let mut is_channel_closed = true;
+				let (mut is_channel_closed, mut user_channel_id_opt) = (true, None);
 				let counterparty_node_id = monitor.get_counterparty_node_id();
 				if let Some(peer_state_mtx) = per_peer_state.get(&counterparty_node_id) {
 					let mut peer_state_lock = peer_state_mtx.lock().unwrap();
 					let peer_state = &mut *peer_state_lock;
-					is_channel_closed = !peer_state.channel_by_id.contains_key(channel_id);
-					if reconstruct_manager_from_monitors && !is_channel_closed {
-						if let Some(chan) = peer_state.channel_by_id.get(channel_id) {
+					if let Some(chan) = peer_state.channel_by_id.get(channel_id) {
+						is_channel_closed = false;
+						user_channel_id_opt = Some(chan.context().get_user_id());
+
+						if reconstruct_manager_from_monitors {
 							if let Some(funded_chan) = chan.as_funded() {
 								for (payment_hash, prev_hop) in funded_chan.outbound_htlc_forwards()
 								{
@@ -18730,65 +20386,36 @@ impl<
 						let htlc_id = SentHTLCId::from_source(&htlc_source);
 						match htlc_source {
 							HTLCSource::PreviousHopData(prev_hop_data) => {
-								let pending_forward_matches_htlc = |info: &PendingAddHTLCInfo| {
-									info.prev_funding_outpoint == prev_hop_data.outpoint
-										&& info.prev_htlc_id == prev_hop_data.htlc_id
-								};
-
-								// If `reconstruct_manager_from_monitors` is set, we always add all inbound committed
-								// HTLCs to `decode_update_add_htlcs` in the above loop, but we need to prune from
-								// those added HTLCs if they were already forwarded to the outbound edge. Otherwise,
-								// we'll double-forward.
-								if reconstruct_manager_from_monitors {
-									dedup_decode_update_add_htlcs(
-										&mut decode_update_add_htlcs,
-										&prev_hop_data,
-										"HTLC already forwarded to the outbound edge",
-										&&logger,
-									);
-									prune_forwarded_htlc(
+								reconcile_pending_htlcs_with_monitor(
+									reconstruct_manager_from_monitors,
+									&mut already_forwarded_htlcs,
+									&mut forward_htlcs_legacy,
+									&mut pending_events_read,
+									&mut pending_intercepted_htlcs_legacy,
+									&mut decode_update_add_htlcs,
+									&mut decode_update_add_htlcs_legacy,
+									prev_hop_data,
+									&logger,
+									htlc.payment_hash,
+									monitor.channel_id(),
+								);
+							},
+							HTLCSource::TrampolineForward { previous_hop_data, .. } => {
+								for prev_hop_data in previous_hop_data {
+									reconcile_pending_htlcs_with_monitor(
+										reconstruct_manager_from_monitors,
 										&mut already_forwarded_htlcs,
-										&prev_hop_data,
-										&htlc.payment_hash,
+										&mut forward_htlcs_legacy,
+										&mut pending_events_read,
+										&mut pending_intercepted_htlcs_legacy,
+										&mut decode_update_add_htlcs,
+										&mut decode_update_add_htlcs_legacy,
+										prev_hop_data,
+										&logger,
+										htlc.payment_hash,
+										monitor.channel_id(),
 									);
 								}
-
-								// The ChannelMonitor is now responsible for this HTLC's
-								// failure/success and will let us know what its outcome is. If we
-								// still have an entry for this HTLC in `forward_htlcs_legacy`,
-								// `pending_intercepted_htlcs_legacy`, or
-								// `decode_update_add_htlcs_legacy`, we were apparently not persisted
-								// after the monitor was when forwarding the payment.
-								dedup_decode_update_add_htlcs(
-									&mut decode_update_add_htlcs_legacy,
-									&prev_hop_data,
-									"HTLC was forwarded to the closed channel",
-									&&logger,
-								);
-								forward_htlcs_legacy.retain(|_, forwards| {
-								forwards.retain(|forward| {
-									if let HTLCForwardInfo::AddHTLC(htlc_info) = forward {
-										if pending_forward_matches_htlc(&htlc_info) {
-											log_info!(logger, "Removing pending to-forward HTLC with hash {} as it was forwarded to the closed channel {}",
-												&htlc.payment_hash, &monitor.channel_id());
-											false
-										} else { true }
-									} else { true }
-								});
-								!forwards.is_empty()
-							});
-								pending_intercepted_htlcs_legacy.retain(|intercepted_id, htlc_info| {
-								if pending_forward_matches_htlc(&htlc_info) {
-									log_info!(logger, "Removing pending intercepted HTLC with hash {} as it was forwarded to the closed channel {}",
-										&htlc.payment_hash, &monitor.channel_id());
-									pending_events_read.retain(|(event, _)| {
-										if let Event::HTLCIntercepted { intercept_id: ev_id, .. } = event {
-											intercepted_id != ev_id
-										} else { true }
-									});
-									false
-								} else { true }
-							});
 							},
 							HTLCSource::OutboundRoute {
 								payment_id,
@@ -18900,112 +20527,65 @@ impl<
 				// preimages from it which may be needed in upstream channels for forwarded
 				// payments.
 				let mut fail_read = false;
-				let outbound_claimed_htlcs_iter = monitor.get_all_current_outbound_htlcs()
+				let outbound_claimed_htlcs_iter = monitor
+					.get_all_current_outbound_htlcs()
 					.into_iter()
 					.filter_map(|(htlc_source, (htlc, preimage_opt))| {
-						if let HTLCSource::PreviousHopData(prev_hop) = &htlc_source {
-							if let Some(payment_preimage) = preimage_opt {
-								let inbound_edge_monitor = args.channel_monitors.get(&prev_hop.channel_id);
-								// Note that for channels which have gone to chain,
-								// `get_all_current_outbound_htlcs` is never pruned and always returns
-								// a constant set until the monitor is removed/archived. Thus, we
-								// want to skip replaying claims that have definitely been resolved
-								// on-chain.
-
-								// If the inbound monitor is not present, we assume it was fully
-								// resolved and properly archived, implying this payment had plenty
-								// of time to get claimed and we can safely skip any further
-								// attempts to claim it (they wouldn't succeed anyway as we don't
-								// have a monitor against which to do so).
-								let inbound_edge_monitor = if let Some(monitor) = inbound_edge_monitor {
-									monitor
-								} else {
-									return None;
-								};
-								// Second, if the inbound edge of the payment's monitor has been
-								// fully claimed we've had at least `ANTI_REORG_DELAY` blocks to
-								// get any PaymentForwarded event(s) to the user and assume that
-								// there's no need to try to replay the claim just for that.
-								let inbound_edge_balances = inbound_edge_monitor.get_claimable_balances();
-								if inbound_edge_balances.is_empty() {
-									return None;
-								}
-
-								if prev_hop.counterparty_node_id.is_none() {
-									// We no longer support claiming an HTLC where we don't have
-									// the counterparty_node_id available if the claim has to go to
-									// a closed channel. Its possible we can get away with it if
-									// the channel is not yet closed, but its by no means a
-									// guarantee.
-
-									// Thus, in this case we are a bit more aggressive with our
-									// pruning - if we have no use for the claim (because the
-									// inbound edge of the payment's monitor has already claimed
-									// the HTLC) we skip trying to replay the claim.
-									let htlc_payment_hash: PaymentHash = payment_preimage.into();
-									let logger = WithChannelMonitor::from(
-										&args.logger,
-										monitor,
-										Some(htlc_payment_hash),
-									);
-									let balance_could_incl_htlc = |bal| match bal {
-										&Balance::ClaimableOnChannelClose { .. } => {
-											// The channel is still open, assume we can still
-											// claim against it
-											true
-										},
-										&Balance::MaybePreimageClaimableHTLC { payment_hash, .. } => {
-											payment_hash == htlc_payment_hash
-										},
-										_ => false,
-									};
-									let htlc_may_be_in_balances =
-										inbound_edge_balances.iter().any(balance_could_incl_htlc);
-									if !htlc_may_be_in_balances {
-										return None;
-									}
-
-									// First check if we're absolutely going to fail - if we need
-									// to replay this claim to get the preimage into the inbound
-									// edge monitor but the channel is closed (and thus we'll
-									// immediately panic if we call claim_funds_from_hop).
-									if short_to_chan_info.get(&prev_hop.prev_outbound_scid_alias).is_none() {
-										log_error!(logger,
-											"We need to replay the HTLC claim for payment_hash {} (preimage {}) but cannot do so as the HTLC was forwarded prior to LDK 0.0.124.\
-											All HTLCs that were forwarded by LDK 0.0.123 and prior must be resolved prior to upgrading to LDK 0.1",
-											htlc_payment_hash,
-											payment_preimage,
-										);
-										fail_read = true;
-									}
-
-									// At this point we're confident we need the claim, but the
-									// inbound edge channel is still live. As long as this remains
-									// the case, we can conceivably proceed, but we run some risk
-									// of panicking at runtime. The user ideally should have read
-									// the release notes and we wouldn't be here, but we go ahead
-									// and let things run in the hope that it'll all just work out.
-									log_error!(logger,
-										"We need to replay the HTLC claim for payment_hash {} (preimage {}) but don't have all the required information to do so reliably.\
-										As long as the channel for the inbound edge of the forward remains open, this may work okay, but we may panic at runtime!\
-										All HTLCs that were forwarded by LDK 0.0.123 and prior must be resolved prior to upgrading to LDK 0.1\
-										Continuing anyway, though panics may occur!",
-										htlc_payment_hash,
-										payment_preimage,
-									);
-								}
-
-								Some((htlc_source, payment_preimage, htlc.amount_msat,
-									is_channel_closed, monitor.get_counterparty_node_id(),
-									monitor.get_funding_txo(), monitor.channel_id()))
-							} else { None }
-						} else {
-							// If it was an outbound payment, we've handled it above - if a preimage
-							// came in and we persisted the `ChannelManager` we either handled it and
-							// are good to go or the channel force-closed - we don't have to handle the
-							// channel still live case here.
-							None
+						let payment_preimage = preimage_opt?;
+						// If it was an outbound payment, we've handled it above - if a preimage
+						// came in and we persisted the `ChannelManager` we either handled it
+						// and are good to go or the channel force-closed - we don't have to
+						// handle the channel still live case here.
+						let prev_htlcs = htlc_source.previous_hop_data();
+						let prev_htlcs_count = prev_htlcs.len();
+						if prev_htlcs_count == 0 {
+							return None;
 						}
+
+						for prev_hop in prev_htlcs {
+							// Note that for channels which have gone to chain,
+							// `get_all_current_outbound_htlcs` is never pruned and always returns
+							// a constant set until the monitor is removed/archived. Thus, we want
+							// to skip replaying claims that have definitely been resolved on-chain.
+
+							// If the inbound monitor is not present, we assume it was fully
+							// resolved and properly archived, implying this payment had plenty of
+							// time to get claimed and we can safely skip any further attempts to
+							// claim it (they wouldn't succeed anyway as we don't have a monitor
+							// against which to do so).
+							let inbound_edge_monitor =
+								match args.channel_monitors.get(&prev_hop.channel_id) {
+									Some(monitor) => monitor,
+									None => continue,
+								};
+
+							if inbound_edge_monitor.get_claimable_balances().is_empty() {
+								continue;
+							}
+
+							// We no longer support claiming an HTLC where we don't have the
+							// counterparty_node_id. This field has been populated since 0.0.124,
+							// so we expect it to be present for in flight claims in 0.3+.
+							if prev_hop.counterparty_node_id.is_none() {
+								fail_read = true;
+								return None;
+							}
+							return Some((
+								// When we have multiple prev_htlcs we know that they are all from
+								// a single HTLCSource (see match above) which contains all previous
+								// hops, so we can exit on the first claimable prev_hop because this
+								// will result in all prev_hops being claimed.
+								htlc_source,
+								payment_preimage,
+								htlc.amount_msat,
+								is_channel_closed,
+								monitor.get_counterparty_node_id(),
+								monitor.get_funding_txo(),
+								monitor.channel_id(),
+								user_channel_id_opt,
+							));
+						}
+						None
 					});
 				for tuple in outbound_claimed_htlcs_iter {
 					pending_claims_to_replay.push(tuple);
@@ -19021,10 +20601,13 @@ impl<
 		// panic if we attempted to claim them at this point.
 		for (payment_hash, payment) in claimable_payments.iter() {
 			for htlc in payment.htlcs.iter() {
-				if htlc.prev_hop.counterparty_node_id.is_some() {
+				if htlc.mpp_part.prev_hop.counterparty_node_id.is_some() {
 					continue;
 				}
-				if short_to_chan_info.get(&htlc.prev_hop.prev_outbound_scid_alias).is_some() {
+				if short_to_chan_info
+					.get(&htlc.mpp_part.prev_hop.prev_outbound_scid_alias)
+					.is_some()
+				{
 					log_error!(args.logger,
 						"We do not have the required information to claim a pending payment with payment hash {} reliably.\
 						As long as the channel for the inbound edge of the forward remains open, this may work okay, but we may panic at runtime!\
@@ -19071,7 +20654,7 @@ impl<
 						loop {
 							outbound_scid_alias = fake_scid::Namespace::OutboundAlias
 								.get_fake_scid(
-									best_block_height,
+									best_block.height,
 									&chain_hash,
 									fake_scid_rand_bytes.as_ref().unwrap(),
 									&args.entropy_source,
@@ -19124,14 +20707,14 @@ impl<
 					let logger =
 						WithContext::from(&args.logger, Some(node_id), Some(*channel_id), None);
 					for action in actions.iter() {
-						if let MonitorUpdateCompletionAction::EmitEventAndFreeOtherChannel {
+						if let MonitorUpdateCompletionAction::EmitEventOptionAndFreeOtherChannel {
 							downstream_counterparty_and_funding_outpoint:
-								Some(EventUnblockedChannel {
+								EventUnblockedChannel {
 									counterparty_node_id: blocked_node_id,
 									funding_txo: _,
 									channel_id: blocked_channel_id,
 									blocking_action,
-								}),
+								},
 							..
 						} = action
 						{
@@ -19154,7 +20737,7 @@ impl<
 								// anymore.
 							}
 						}
-						if let MonitorUpdateCompletionAction::FreeOtherChannelImmediately {
+						if let MonitorUpdateCompletionAction::FreeDuplicateClaimImmediately {
 							..
 						} = action
 						{
@@ -19212,10 +20795,10 @@ impl<
 
 			// See above comment on `failed_htlcs`.
 			for htlcs in claimable_payments.values().map(|pmt| &pmt.htlcs) {
-				for prev_hop_data in htlcs.iter().map(|h| &h.prev_hop) {
+				for htlc in htlcs.iter() {
 					dedup_decode_update_add_htlcs(
 						&mut decode_update_add_htlcs,
-						prev_hop_data,
+						&htlc.mpp_part.prev_hop,
 						"HTLC was already decoded and marked as a claimable payment",
 						&args.logger,
 					);
@@ -19255,7 +20838,7 @@ impl<
 				if let Some(signing_session) =
 					chan.context().interactive_tx_signing_session.as_ref()
 				{
-					if signing_session.holder_tx_signatures().is_none()
+					if !signing_session.has_holder_witnesses()
 						&& signing_session.has_local_contribution()
 					{
 						let unsigned_transaction = signing_session.unsigned_tx().tx().clone();
@@ -19273,7 +20856,6 @@ impl<
 			}
 		}
 
-		let best_block = BestBlock::new(best_block_hash, best_block_height);
 		let flow = OffersMessageFlow::new(
 			chain_hash,
 			best_block,
@@ -19307,6 +20889,7 @@ impl<
 				claimable_payments,
 				pending_claiming_payments,
 			}),
+			awaiting_trampoline_forwards: Mutex::new(new_hash_map()),
 			outbound_scid_aliases: Mutex::new(outbound_scid_aliases),
 			short_to_chan_info: FairRwLock::new(short_to_chan_info),
 			fake_scid_rand_bytes: fake_scid_rand_bytes.unwrap(),
@@ -19321,8 +20904,8 @@ impl<
 
 			per_peer_state: FairRwLock::new(per_peer_state),
 
-			#[cfg(not(any(test, feature = "_externalize_tests")))]
-			monitor_update_type: AtomicUsize::new(0),
+			#[cfg(test)]
+			skip_monitor_update_assertion: AtomicBool::new(false),
 
 			pending_events: Mutex::new(pending_events_read),
 			pending_events_processor: AtomicBool::new(false),
@@ -19346,9 +20929,6 @@ impl<
 
 			logger: args.logger,
 			config: RwLock::new(args.config),
-
-			#[cfg(feature = "_test_utils")]
-			testing_dnssec_proof_offer_resolution_override: Mutex::new(new_hash_map()),
 		};
 
 		let mut processed_claims: HashSet<Vec<MPPClaimHTLCSource>> = new_hash_set();
@@ -19361,33 +20941,33 @@ impl<
 				if let Some(forwarded_htlcs) =
 					already_forwarded_htlcs.remove(&(*channel_id, payment_hash))
 				{
-					for (hop_data, outbound_amt_msat) in forwarded_htlcs {
+					for (prev_hop, next_hop) in forwarded_htlcs {
 						let new_pending_claim =
-							!pending_claims_to_replay.iter().any(|(src, _, _, _, _, _, _)| {
-								matches!(src, HTLCSource::PreviousHopData(hop) if hop.htlc_id == hop_data.htlc_id && hop.channel_id == hop_data.channel_id)
+							!pending_claims_to_replay.iter().any(|(src, _, _, _, _, _, _, _)| {
+								matches!(src, HTLCSource::PreviousHopData(hop) if hop.htlc_id == prev_hop.htlc_id && hop.channel_id == prev_hop.channel_id)
 							});
 						if new_pending_claim {
-							let counterparty_node_id = monitor.get_counterparty_node_id();
-							let is_channel_closed = channel_manager
+							let is_downstream_closed = channel_manager
 								.per_peer_state
 								.read()
 								.unwrap()
-								.get(&counterparty_node_id)
+								.get(&next_hop.node_id)
 								.map_or(true, |peer_state_mtx| {
 									!peer_state_mtx
 										.lock()
 										.unwrap()
 										.channel_by_id
-										.contains_key(channel_id)
+										.contains_key(&next_hop.channel_id)
 								});
 							pending_claims_to_replay.push((
-								HTLCSource::PreviousHopData(hop_data),
+								HTLCSource::PreviousHopData(prev_hop),
 								payment_preimage,
-								outbound_amt_msat,
-								is_channel_closed,
-								counterparty_node_id,
-								monitor.get_funding_txo(),
-								*channel_id,
+								next_hop.amt_msat,
+								is_downstream_closed,
+								next_hop.node_id,
+								next_hop.funding_txo,
+								next_hop.channel_id,
+								Some(next_hop.user_channel_id),
 							));
 						}
 					}
@@ -19522,7 +21102,8 @@ impl<
 						log_info!(channel_manager.logger, "Re-claiming HTLCs with payment hash {} as we've released the preimage to a ChannelMonitor!", &payment_hash);
 						let mut claimable_amt_msat = 0;
 						let mut receiver_node_id = Some(our_network_pubkey);
-						let phantom_shared_secret = payment.htlcs[0].prev_hop.phantom_shared_secret;
+						let phantom_shared_secret =
+							payment.htlcs[0].mpp_part.prev_hop.phantom_shared_secret;
 						if phantom_shared_secret.is_some() {
 							let phantom_pubkey = channel_manager
 								.node_signer
@@ -19531,7 +21112,7 @@ impl<
 							receiver_node_id = Some(phantom_pubkey)
 						}
 						for claimable_htlc in &payment.htlcs {
-							claimable_amt_msat += claimable_htlc.value;
+							claimable_amt_msat += claimable_htlc.mpp_part.value;
 
 							// Add a holding-cell claim of the payment to the Channel, which should be
 							// applied ~immediately on peer reconnection. Because it won't generate a
@@ -19548,7 +21129,7 @@ impl<
 							// this channel as well. On the flip side, there's no harm in restarting
 							// without the new monitor persisted - we'll end up right back here on
 							// restart.
-							let previous_channel_id = claimable_htlc.prev_hop.channel_id;
+							let previous_channel_id = claimable_htlc.mpp_part.prev_hop.channel_id;
 							let peer_node_id = monitor.get_counterparty_node_id();
 							{
 								let peer_state_mutex = per_peer_state.get(&peer_node_id).unwrap();
@@ -19566,14 +21147,15 @@ impl<
 									);
 									channel
 										.claim_htlc_while_disconnected_dropping_mon_update_legacy(
-											claimable_htlc.prev_hop.htlc_id,
+											claimable_htlc.mpp_part.prev_hop.htlc_id,
 											payment_preimage,
 											&&logger,
 										);
 								}
 							}
-							if let Some(previous_hop_monitor) =
-								args.channel_monitors.get(&claimable_htlc.prev_hop.channel_id)
+							if let Some(previous_hop_monitor) = args
+								.channel_monitors
+								.get(&claimable_htlc.mpp_part.prev_hop.channel_id)
 							{
 								// Note that this is unsafe as we no longer require the
 								// `ChannelMonitor`s to be re-persisted prior to this
@@ -19600,8 +21182,7 @@ impl<
 						let payment_id =
 							payment.inbound_payment_id(&inbound_payment_id_secret.unwrap());
 						let htlcs = payment.htlcs.iter().map(events::ClaimedHTLC::from).collect();
-						let sender_intended_total_msat =
-							payment.htlcs.first().map(|htlc| htlc.total_msat);
+						let sender_intended_total_msat = payment.onion_fields.total_mpp_amount_msat;
 						pending_events.push_back((
 							events::Event::PaymentClaimed {
 								receiver_node_id,
@@ -19609,8 +21190,8 @@ impl<
 								purpose: payment.purpose,
 								amount_msat: claimable_amt_msat,
 								htlcs,
-								sender_intended_total_msat,
-								onion_fields: payment.onion_fields,
+								sender_intended_total_msat: Some(sender_intended_total_msat),
+								onion_fields: Some(payment.onion_fields),
 								payment_id: Some(payment_id),
 							},
 							// Note that we don't bother adding a EventCompletionAction here to
@@ -19627,11 +21208,15 @@ impl<
 		for htlc_source in failed_htlcs {
 			let (source, hash, counterparty_id, channel_id, failure_reason, ev_action) =
 				htlc_source;
-			let receiver =
-				HTLCHandlingFailureType::Forward { node_id: Some(counterparty_id), channel_id };
+			let failure_type = source.failure_type(counterparty_id, channel_id);
 			let reason = HTLCFailReason::from_failure_code(failure_reason);
-			channel_manager
-				.fail_htlc_backwards_internal(&source, &hash, &reason, receiver, ev_action);
+			channel_manager.fail_htlc_backwards_internal(
+				&source,
+				&hash,
+				&reason,
+				failure_type,
+				ev_action,
+			);
 		}
 		for ((_, hash), htlcs) in already_forwarded_htlcs.into_iter() {
 			for (htlc, _) in htlcs {
@@ -19657,6 +21242,7 @@ impl<
 			downstream_node_id,
 			downstream_funding,
 			downstream_channel_id,
+			downstream_user_channel_id,
 		) in pending_claims_to_replay
 		{
 			// We use `downstream_closed` in place of `from_onchain` here just as a guess - we
@@ -19666,13 +21252,13 @@ impl<
 			channel_manager.claim_funds_internal(
 				source,
 				preimage,
-				Some(downstream_value),
+				downstream_value,
 				None,
 				downstream_closed,
 				downstream_node_id,
 				downstream_funding,
 				downstream_channel_id,
-				None,
+				downstream_user_channel_id,
 				None,
 				None,
 			);
@@ -19681,8 +21267,96 @@ impl<
 		//TODO: Broadcast channel update for closed channels, but only after we've made a
 		//connection or two.
 
-		Ok((best_block_hash, channel_manager))
+		Ok((best_block, channel_manager))
 	}
+}
+
+fn prune_forwarded_htlc(
+	already_forwarded_htlcs: &mut HashMap<
+		(ChannelId, PaymentHash),
+		Vec<(HTLCPreviousHopData, OutboundHop)>,
+	>,
+	prev_hop: &HTLCPreviousHopData, payment_hash: &PaymentHash,
+) {
+	if let hash_map::Entry::Occupied(mut entry) =
+		already_forwarded_htlcs.entry((prev_hop.channel_id, *payment_hash))
+	{
+		entry.get_mut().retain(|(htlc, _)| prev_hop.htlc_id != htlc.htlc_id);
+		if entry.get().is_empty() {
+			entry.remove();
+		}
+	}
+}
+
+/// Removes pending HTLC entries that the ChannelMonitor has already taken responsibility for,
+/// cleaning up state mismatches that can occur during restart.
+fn reconcile_pending_htlcs_with_monitor(
+	reconstruct_manager_from_monitors: bool,
+	already_forwarded_htlcs: &mut HashMap<
+		(ChannelId, PaymentHash),
+		Vec<(HTLCPreviousHopData, OutboundHop)>,
+	>,
+	forward_htlcs_legacy: &mut HashMap<u64, Vec<HTLCForwardInfo>>,
+	pending_events_read: &mut VecDeque<(Event, Option<EventCompletionAction>)>,
+	pending_intercepted_htlcs_legacy: &mut HashMap<InterceptId, PendingAddHTLCInfo>,
+	decode_update_add_htlcs: &mut HashMap<u64, Vec<msgs::UpdateAddHTLC>>,
+	decode_update_add_htlcs_legacy: &mut HashMap<u64, Vec<msgs::UpdateAddHTLC>>,
+	prev_hop_data: HTLCPreviousHopData, logger: &impl Logger, payment_hash: PaymentHash,
+	channel_id: ChannelId,
+) {
+	let pending_forward_matches_htlc = |info: &PendingAddHTLCInfo| {
+		info.prev_funding_outpoint == prev_hop_data.outpoint
+			&& info.prev_htlc_id == prev_hop_data.htlc_id
+	};
+
+	// If `reconstruct_manager_from_monitors` is set, we always add all inbound committed
+	// HTLCs to `decode_update_add_htlcs` in the above loop, but we need to prune from
+	// those added HTLCs if they were already forwarded to the outbound edge. Otherwise,
+	// we'll double-forward.
+	if reconstruct_manager_from_monitors {
+		dedup_decode_update_add_htlcs(
+			decode_update_add_htlcs,
+			&prev_hop_data,
+			"HTLC already forwarded to the outbound edge",
+			&&logger,
+		);
+		prune_forwarded_htlc(already_forwarded_htlcs, &prev_hop_data, &payment_hash);
+	}
+
+	// The ChannelMonitor is now responsible for this HTLC's failure/success and will let us know
+	// what its outcome is. If we still have an entry for this HTLC in `forward_htlcs_legacy`,
+	// `pending_intercepted_htlcs_legacy`, or `decode_update_add_htlcs_legacy`, we were apparently
+	// not persisted after the monitor was when forwarding the payment.
+	dedup_decode_update_add_htlcs(
+		decode_update_add_htlcs_legacy,
+		&prev_hop_data,
+		"HTLC was forwarded to the closed channel",
+		&&logger,
+	);
+	forward_htlcs_legacy.retain(|_, forwards| {
+		forwards.retain(|forward| {
+			if let HTLCForwardInfo::AddHTLC(htlc_info) = forward {
+				if pending_forward_matches_htlc(&htlc_info) {
+					log_info!(logger, "Removing pending to-forward HTLC with hash {} as it was forwarded to the closed channel {}",
+						&payment_hash, channel_id);
+					false
+				} else { true }
+			} else { true }
+		});
+		!forwards.is_empty()
+	});
+	pending_intercepted_htlcs_legacy.retain(|intercepted_id, htlc_info| {
+		if pending_forward_matches_htlc(&htlc_info) {
+			log_info!(logger, "Removing pending intercepted HTLC with hash {} as it was forwarded to the closed channel {}",
+				payment_hash, channel_id);
+			pending_events_read.retain(|(event, _)| {
+				if let Event::HTLCIntercepted { intercept_id: ev_id, .. } = event {
+					intercepted_id != ev_id
+				} else { true }
+			});
+			false
+		} else { true }
+	});
 }
 
 #[cfg(test)]
@@ -19810,9 +21484,9 @@ mod tests {
 		// indicates there are more HTLCs coming.
 		let cur_height = CHAN_CONFIRM_DEPTH + 1; // route_payment calls send_payment, which adds 1 to the current height. So we do the same here to match.
 		let session_privs = nodes[0].node.test_add_new_pending_payment(our_payment_hash,
-			RecipientOnionFields::secret_only(payment_secret), payment_id, &mpp_route).unwrap();
+			RecipientOnionFields::secret_only(payment_secret, 200_000), payment_id, &mpp_route).unwrap();
 		nodes[0].node.test_send_payment_along_path(&mpp_route.paths[0], &our_payment_hash,
-			RecipientOnionFields::secret_only(payment_secret), 200_000, cur_height, payment_id, &None, session_privs[0]).unwrap();
+			RecipientOnionFields::secret_only(payment_secret, 200_000), cur_height, payment_id, &None, session_privs[0]).unwrap();
 		check_added_monitors(&nodes[0], 1);
 		let mut events = nodes[0].node.get_and_clear_pending_msg_events();
 		assert_eq!(events.len(), 1);
@@ -19820,8 +21494,8 @@ mod tests {
 
 		// Next, send a keysend payment with the same payment_hash and make sure it fails.
 		nodes[0].node.send_spontaneous_payment(
-			Some(payment_preimage), RecipientOnionFields::spontaneous_empty(),
-			PaymentId(payment_preimage.0), route.route_params.clone().unwrap(), Retry::Attempts(0)
+			Some(payment_preimage), RecipientOnionFields::spontaneous_empty(100_000),
+			PaymentId(payment_preimage.0), route.route_params.clone(), Retry::Attempts(0)
 		).unwrap();
 		check_added_monitors(&nodes[0], 1);
 		let mut events = nodes[0].node.get_and_clear_pending_msg_events();
@@ -19848,7 +21522,7 @@ mod tests {
 
 		// Send the second half of the original MPP payment.
 		nodes[0].node.test_send_payment_along_path(&mpp_route.paths[1], &our_payment_hash,
-			RecipientOnionFields::secret_only(payment_secret), 200_000, cur_height, payment_id, &None, session_privs[1]).unwrap();
+			RecipientOnionFields::secret_only(payment_secret, 200_000), cur_height, payment_id, &None, session_privs[1]).unwrap();
 		check_added_monitors(&nodes[0], 1);
 		let mut events = nodes[0].node.get_and_clear_pending_msg_events();
 		assert_eq!(events.len(), 1);
@@ -19938,7 +21612,7 @@ mod tests {
 			PaymentParameters::for_keysend(expected_route.last().unwrap().node.get_our_node_id(),
 			TEST_FINAL_CLTV, false), 100_000);
 		nodes[0].node.send_spontaneous_payment(
-			Some(payment_preimage), RecipientOnionFields::spontaneous_empty(),
+			Some(payment_preimage), RecipientOnionFields::spontaneous_empty(100_000),
 			PaymentId(payment_preimage.0), route_params.clone(), Retry::Attempts(0)
 		).unwrap();
 		check_added_monitors(&nodes[0], 1);
@@ -19976,8 +21650,8 @@ mod tests {
 			None, nodes[0].logger, &scorer, &Default::default(), &random_seed_bytes
 		).unwrap();
 		let payment_hash = nodes[0].node.send_spontaneous_payment(
-			Some(payment_preimage), RecipientOnionFields::spontaneous_empty(),
-			PaymentId(payment_preimage.0), route.route_params.clone().unwrap(), Retry::Attempts(0)
+			Some(payment_preimage), RecipientOnionFields::spontaneous_empty(100_000),
+			PaymentId(payment_preimage.0), route.route_params.clone(), Retry::Attempts(0)
 		).unwrap();
 	check_added_monitors(&nodes[0], 1);
 		let mut events = nodes[0].node.get_and_clear_pending_msg_events();
@@ -19989,7 +21663,7 @@ mod tests {
 		// Next, attempt a regular payment and make sure it fails.
 		let payment_secret = PaymentSecret([43; 32]);
 		nodes[0].node.send_payment_with_route(route.clone(), payment_hash,
-			RecipientOnionFields::secret_only(payment_secret), PaymentId(payment_hash.0)).unwrap();
+			RecipientOnionFields::secret_only(payment_secret, 100_000), PaymentId(payment_hash.0)).unwrap();
 		check_added_monitors(&nodes[0], 1);
 		let mut events = nodes[0].node.get_and_clear_pending_msg_events();
 		assert_eq!(events.len(), 1);
@@ -20019,8 +21693,8 @@ mod tests {
 		// To start (3), send a keysend payment but don't claim it.
 		let payment_id_1 = PaymentId([44; 32]);
 		let payment_hash = nodes[0].node.send_spontaneous_payment(
-			Some(payment_preimage), RecipientOnionFields::spontaneous_empty(), payment_id_1,
-			route.route_params.clone().unwrap(), Retry::Attempts(0)
+			Some(payment_preimage), RecipientOnionFields::spontaneous_empty(100_000), payment_id_1,
+			route.route_params.clone(), Retry::Attempts(0)
 		).unwrap();
 		check_added_monitors(&nodes[0], 1);
 		let mut events = nodes[0].node.get_and_clear_pending_msg_events();
@@ -20036,7 +21710,7 @@ mod tests {
 		);
 		let payment_id_2 = PaymentId([45; 32]);
 		nodes[0].node.send_spontaneous_payment(
-			Some(payment_preimage), RecipientOnionFields::spontaneous_empty(), payment_id_2, route_params,
+			Some(payment_preimage), RecipientOnionFields::spontaneous_empty(100_000), payment_id_2, route_params,
 			Retry::Attempts(0)
 		).unwrap();
 		check_added_monitors(&nodes[0], 1);
@@ -20094,9 +21768,9 @@ mod tests {
 		let test_preimage = PaymentPreimage([42; 32]);
 		let mismatch_payment_hash = PaymentHash([43; 32]);
 		let session_privs = nodes[0].node.test_add_new_pending_payment(mismatch_payment_hash,
-			RecipientOnionFields::spontaneous_empty(), PaymentId(mismatch_payment_hash.0), &route).unwrap();
+			RecipientOnionFields::spontaneous_empty(10_000), PaymentId(mismatch_payment_hash.0), &route).unwrap();
 		nodes[0].node.test_send_payment_internal(&route, mismatch_payment_hash,
-			RecipientOnionFields::spontaneous_empty(), Some(test_preimage), PaymentId(mismatch_payment_hash.0), None, session_privs).unwrap();
+			RecipientOnionFields::spontaneous_empty(10_000), Some(test_preimage), PaymentId(mismatch_payment_hash.0), session_privs).unwrap();
 		check_added_monitors(&nodes[0], 1);
 
 		let updates = get_htlc_update_msgs(&nodes[0], &nodes[1].node.get_our_node_id());
@@ -20138,9 +21812,10 @@ mod tests {
 		route.paths[1].hops[0].pubkey = nodes[2].node.get_our_node_id();
 		route.paths[1].hops[0].short_channel_id = chan_2_id;
 		route.paths[1].hops[1].short_channel_id = chan_4_id;
+		route.route_params.final_value_msat *= 2;
 
 		nodes[0].node.send_payment_with_route(route, payment_hash,
-			RecipientOnionFields::spontaneous_empty(), PaymentId(payment_hash.0)).unwrap();
+			RecipientOnionFields::spontaneous_empty(200000), PaymentId(payment_hash.0)).unwrap();
 		let events = nodes[0].node.get_and_clear_pending_events();
 		assert_eq!(events.len(), 1);
 		match events[0] {
@@ -20285,7 +21960,7 @@ mod tests {
 		let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
 		let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
 
-		let (_, payment_hash, payment_secret) = get_payment_preimage_hash!(&nodes[0]);
+		let (_, payment_hash, payment_secret) = get_payment_preimage_hash(&nodes[0], None, None);
 		let payment_data = msgs::FinalOnionHopData {
 			payment_secret,
 			total_msat: 100_000,
@@ -20295,7 +21970,7 @@ mod tests {
 		// payment verification fails as expected.
 		let mut bad_payment_hash = payment_hash.clone();
 		bad_payment_hash.0[0] += 1;
-		match inbound_payment::verify(bad_payment_hash, &payment_data, nodes[0].node.highest_seen_timestamp.load(Ordering::Acquire) as u64, &nodes[0].node.inbound_payment_key, &nodes[0].logger) {
+		match inbound_payment::verify(bad_payment_hash, &payment_data, None, nodes[0].node.highest_seen_timestamp.load(Ordering::Acquire) as u64, &nodes[0].node.inbound_payment_key, &nodes[0].logger) {
 			Ok(_) => panic!("Unexpected ok"),
 			Err(()) => {
 				nodes[0].logger.assert_log_contains("lightning::ln::inbound_payment", "Failing HTLC with user-generated payment_hash", 1);
@@ -20303,7 +21978,7 @@ mod tests {
 		}
 
 		// Check that using the original payment hash succeeds.
-		assert!(inbound_payment::verify(payment_hash, &payment_data, nodes[0].node.highest_seen_timestamp.load(Ordering::Acquire) as u64, &nodes[0].node.inbound_payment_key, &nodes[0].logger).is_ok());
+		assert!(inbound_payment::verify(payment_hash, &payment_data, None, nodes[0].node.highest_seen_timestamp.load(Ordering::Acquire) as u64, &nodes[0].node.inbound_payment_key, &nodes[0].logger).is_ok());
 	}
 
 	fn check_not_connected_to_peer_error<T>(
@@ -20315,13 +21990,13 @@ mod tests {
 
 	#[rustfmt::skip]
 	fn check_unkown_peer_error<T>(res_err: Result<T, APIError>, expected_public_key: PublicKey) {
-		let expected_message = format!("Can't find a peer matching the passed counterparty node_id {}", expected_public_key);
+		let expected_message = format!("No such peer for the passed counterparty_node_id {}", expected_public_key);
 		check_api_error_message(expected_message, res_err)
 	}
 
 	#[rustfmt::skip]
 	fn check_channel_unavailable_error<T>(res_err: Result<T, APIError>, expected_channel_id: ChannelId, peer_node_id: PublicKey) {
-		let expected_message = format!("Channel with id {} not found for the passed counterparty node_id {}", expected_channel_id, peer_node_id);
+		let expected_message = format!("No such channel_id {} for the passed counterparty_node_id {}", expected_channel_id, peer_node_id);
 		check_api_error_message(expected_message, res_err)
 	}
 
@@ -20779,7 +22454,7 @@ pub mod bench {
 	use crate::chain::Listen;
 	use crate::events::Event;
 	use crate::ln::channelmanager::{
-		BestBlock, ChainParameters, ChannelManager, PaymentHash, PaymentId, PaymentPreimage,
+		BlockLocator, ChainParameters, ChannelManager, PaymentHash, PaymentId, PaymentPreimage,
 		RecipientOnionFields, Retry,
 	};
 	use crate::ln::functional_test_utils::*;
@@ -20863,20 +22538,20 @@ pub mod bench {
 
 		let seed_a = [1u8; 32];
 		let keys_manager_a = KeysManager::new(&seed_a, 42, 42, true);
-		let chain_monitor_a = ChainMonitor::new(None, &tx_broadcaster, &logger_a, &fee_estimator, &persister_a, &keys_manager_a, keys_manager_a.get_peer_storage_key());
+		let chain_monitor_a = ChainMonitor::new(None, &tx_broadcaster, &logger_a, &fee_estimator, &persister_a, &keys_manager_a, keys_manager_a.get_peer_storage_key(), false);
 		let node_a = ChannelManager::new(&fee_estimator, &chain_monitor_a, &tx_broadcaster, &router, &message_router, &logger_a, &keys_manager_a, &keys_manager_a, &keys_manager_a, config.clone(), ChainParameters {
 			network,
-			best_block: BestBlock::from_network(network),
+			best_block: BlockLocator::from_network(network),
 		}, genesis_block.header.time);
 		let node_a_holder = ANodeHolder { node: &node_a };
 
 		let logger_b = test_utils::TestLogger::with_id("node a".to_owned());
 		let seed_b = [2u8; 32];
 		let keys_manager_b = KeysManager::new(&seed_b, 42, 42, true);
-		let chain_monitor_b = ChainMonitor::new(None, &tx_broadcaster, &logger_a, &fee_estimator, &persister_b, &keys_manager_b, keys_manager_b.get_peer_storage_key());
+		let chain_monitor_b = ChainMonitor::new(None, &tx_broadcaster, &logger_a, &fee_estimator, &persister_b, &keys_manager_b, keys_manager_b.get_peer_storage_key(), false);
 		let node_b = ChannelManager::new(&fee_estimator, &chain_monitor_b, &tx_broadcaster, &router, &message_router, &logger_b, &keys_manager_b, &keys_manager_b, &keys_manager_b, config.clone(), ChainParameters {
 			network,
-			best_block: BestBlock::from_network(network),
+			best_block: BlockLocator::from_network(network),
 		}, genesis_block.header.time);
 		let node_b_holder = ANodeHolder { node: &node_b };
 
@@ -20930,7 +22605,7 @@ pub mod bench {
 
 		assert_eq!(&tx_broadcaster.txn_broadcasted.lock().unwrap()[..], &[tx.clone()]);
 
-		let block = create_dummy_block(BestBlock::from_network(network).block_hash, 42, vec![tx]);
+		let block = create_dummy_block(BlockLocator::from_network(network).block_hash, 42, vec![tx]);
 		Listen::block_connected(&node_a, &block, 1);
 		Listen::block_connected(&node_b, &block, 1);
 
@@ -20976,9 +22651,10 @@ pub mod bench {
 				payment_preimage.0[0..8].copy_from_slice(&payment_count.to_le_bytes());
 				payment_count += 1;
 				let payment_hash = PaymentHash(Sha256::hash(&payment_preimage.0[..]).to_byte_array());
-				let payment_secret = $node_b.create_inbound_payment_for_hash(payment_hash, None, 7200, None).unwrap();
+				let (payment_secret, _no_payment_metadata) =
+					$node_b.create_inbound_payment_for_hash(payment_hash, None, 7200, None, None).unwrap();
 
-				$node_a.send_payment(payment_hash, RecipientOnionFields::secret_only(payment_secret),
+				$node_a.send_payment(payment_hash, RecipientOnionFields::secret_only(payment_secret, 10_000),
 					PaymentId(payment_hash.0),
 					RouteParameters::from_payment_params_and_value(payment_params, 10_000),
 					Retry::Attempts(0)).unwrap();

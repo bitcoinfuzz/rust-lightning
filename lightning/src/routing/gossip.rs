@@ -57,7 +57,7 @@ use core::{cmp, fmt};
 
 pub use lightning_types::routing::RoutingFees;
 
-#[cfg(feature = "std")]
+#[cfg(all(feature = "std", not(fuzzing)))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// We remove stale channel directional info two weeks after the last update, per BOLT 7's
@@ -843,7 +843,7 @@ impl<G: Deref<Target = NetworkGraph<L>>, U: UtxoLookup, L: Logger> BaseMessageHa
 		let mut gossip_start_time = 0;
 		#[allow(unused)]
 		let should_sync = self.should_request_full_sync();
-		#[cfg(feature = "std")]
+		#[cfg(all(feature = "std", not(fuzzing)))]
 		{
 			gossip_start_time = SystemTime::now()
 				.duration_since(UNIX_EPOCH)
@@ -1350,7 +1350,7 @@ impl EffectiveCapacity {
 	}
 }
 
-impl_writeable_tlv_based!(RoutingFees, {
+impl_ser_tlv_based!(RoutingFees, {
 	(0, base_msat, required),
 	(2, proportional_millionths, required)
 });
@@ -1765,12 +1765,13 @@ impl<L: Logger> PartialEq for NetworkGraph<L> {
 ///
 /// We over-allocate by a bit because ~15% more is better than the double we get if we're slightly
 /// too low.
-const CHAN_COUNT_ESTIMATE: usize = 63_000;
+pub const CHAN_COUNT_ESTIMATE: usize = 63_000;
+
 /// In Jan, 2026 there were about 17K nodes
 ///
 /// We over-allocate by a bit because 15% more is better than the double we get if we're slightly
 /// too low.
-const NODE_COUNT_ESTIMATE: usize = 20_000;
+pub const NODE_COUNT_ESTIMATE: usize = 20_000;
 
 impl<L: Logger> NetworkGraph<L> {
 	/// Creates a new, empty, network graph.
@@ -2014,9 +2015,9 @@ impl<L: Logger> NetworkGraph<L> {
 		&self, short_channel_id: u64, capacity_sats: Option<u64>, timestamp: u64,
 		features: ChannelFeatures, node_id_1: NodeId, node_id_2: NodeId,
 	) -> Result<(), LightningError> {
-		if node_id_1 == node_id_2 {
+		if node_id_1 >= node_id_2 {
 			return Err(LightningError {
-				err: "Channel announcement node had a channel with itself".to_owned(),
+				err: "node_ids in channel_announcements must be sorted".to_owned(),
 				action: ErrorAction::IgnoreError,
 			});
 		};
@@ -2123,6 +2124,13 @@ impl<L: Logger> NetworkGraph<L> {
 	) -> Result<(), LightningError> {
 		let channels = self.channels.read().unwrap();
 
+		if msg.node_id_1 >= msg.node_id_2 {
+			return Err(LightningError {
+				err: "node_ids in channel_announcements must be sorted".to_owned(),
+				action: ErrorAction::IgnoreError,
+			});
+		}
+
 		if let Some(chan) = channels.get(&msg.short_channel_id) {
 			if chan.capacity_sats.is_some() {
 				// If we'd previously looked up the channel on-chain and checked the script
@@ -2195,7 +2203,7 @@ impl<L: Logger> NetworkGraph<L> {
 
 		#[allow(unused_mut, unused_assignments)]
 		let mut announcement_received_time = 0;
-		#[cfg(feature = "std")]
+		#[cfg(all(feature = "std", not(fuzzing)))]
 		{
 			announcement_received_time = SystemTime::now()
 				.duration_since(UNIX_EPOCH)
@@ -2235,11 +2243,11 @@ impl<L: Logger> NetworkGraph<L> {
 	///
 	/// The channel and any node for which this was their last channel are removed from the graph.
 	pub fn channel_failed_permanent(&self, short_channel_id: u64) {
-		#[cfg(feature = "std")]
+		#[cfg(all(feature = "std", not(fuzzing)))]
 		let current_time_unix = Some(
 			SystemTime::now().duration_since(UNIX_EPOCH).expect("Time must be > 1970").as_secs(),
 		);
-		#[cfg(not(feature = "std"))]
+		#[cfg(any(not(feature = "std"), fuzzing))]
 		let current_time_unix = None;
 
 		self.channel_failed_permanent_with_time(short_channel_id, current_time_unix)
@@ -2262,11 +2270,11 @@ impl<L: Logger> NetworkGraph<L> {
 	/// Marks a node in the graph as permanently failed, effectively removing it and its channels
 	/// from local storage.
 	pub fn node_failed_permanent(&self, node_id: &PublicKey) {
-		#[cfg(feature = "std")]
+		#[cfg(all(feature = "std", not(fuzzing)))]
 		let current_time_unix = Some(
 			SystemTime::now().duration_since(UNIX_EPOCH).expect("Time must be > 1970").as_secs(),
 		);
-		#[cfg(not(feature = "std"))]
+		#[cfg(any(not(feature = "std"), fuzzing))]
 		let current_time_unix = None;
 
 		let node_id = NodeId::from_pubkey(node_id);
@@ -2303,7 +2311,6 @@ impl<L: Logger> NetworkGraph<L> {
 		}
 	}
 
-	#[cfg(feature = "std")]
 	/// Removes information about channels that we haven't heard any updates about in some time.
 	/// This can be used regularly to prune the network graph of channels that likely no longer
 	/// exist.
@@ -2320,6 +2327,7 @@ impl<L: Logger> NetworkGraph<L> {
 	///
 	/// This method is only available with the `std` feature. See
 	/// [`NetworkGraph::remove_stale_channels_and_tracking_with_time`] for non-`std` use.
+	#[cfg(all(feature = "std", not(fuzzing)))]
 	pub fn remove_stale_channels_and_tracking(&self) {
 		let time =
 			SystemTime::now().duration_since(UNIX_EPOCH).expect("Time must be > 1970").as_secs();
@@ -2403,10 +2411,10 @@ impl<L: Logger> NetworkGraph<L> {
 			if let Some(time) = time {
 				current_time_unix.saturating_sub(*time) < REMOVED_ENTRIES_TRACKING_AGE_LIMIT_SECS
 			} else {
-				// NOTE: In the case of non-`std`, we won't have access to the current UNIX time at the time of removal,
-				// so we'll just set the removal time here to the current UNIX time on the very next invocation
-				// of this function.
-				#[cfg(not(feature = "std"))]
+				// NOTE: In the case of non-`std` or fuzzing, we won't have access to the current UNIX
+				// time at the time of removal, so we'll just set the removal time here to the current
+				// UNIX time on the very next invocation of this function.
+				#[cfg(any(not(feature = "std"), fuzzing))]
 				{
 					let mut tracked_time = Some(current_time_unix);
 					core::mem::swap(time, &mut tracked_time);
@@ -2476,7 +2484,7 @@ impl<L: Logger> NetworkGraph<L> {
 			});
 		}
 
-		#[cfg(all(feature = "std", not(test), not(feature = "_test_utils")))]
+		#[cfg(all(feature = "std", not(test), not(feature = "_test_utils"), not(fuzzing)))]
 		{
 			// Note that many tests rely on being able to set arbitrarily old timestamps, thus we
 			// disable this check during tests!
@@ -2831,8 +2839,15 @@ pub(crate) mod tests {
 	pub(crate) fn get_signed_channel_announcement<F: Fn(&mut UnsignedChannelAnnouncement)>(
 		f: F, node_1_key: &SecretKey, node_2_key: &SecretKey, secp_ctx: &Secp256k1<secp256k1::All>,
 	) -> ChannelAnnouncement {
-		let node_id_1 = PublicKey::from_secret_key(&secp_ctx, node_1_key);
-		let node_id_2 = PublicKey::from_secret_key(&secp_ctx, node_2_key);
+		let mut node_id_1 = NodeId::from_pubkey(&PublicKey::from_secret_key(&secp_ctx, node_1_key));
+		let mut node_id_2 = NodeId::from_pubkey(&PublicKey::from_secret_key(&secp_ctx, node_2_key));
+		let mut signer_1 = node_1_key;
+		let mut signer_2 = node_2_key;
+		if node_id_1 > node_id_2 {
+			core::mem::swap(&mut node_id_1, &mut node_id_2);
+			core::mem::swap(&mut signer_1, &mut signer_2);
+		}
+
 		let node_1_btckey = &SecretKey::from_slice(&[40; 32]).unwrap();
 		let node_2_btckey = &SecretKey::from_slice(&[39; 32]).unwrap();
 
@@ -2840,8 +2855,8 @@ pub(crate) mod tests {
 			features: channelmanager::provided_channel_features(&UserConfig::default()),
 			chain_hash: ChainHash::using_genesis_block(Network::Testnet),
 			short_channel_id: 0,
-			node_id_1: NodeId::from_pubkey(&node_id_1),
-			node_id_2: NodeId::from_pubkey(&node_id_2),
+			node_id_1,
+			node_id_2,
 			bitcoin_key_1: NodeId::from_pubkey(&PublicKey::from_secret_key(
 				&secp_ctx,
 				node_1_btckey,
@@ -2855,8 +2870,8 @@ pub(crate) mod tests {
 		f(&mut unsigned_announcement);
 		let msghash = hash_to_message!(&Sha256dHash::hash(&unsigned_announcement.encode()[..])[..]);
 		ChannelAnnouncement {
-			node_signature_1: secp_ctx.sign_ecdsa(&msghash, node_1_key),
-			node_signature_2: secp_ctx.sign_ecdsa(&msghash, node_2_key),
+			node_signature_1: secp_ctx.sign_ecdsa(&msghash, signer_1),
+			node_signature_2: secp_ctx.sign_ecdsa(&msghash, signer_2),
 			bitcoin_signature_1: secp_ctx.sign_ecdsa(&msghash, node_1_btckey),
 			bitcoin_signature_2: secp_ctx.sign_ecdsa(&msghash, node_2_btckey),
 			contents: unsigned_announcement,
@@ -3126,7 +3141,7 @@ pub(crate) mod tests {
 			.handle_channel_announcement(Some(node_1_pubkey), &channel_to_itself_announcement)
 		{
 			Ok(_) => panic!(),
-			Err(e) => assert_eq!(e.err, "Channel announcement node had a channel with itself"),
+			Err(e) => assert_eq!(e.err, "node_ids in channel_announcements must be sorted"),
 		};
 
 		// Test that channel announcements with the wrong chain hash are ignored (network graph is testnet,

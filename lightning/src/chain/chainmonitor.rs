@@ -37,7 +37,7 @@ use crate::chain::channelmonitor::{
 	WithChannelMonitor,
 };
 use crate::chain::transaction::{OutPoint, TransactionData};
-use crate::chain::{BestBlock, ChannelMonitorUpdateStatus, WatchedOutput};
+use crate::chain::{BlockLocator, ChannelMonitorUpdateStatus, WatchedOutput};
 use crate::events::{self, Event, EventHandler, ReplayEvent};
 use crate::ln::channel_state::ChannelDetails;
 #[cfg(peer_storage)]
@@ -51,20 +51,28 @@ use crate::sign::ecdsa::EcdsaChannelSigner;
 use crate::sign::{EntropySource, PeerStorageKey, SignerProvider};
 use crate::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard};
 use crate::types::features::{InitFeatures, NodeFeatures};
-use crate::util::async_poll::{MaybeSend, MaybeSync};
 use crate::util::errors::APIError;
 use crate::util::logger::{Logger, WithContext};
-use crate::util::native_async::FutureSpawner;
+use crate::util::native_async::{FutureSpawner, MaybeSend, MaybeSync};
 use crate::util::persist::{KVStore, MonitorName, MonitorUpdatingPersisterAsync};
 #[cfg(peer_storage)]
 use crate::util::ser::{VecWriter, Writeable};
 use crate::util::wakers::{Future, Notifier};
 
+use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 #[cfg(peer_storage)]
 use core::iter::Cycle;
 use core::ops::Deref;
 use core::sync::atomic::{AtomicUsize, Ordering};
+
+/// A pending operation queued for later execution when `ChainMonitor` is in deferred mode.
+enum PendingMonitorOp<ChannelSigner: EcdsaChannelSigner> {
+	/// A new monitor to insert and persist.
+	NewMonitor { channel_id: ChannelId, monitor: ChannelMonitor<ChannelSigner> },
+	/// An update to apply and persist.
+	Update { channel_id: ChannelId, update: ChannelMonitorUpdate },
+}
 
 /// `Persist` defines behavior for persisting channel monitors: this could mean
 /// writing once to disk, and/or uploading to one or more backup services.
@@ -83,8 +91,10 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 ///    the background with [`ChainMonitor::list_pending_monitor_updates`] and
 ///    [`ChainMonitor::get_monitor`].
 ///
-///    Once a full [`ChannelMonitor`] has been persisted, all pending updates for that channel can
-///    be marked as complete via [`ChainMonitor::channel_monitor_updated`].
+///    Each pending update must be individually marked as complete by calling
+///    [`ChainMonitor::channel_monitor_updated`] with the corresponding update ID. Note that
+///    persisting a full [`ChannelMonitor`] covers all prior updates, but each update ID still
+///    needs to be marked complete separately.
 ///
 ///    If at some point no further progress can be made towards persisting the pending updates, the
 ///    node should simply shut down.
@@ -371,6 +381,13 @@ pub struct ChainMonitor<
 
 	#[cfg(peer_storage)]
 	our_peerstorage_encryption_key: PeerStorageKey,
+
+	/// When `true`, [`chain::Watch`] operations are queued rather than executed immediately.
+	deferred: bool,
+	/// Queued monitor operations awaiting flush. Unused when `deferred` is `false`.
+	pending_ops: Mutex<VecDeque<PendingMonitorOp<ChannelSigner>>>,
+	/// Guards [`Self::flush`] so that concurrent calls are serialized.
+	flush_lock: Mutex<()>,
 }
 
 impl<
@@ -393,11 +410,23 @@ where
 	///
 	/// Note that async monitor updating is considered beta, and bugs may be triggered by its use.
 	///
+	/// When `deferred` is `true`, [`chain::Watch::watch_channel`] and
+	/// [`chain::Watch::update_channel`] calls are not executed immediately. Instead, they are
+	/// queued internally and must be flushed by the caller via [`Self::flush`]. Use
+	/// [`Self::pending_operation_count`] to check how many operations are queued, then call
+	/// [`Self::flush`] to process them. This allows the caller to ensure that the
+	/// [`ChannelManager`] is persisted before its associated monitors, avoiding the risk of
+	/// force closures from a crash between monitor and channel manager persistence.
+	///
+	/// When `deferred` is `false`, monitor operations are executed inline as usual.
+	///
+	/// [`ChannelManager`]: crate::ln::channelmanager::ChannelManager
+	///
 	/// This is not exported to bindings users as async is not supported outside of Rust.
 	pub fn new_async_beta(
 		chain_source: Option<C>, broadcaster: T, logger: L, feeest: F,
 		persister: MonitorUpdatingPersisterAsync<K, S, L, ES, SP, T, F>, _entropy_source: ES,
-		_our_peerstorage_encryption_key: PeerStorageKey,
+		_our_peerstorage_encryption_key: PeerStorageKey, deferred: bool,
 	) -> Self {
 		let event_notifier = Arc::new(Notifier::new());
 		Self {
@@ -414,6 +443,9 @@ where
 			pending_send_only_events: Mutex::new(Vec::new()),
 			#[cfg(peer_storage)]
 			our_peerstorage_encryption_key: _our_peerstorage_encryption_key,
+			deferred,
+			pending_ops: Mutex::new(VecDeque::new()),
+			flush_lock: Mutex::new(()),
 		}
 	}
 }
@@ -523,7 +555,7 @@ where
 				channel_id_bytes[2],
 				channel_id_bytes[3],
 			]);
-			channel_id_u32.wrapping_add(best_height.unwrap_or_default())
+			best_height.map(|height| channel_id_u32.wrapping_add(height))
 		};
 
 		let partition_factor = if channel_count < 15 {
@@ -533,7 +565,9 @@ where
 		};
 
 		let has_pending_claims = monitor_state.monitor.has_pending_claims();
-		if has_pending_claims || get_partition_key(channel_id) % partition_factor == 0 {
+		if has_pending_claims
+			|| get_partition_key(channel_id).is_some_and(|key| key % partition_factor == 0)
+		{
 			log_trace!(logger, "Syncing Channel Monitor");
 			// Even though we don't track monitor updates from chain-sync as pending, we still want
 			// updates per-channel to be well-ordered so that users don't see a
@@ -598,12 +632,22 @@ where
 	/// is obtained by the [`ChannelManager`] through [`NodeSigner`] to decrypt peer backups.
 	/// Using an inconsistent or incorrect key will result in the inability to decrypt previously encrypted backups.
 	///
+	/// When `deferred` is `true`, [`chain::Watch::watch_channel`] and
+	/// [`chain::Watch::update_channel`] calls are not executed immediately. Instead, they are
+	/// queued internally and must be flushed by the caller via [`Self::flush`]. Use
+	/// [`Self::pending_operation_count`] to check how many operations are queued, then call
+	/// [`Self::flush`] to process them. This allows the caller to ensure that the
+	/// [`ChannelManager`] is persisted before its associated monitors, avoiding the risk of
+	/// force closures from a crash between monitor and channel manager persistence.
+	///
+	/// When `deferred` is `false`, monitor operations are executed inline as usual.
+	///
 	/// [`NodeSigner`]: crate::sign::NodeSigner
 	/// [`NodeSigner::get_peer_storage_key`]: crate::sign::NodeSigner::get_peer_storage_key
 	/// [`ChannelManager`]: crate::ln::channelmanager::ChannelManager
 	pub fn new(
 		chain_source: Option<C>, broadcaster: T, logger: L, feeest: F, persister: P,
-		_entropy_source: ES, _our_peerstorage_encryption_key: PeerStorageKey,
+		_entropy_source: ES, _our_peerstorage_encryption_key: PeerStorageKey, deferred: bool,
 	) -> Self {
 		Self {
 			monitors: RwLock::new(new_hash_map()),
@@ -619,6 +663,9 @@ where
 			pending_send_only_events: Mutex::new(Vec::new()),
 			#[cfg(peer_storage)]
 			our_peerstorage_encryption_key: _our_peerstorage_encryption_key,
+			deferred,
+			pending_ops: Mutex::new(VecDeque::new()),
+			flush_lock: Mutex::new(()),
 		}
 	}
 
@@ -646,7 +693,7 @@ where
 		ret
 	}
 
-	/// Gets the [`LockedChannelMonitor`] for a given funding outpoint, returning an `Err` if no
+	/// Gets the [`LockedChannelMonitor`] for a given channel ID, returning an `Err` if no
 	/// such [`ChannelMonitor`] is currently being monitored for.
 	///
 	/// Note that the result holds a mutex over our monitor set, and should not be held
@@ -662,7 +709,7 @@ where
 		}
 	}
 
-	/// Lists the funding outpoint and channel ID of each [`ChannelMonitor`] being monitored.
+	/// Lists the channel ID of each [`ChannelMonitor`] being monitored.
 	///
 	/// Note that [`ChannelMonitor`]s are not removed when a channel is closed as they are always
 	/// monitoring for on-chain state resolutions.
@@ -719,7 +766,7 @@ where
 	/// Note that we don't care about calls to [`Persist::update_persisted_channel`] where no
 	/// [`ChannelMonitorUpdate`] was provided.
 	///
-	/// Returns an [`APIError::APIMisuseError`] if `funding_txo` does not match any currently
+	/// Returns an [`APIError::APIMisuseError`] if `channel_id` does not match any currently
 	/// registered [`ChannelMonitor`]s.
 	pub fn channel_monitor_updated(
 		&self, channel_id: ChannelId, completed_update_id: u64,
@@ -1038,7 +1085,7 @@ where
 		&self, channel_id: ChannelId, monitor: ChannelMonitor<ChannelSigner>,
 	) -> Result<ChannelMonitorUpdateStatus, ()> {
 		if !monitor.written_by_0_1_or_later() {
-			return chain::Watch::watch_channel(self, channel_id, monitor);
+			return self.watch_channel_internal(channel_id, monitor);
 		}
 
 		let logger = WithChannelMonitor::from(&self.logger, &monitor, None);
@@ -1057,6 +1104,284 @@ where
 		entry.insert(MonitorHolder { monitor, pending_monitor_updates: Mutex::new(Vec::new()) });
 
 		Ok(ChannelMonitorUpdateStatus::Completed)
+	}
+
+	fn watch_channel_internal(
+		&self, channel_id: ChannelId, monitor: ChannelMonitor<ChannelSigner>,
+	) -> Result<ChannelMonitorUpdateStatus, ()> {
+		let logger = WithChannelMonitor::from(&self.logger, &monitor, None);
+		let mut monitors = self.monitors.write().unwrap();
+		let entry = match monitors.entry(channel_id) {
+			hash_map::Entry::Occupied(_) => {
+				log_error!(logger, "Failed to add new channel data: channel monitor for given channel ID is already present");
+				return Err(());
+			},
+			hash_map::Entry::Vacant(e) => e,
+		};
+		log_trace!(logger, "Got new ChannelMonitor");
+		let update_id = monitor.get_latest_update_id();
+		let mut pending_monitor_updates = Vec::new();
+		let persist_res = self.persister.persist_new_channel(monitor.persistence_key(), &monitor);
+		match persist_res {
+			ChannelMonitorUpdateStatus::InProgress => {
+				log_info!(logger, "Persistence of new ChannelMonitor in progress",);
+				pending_monitor_updates.push(update_id);
+			},
+			ChannelMonitorUpdateStatus::Completed => {
+				log_info!(logger, "Persistence of new ChannelMonitor completed",);
+			},
+			ChannelMonitorUpdateStatus::UnrecoverableError => {
+				let err_str = "ChannelMonitor[Update] persistence failed unrecoverably. This indicates we cannot continue normal operation and must shut down.";
+				log_error!(logger, "{}", err_str);
+				panic!("{}", err_str);
+			},
+		}
+		if let Some(ref chain_source) = self.chain_source {
+			monitor.load_outputs_to_watch(chain_source, &self.logger);
+		}
+		entry.insert(MonitorHolder {
+			monitor,
+			pending_monitor_updates: Mutex::new(pending_monitor_updates),
+		});
+		Ok(persist_res)
+	}
+
+	fn update_channel_internal(
+		&self, channel_id: ChannelId, update: &ChannelMonitorUpdate,
+	) -> ChannelMonitorUpdateStatus {
+		// `ChannelMonitorUpdate`'s `channel_id` is `None` prior to 0.0.121 and all channels in those
+		// versions are V1-established. For 0.0.121+ the `channel_id` fields is always `Some`.
+		debug_assert_eq!(update.channel_id.unwrap(), channel_id);
+		// Update the monitor that watches the channel referred to by the given outpoint.
+		let monitors = self.monitors.read().unwrap();
+		match monitors.get(&channel_id) {
+			None => {
+				let logger = WithContext::from(&self.logger, None, Some(channel_id), None);
+				log_error!(logger, "Failed to update channel monitor: no such monitor registered");
+
+				// We should never ever trigger this from within ChannelManager. Technically a
+				// user could use this object with some proxying in between which makes this
+				// possible, but in tests and fuzzing, this should be a panic.
+				#[cfg(debug_assertions)]
+				panic!("ChannelManager generated a channel update for a channel that was not yet registered!");
+				#[cfg(not(debug_assertions))]
+				ChannelMonitorUpdateStatus::InProgress
+			},
+			Some(monitor_state) => {
+				let monitor = &monitor_state.monitor;
+				let logger = WithChannelMonitor::from(&self.logger, &monitor, None);
+				log_trace!(logger, "Updating ChannelMonitor to id {}", update.update_id,);
+
+				// We hold a `pending_monitor_updates` lock through `update_monitor` to ensure we
+				// have well-ordered updates from the users' point of view. See the
+				// `pending_monitor_updates` docs for more.
+				let mut pending_monitor_updates =
+					monitor_state.pending_monitor_updates.lock().unwrap();
+				let update_res = monitor.update_monitor(
+					update,
+					&self.broadcaster,
+					&self.fee_estimator,
+					&self.logger,
+				);
+
+				let update_id = update.update_id;
+				let persist_res = if update_res.is_err() {
+					// Even if updating the monitor returns an error, the monitor's state will
+					// still be changed. Therefore, we should persist the updated monitor despite the error.
+					// We don't want to persist a `monitor_update` which results in a failure to apply later
+					// while reading `channel_monitor` with updates from storage. Instead, we should persist
+					// the entire `channel_monitor` here.
+					log_warn!(logger, "Failed to update ChannelMonitor. Going ahead and persisting the entire ChannelMonitor");
+					self.persister.update_persisted_channel(
+						monitor.persistence_key(),
+						None,
+						monitor,
+					)
+				} else {
+					self.persister.update_persisted_channel(
+						monitor.persistence_key(),
+						Some(update),
+						monitor,
+					)
+				};
+				match persist_res {
+					ChannelMonitorUpdateStatus::InProgress => {
+						pending_monitor_updates.push(update_id);
+						log_debug!(
+							logger,
+							"Persistence of ChannelMonitorUpdate id {:?} in progress",
+							update_id,
+						);
+					},
+					ChannelMonitorUpdateStatus::Completed => {
+						log_debug!(
+							logger,
+							"Persistence of ChannelMonitorUpdate id {:?} completed",
+							update_id,
+						);
+					},
+					ChannelMonitorUpdateStatus::UnrecoverableError => {
+						// Take the monitors lock for writing so that we poison it and any future
+						// operations going forward fail immediately.
+						core::mem::drop(pending_monitor_updates);
+						core::mem::drop(monitors);
+						let _poison = self.monitors.write().unwrap();
+						let err_str = "ChannelMonitor[Update] persistence failed unrecoverably. This indicates we cannot continue normal operation and must shut down.";
+						log_error!(logger, "{}", err_str);
+						panic!("{}", err_str);
+					},
+				}
+
+				// We may need to start monitoring for any alternative funding transactions.
+				if let Some(ref chain_source) = self.chain_source {
+					for (funding_outpoint, funding_script) in
+						update.internal_renegotiated_funding_data()
+					{
+						log_trace!(
+							logger,
+							"Registering renegotiated funding outpoint {} with the filter to monitor confirmations and spends",
+							funding_outpoint
+						);
+						chain_source.register_tx(&funding_outpoint.txid, &funding_script);
+						chain_source.register_output(WatchedOutput {
+							block_hash: None,
+							outpoint: funding_outpoint,
+							script_pubkey: funding_script,
+						});
+					}
+				}
+
+				debug_assert!(
+					update_res.is_ok() || monitor.no_further_updates_allowed(),
+					"update_monitor returned Err but channel is not post-close",
+				);
+
+				// We also check update_res.is_err() as a defensive measure: an
+				// error should only occur on a post-close monitor (validated by
+				// the debug_assert above), but we defer here regardless to avoid
+				// returning Completed for a failed update.
+				if (update_res.is_err() || monitor.no_further_updates_allowed())
+					&& persist_res == ChannelMonitorUpdateStatus::Completed
+				{
+					// The channel is post-close (funding spend seen, lockdown, or
+					// holder tx signed). Return InProgress so ChannelManager freezes
+					// the channel until the force-close MonitorEvents are processed.
+					// Push a Completed event into pending_monitor_events so it gets
+					// picked up after the per-monitor events in the next
+					// release_pending_monitor_events call.
+					let funding_txo = monitor.get_funding_txo();
+					let channel_id = monitor.channel_id();
+					self.pending_monitor_events.lock().unwrap().push((
+						funding_txo,
+						channel_id,
+						vec![MonitorEvent::Completed {
+							funding_txo,
+							channel_id,
+							monitor_update_id: monitor.get_latest_update_id(),
+						}],
+						monitor.get_counterparty_node_id(),
+					));
+					log_debug!(
+						logger,
+						"Deferring completion of ChannelMonitorUpdate id {:?} (channel is post-close)",
+						update_id,
+					);
+					ChannelMonitorUpdateStatus::InProgress
+				} else {
+					persist_res
+				}
+			},
+		}
+	}
+
+	/// Returns the number of pending monitor operations queued for later execution.
+	///
+	/// When the `ChainMonitor` is constructed with `deferred` set to `true`,
+	/// [`chain::Watch::watch_channel`] and [`chain::Watch::update_channel`] calls are queued
+	/// instead of being executed immediately. Call this method to determine how many operations
+	/// are waiting, then pass the result to [`Self::flush`] to process them.
+	pub fn pending_operation_count(&self) -> usize {
+		self.pending_ops.lock().unwrap().len()
+	}
+
+	/// Flushes the first `count` pending monitor operations that were queued while the
+	/// `ChainMonitor` operates in deferred mode. `count` must not exceed the number of
+	/// pending operations returned by [`Self::pending_operation_count`].
+	///
+	/// A typical usage pattern is to call [`Self::pending_operation_count`], persist the
+	/// [`ChannelManager`], then pass the count to this method to flush the queued operations.
+	///
+	/// [`ChannelManager`]: crate::ln::channelmanager::ChannelManager
+	pub fn flush(&self, count: usize, logger: &L) {
+		let _guard = self.flush_lock.lock().unwrap();
+		if count == 0 {
+			return;
+		}
+		log_info!(logger, "Flushing up to {} monitor operations", count);
+		for _ in 0..count {
+			let mut queue = self.pending_ops.lock().unwrap();
+			let op = match queue.pop_front() {
+				Some(op) => op,
+				None => {
+					debug_assert!(false, "flush count exceeded queue length");
+					log_error!(logger, "flush count exceeded queue length");
+					return;
+				},
+			};
+
+			let (channel_id, update_id, status) = match op {
+				PendingMonitorOp::NewMonitor { channel_id, monitor } => {
+					let logger = WithChannelMonitor::from(logger, &monitor, None);
+					let update_id = monitor.get_latest_update_id();
+					log_trace!(logger, "Flushing new monitor");
+					// Hold `pending_ops` across the internal call so that
+					// `watch_channel` (which checks `monitors` + `pending_ops`
+					// atomically) cannot race with this insertion.
+					match self.watch_channel_internal(channel_id, monitor) {
+						Ok(status) => {
+							drop(queue);
+							(channel_id, update_id, status)
+						},
+						Err(()) => {
+							// `watch_channel` checks both `pending_ops` and `monitors`
+							// for duplicates before queueing, so this is unreachable.
+							unreachable!();
+						},
+					}
+				},
+				PendingMonitorOp::Update { channel_id, update } => {
+					let logger = WithContext::from(logger, None, Some(channel_id), None);
+					log_trace!(logger, "Flushing monitor update {}", update.update_id);
+					// Release `pending_ops` before the internal call so that
+					// concurrent `update_channel` queuing is not blocked.
+					drop(queue);
+					let update_id = update.update_id;
+					let status = self.update_channel_internal(channel_id, &update);
+					(channel_id, update_id, status)
+				},
+			};
+
+			match status {
+				ChannelMonitorUpdateStatus::Completed => {
+					let logger = WithContext::from(logger, None, Some(channel_id), None);
+					if let Err(e) = self.channel_monitor_updated(channel_id, update_id) {
+						debug_assert!(false, "channel_monitor_updated failed: {:?}", e);
+						log_error!(logger, "channel_monitor_updated failed: {:?}", e);
+					}
+				},
+				ChannelMonitorUpdateStatus::InProgress => {},
+				ChannelMonitorUpdateStatus::UnrecoverableError => {
+					// Neither watch_channel_internal nor update_channel_internal
+					// return UnrecoverableError; they panic on that variant
+					// before it can be returned.
+					unreachable!();
+				},
+			}
+		}
+
+		// A flushed monitor update may have generated new events, so assume we have
+		// some and wake the event processor.
+		self.event_notifier.notify();
 	}
 }
 
@@ -1148,7 +1473,7 @@ where
 		self.event_notifier.notify();
 	}
 
-	fn blocks_disconnected(&self, fork_point: BestBlock) {
+	fn blocks_disconnected(&self, fork_point: BlockLocator) {
 		let monitor_states = self.monitors.read().unwrap();
 		log_debug!(
 			self.logger,
@@ -1272,155 +1597,50 @@ where
 	fn watch_channel(
 		&self, channel_id: ChannelId, monitor: ChannelMonitor<ChannelSigner>,
 	) -> Result<ChannelMonitorUpdateStatus, ()> {
-		let logger = WithChannelMonitor::from(&self.logger, &monitor, None);
-		let mut monitors = self.monitors.write().unwrap();
-		let entry = match monitors.entry(channel_id) {
-			hash_map::Entry::Occupied(_) => {
-				log_error!(logger, "Failed to add new channel data: channel monitor for given channel ID is already present");
-				return Err(());
-			},
-			hash_map::Entry::Vacant(e) => e,
-		};
-		log_trace!(logger, "Got new ChannelMonitor");
-		let update_id = monitor.get_latest_update_id();
-		let mut pending_monitor_updates = Vec::new();
-		let persist_res = self.persister.persist_new_channel(monitor.persistence_key(), &monitor);
-		match persist_res {
-			ChannelMonitorUpdateStatus::InProgress => {
-				log_info!(logger, "Persistence of new ChannelMonitor in progress",);
-				pending_monitor_updates.push(update_id);
-			},
-			ChannelMonitorUpdateStatus::Completed => {
-				log_info!(logger, "Persistence of new ChannelMonitor completed",);
-			},
-			ChannelMonitorUpdateStatus::UnrecoverableError => {
-				let err_str = "ChannelMonitor[Update] persistence failed unrecoverably. This indicates we cannot continue normal operation and must shut down.";
-				log_error!(logger, "{}", err_str);
-				panic!("{}", err_str);
-			},
+		if !self.deferred {
+			return self.watch_channel_internal(channel_id, monitor);
 		}
-		if let Some(ref chain_source) = self.chain_source {
-			monitor.load_outputs_to_watch(chain_source, &self.logger);
+
+		// Atomically check for duplicates in both the pending queue and the
+		// flushed monitor set.
+		let mut pending_ops = self.pending_ops.lock().unwrap();
+		let monitors = self.monitors.read().unwrap();
+		if monitors.contains_key(&channel_id) {
+			return Err(());
 		}
-		entry.insert(MonitorHolder {
-			monitor,
-			pending_monitor_updates: Mutex::new(pending_monitor_updates),
+		let already_pending = pending_ops.iter().any(|op| match op {
+			PendingMonitorOp::NewMonitor { channel_id: id, .. } => *id == channel_id,
+			_ => false,
 		});
-		Ok(persist_res)
+		if already_pending {
+			return Err(());
+		}
+		pending_ops.push_back(PendingMonitorOp::NewMonitor { channel_id, monitor });
+		Ok(ChannelMonitorUpdateStatus::InProgress)
 	}
 
 	fn update_channel(
 		&self, channel_id: ChannelId, update: &ChannelMonitorUpdate,
 	) -> ChannelMonitorUpdateStatus {
-		// `ChannelMonitorUpdate`'s `channel_id` is `None` prior to 0.0.121 and all channels in those
-		// versions are V1-established. For 0.0.121+ the `channel_id` fields is always `Some`.
-		debug_assert_eq!(update.channel_id.unwrap(), channel_id);
-		// Update the monitor that watches the channel referred to by the given outpoint.
-		let monitors = self.monitors.read().unwrap();
-		match monitors.get(&channel_id) {
-			None => {
-				let logger = WithContext::from(&self.logger, None, Some(channel_id), None);
-				log_error!(logger, "Failed to update channel monitor: no such monitor registered");
-
-				// We should never ever trigger this from within ChannelManager. Technically a
-				// user could use this object with some proxying in between which makes this
-				// possible, but in tests and fuzzing, this should be a panic.
-				#[cfg(debug_assertions)]
-				panic!("ChannelManager generated a channel update for a channel that was not yet registered!");
-				#[cfg(not(debug_assertions))]
-				ChannelMonitorUpdateStatus::InProgress
-			},
-			Some(monitor_state) => {
-				let monitor = &monitor_state.monitor;
-				let logger = WithChannelMonitor::from(&self.logger, &monitor, None);
-				log_trace!(logger, "Updating ChannelMonitor to id {}", update.update_id,);
-
-				// We hold a `pending_monitor_updates` lock through `update_monitor` to ensure we
-				// have well-ordered updates from the users' point of view. See the
-				// `pending_monitor_updates` docs for more.
-				let mut pending_monitor_updates =
-					monitor_state.pending_monitor_updates.lock().unwrap();
-				let update_res = monitor.update_monitor(
-					update,
-					&self.broadcaster,
-					&self.fee_estimator,
-					&self.logger,
-				);
-
-				let update_id = update.update_id;
-				let persist_res = if update_res.is_err() {
-					// Even if updating the monitor returns an error, the monitor's state will
-					// still be changed. Therefore, we should persist the updated monitor despite the error.
-					// We don't want to persist a `monitor_update` which results in a failure to apply later
-					// while reading `channel_monitor` with updates from storage. Instead, we should persist
-					// the entire `channel_monitor` here.
-					log_warn!(logger, "Failed to update ChannelMonitor. Going ahead and persisting the entire ChannelMonitor");
-					self.persister.update_persisted_channel(
-						monitor.persistence_key(),
-						None,
-						monitor,
-					)
-				} else {
-					self.persister.update_persisted_channel(
-						monitor.persistence_key(),
-						Some(update),
-						monitor,
-					)
-				};
-				match persist_res {
-					ChannelMonitorUpdateStatus::InProgress => {
-						pending_monitor_updates.push(update_id);
-						log_debug!(
-							logger,
-							"Persistence of ChannelMonitorUpdate id {:?} in progress",
-							update_id,
-						);
-					},
-					ChannelMonitorUpdateStatus::Completed => {
-						log_debug!(
-							logger,
-							"Persistence of ChannelMonitorUpdate id {:?} completed",
-							update_id,
-						);
-					},
-					ChannelMonitorUpdateStatus::UnrecoverableError => {
-						// Take the monitors lock for writing so that we poison it and any future
-						// operations going forward fail immediately.
-						core::mem::drop(pending_monitor_updates);
-						core::mem::drop(monitors);
-						let _poison = self.monitors.write().unwrap();
-						let err_str = "ChannelMonitor[Update] persistence failed unrecoverably. This indicates we cannot continue normal operation and must shut down.";
-						log_error!(logger, "{}", err_str);
-						panic!("{}", err_str);
-					},
-				}
-
-				// We may need to start monitoring for any alternative funding transactions.
-				if let Some(ref chain_source) = self.chain_source {
-					for (funding_outpoint, funding_script) in
-						update.internal_renegotiated_funding_data()
-					{
-						log_trace!(
-							logger,
-							"Registering renegotiated funding outpoint {} with the filter to monitor confirmations and spends",
-							funding_outpoint
-						);
-						chain_source.register_tx(&funding_outpoint.txid, &funding_script);
-						chain_source.register_output(WatchedOutput {
-							block_hash: None,
-							outpoint: funding_outpoint,
-							script_pubkey: funding_script,
-						});
-					}
-				}
-
-				if update_res.is_err() {
-					ChannelMonitorUpdateStatus::InProgress
-				} else {
-					persist_res
-				}
-			},
+		if !self.deferred {
+			return self.update_channel_internal(channel_id, update);
 		}
+
+		let mut pending_ops = self.pending_ops.lock().unwrap();
+		debug_assert!(
+			{
+				let monitors = self.monitors.read().unwrap();
+				let in_monitors = monitors.contains_key(&channel_id);
+				let in_pending = pending_ops.iter().any(|op| match op {
+					PendingMonitorOp::NewMonitor { channel_id: id, .. } => *id == channel_id,
+					_ => false,
+				});
+				in_monitors || in_pending
+			},
+			"ChannelManager generated a channel update for a channel that was not yet registered!"
+		);
+		pending_ops.push_back(PendingMonitorOp::Update { channel_id, update: update.clone() });
+		ChannelMonitorUpdateStatus::InProgress
 	}
 
 	fn release_pending_monitor_events(
@@ -1429,8 +1649,9 @@ where
 		for (channel_id, update_id) in self.persister.get_and_clear_completed_updates() {
 			let _ = self.channel_monitor_updated(channel_id, update_id);
 		}
-		let mut pending_monitor_events = self.pending_monitor_events.lock().unwrap().split_off(0);
-		for monitor_state in self.monitors.read().unwrap().values() {
+		let monitors = self.monitors.read().unwrap();
+		let mut pending_monitor_events = Vec::new();
+		for monitor_state in monitors.values() {
 			let monitor_events = monitor_state.monitor.get_and_clear_pending_monitor_events();
 			if monitor_events.len() > 0 {
 				let monitor_funding_txo = monitor_state.monitor.get_funding_txo();
@@ -1444,6 +1665,10 @@ where
 				));
 			}
 		}
+		// Drain pending_monitor_events (which includes deferred post-close
+		// completions) after per-monitor events so that force-close
+		// MonitorEvents are processed by ChannelManager first.
+		pending_monitor_events.extend(self.pending_monitor_events.lock().unwrap().split_off(0));
 		pending_monitor_events
 	}
 }
@@ -1550,12 +1775,22 @@ where
 
 #[cfg(test)]
 mod tests {
-	use crate::chain::channelmonitor::ANTI_REORG_DELAY;
+	use super::ChainMonitor;
+	use crate::chain::channelmonitor::{ChannelMonitorUpdate, ANTI_REORG_DELAY};
 	use crate::chain::{ChannelMonitorUpdateStatus, Watch};
 	use crate::events::{ClosureReason, Event};
 	use crate::ln::functional_test_utils::*;
 	use crate::ln::msgs::{BaseMessageHandler, ChannelMessageHandler, MessageSendEvent};
+	use crate::ln::types::ChannelId;
+	use crate::sign::NodeSigner;
+	use crate::util::dyn_signer::DynSigner;
+	use crate::util::test_channel_signer::TestChannelSigner;
+	use crate::util::test_utils::{
+		TestBroadcaster, TestChainSource, TestFeeEstimator, TestKeysInterface, TestLogger,
+		TestPersister,
+	};
 	use crate::{expect_payment_path_successful, get_event_msg};
+	use bitcoin::Network;
 
 	const CHAINSYNC_MONITOR_PARTITION_FACTOR: u32 = 5;
 
@@ -1812,5 +2047,172 @@ mod tests {
 			core::mem::drop(nodes);
 		})
 		.is_err());
+	}
+
+	/// Concrete `ChainMonitor` type wired to the standard test utilities in deferred mode.
+	type TestDeferredChainMonitor<'a> = ChainMonitor<
+		TestChannelSigner,
+		&'a TestChainSource,
+		&'a TestBroadcaster,
+		&'a TestFeeEstimator,
+		&'a TestLogger,
+		&'a TestPersister,
+		&'a TestKeysInterface,
+	>;
+
+	/// Creates a minimal `ChannelMonitorUpdate` with no actual update steps.
+	fn dummy_update(update_id: u64, channel_id: ChannelId) -> ChannelMonitorUpdate {
+		ChannelMonitorUpdate { updates: vec![], update_id, channel_id: Some(channel_id) }
+	}
+
+	fn create_deferred_chain_monitor<'a>(
+		chain_source: &'a TestChainSource, broadcaster: &'a TestBroadcaster,
+		logger: &'a TestLogger, fee_est: &'a TestFeeEstimator, persister: &'a TestPersister,
+		keys: &'a TestKeysInterface,
+	) -> TestDeferredChainMonitor<'a> {
+		ChainMonitor::new(
+			Some(chain_source),
+			broadcaster,
+			logger,
+			fee_est,
+			persister,
+			keys,
+			keys.get_peer_storage_key(),
+			true,
+		)
+	}
+
+	/// Tests queueing and flushing of both `watch_channel` and `update_channel` operations
+	/// when `ChainMonitor` is in deferred mode, verifying that operations flow through to
+	/// `Persist` and that `channel_monitor_updated` is called on `Completed` status.
+	#[test]
+	fn test_queue_and_flush() {
+		let broadcaster = TestBroadcaster::new(Network::Testnet);
+		let fee_est = TestFeeEstimator::new(253);
+		let logger = TestLogger::new();
+		let persister = TestPersister::new();
+		let chain_source = TestChainSource::new(Network::Testnet);
+		let keys = TestKeysInterface::new(&[0; 32], Network::Testnet);
+		let deferred = create_deferred_chain_monitor(
+			&chain_source,
+			&broadcaster,
+			&logger,
+			&fee_est,
+			&persister,
+			&keys,
+		);
+
+		// Queue starts empty.
+		assert_eq!(deferred.pending_operation_count(), 0);
+
+		// Queue a watch_channel, verifying InProgress status.
+		let chan = ChannelId::from_bytes([1u8; 32]);
+		let monitor = crate::chain::channelmonitor::dummy_monitor(chan, |keys| {
+			TestChannelSigner::new(DynSigner::new(keys))
+		});
+		let status = Watch::watch_channel(&deferred, chan, monitor);
+		assert_eq!(status, Ok(ChannelMonitorUpdateStatus::InProgress));
+		assert_eq!(deferred.pending_operation_count(), 1);
+
+		// Nothing persisted yet — operations are only queued.
+		assert!(persister.new_channel_persistences.lock().unwrap().is_empty());
+
+		// Queue two updates after the watch. Update IDs must be sequential (starting
+		// from 1 since the initial monitor has update_id 0).
+		assert_eq!(
+			Watch::update_channel(&deferred, chan, &dummy_update(1, chan)),
+			ChannelMonitorUpdateStatus::InProgress
+		);
+		assert_eq!(
+			Watch::update_channel(&deferred, chan, &dummy_update(2, chan)),
+			ChannelMonitorUpdateStatus::InProgress
+		);
+		assert_eq!(deferred.pending_operation_count(), 3);
+
+		// Flush 2 of 3: persist_new_channel returns Completed (triggers
+		// channel_monitor_updated), update_persisted_channel returns InProgress (does not).
+		persister.set_update_ret(ChannelMonitorUpdateStatus::Completed);
+		persister.set_update_ret(ChannelMonitorUpdateStatus::InProgress);
+		deferred.flush(2, &&logger);
+
+		assert_eq!(deferred.pending_operation_count(), 1);
+
+		// persist_new_channel was called for the watch.
+		assert_eq!(persister.new_channel_persistences.lock().unwrap().len(), 1);
+
+		// Because persist_new_channel returned Completed, channel_monitor_updated was called,
+		// so update_id 0 should no longer be pending.
+		let pending = deferred.list_pending_monitor_updates();
+		#[cfg(not(c_bindings))]
+		let pending_for_chan = pending.get(&chan).unwrap();
+		#[cfg(c_bindings)]
+		let pending_for_chan = &pending.iter().find(|(chan_id, _)| *chan_id == chan).unwrap().1;
+		assert!(!pending_for_chan.contains(&0));
+
+		// update_persisted_channel was called for update_id 1, and because it returned
+		// InProgress, update_id 1 remains pending.
+		let monitor_name = deferred.get_monitor(chan).unwrap().persistence_key();
+		assert!(persister
+			.offchain_monitor_updates
+			.lock()
+			.unwrap()
+			.get(&monitor_name)
+			.unwrap()
+			.contains(&1));
+		assert!(pending_for_chan.contains(&1));
+
+		// Flush remaining: update_persisted_channel returns Completed (default), triggers
+		// channel_monitor_updated.
+		deferred.flush(1, &&logger);
+		assert_eq!(deferred.pending_operation_count(), 0);
+
+		// update_persisted_channel was called for update_id 2.
+		assert!(persister
+			.offchain_monitor_updates
+			.lock()
+			.unwrap()
+			.get(&monitor_name)
+			.unwrap()
+			.contains(&2));
+
+		// update_id 1 is still pending from the InProgress earlier, but update_id 2 was
+		// completed in this flush so it is no longer pending.
+		let pending = deferred.list_pending_monitor_updates();
+		#[cfg(not(c_bindings))]
+		let pending_for_chan = pending.get(&chan).unwrap();
+		#[cfg(c_bindings)]
+		let pending_for_chan = &pending.iter().find(|(chan_id, _)| *chan_id == chan).unwrap().1;
+		assert!(pending_for_chan.contains(&1));
+		assert!(!pending_for_chan.contains(&2));
+
+		// Flushing an empty queue is a no-op.
+		let persist_count_before = persister.new_channel_persistences.lock().unwrap().len();
+		deferred.flush(0, &&logger);
+		assert_eq!(persister.new_channel_persistences.lock().unwrap().len(), persist_count_before);
+	}
+
+	/// Tests that `ChainMonitor` in deferred mode properly defers `watch_channel` and
+	/// `update_channel` operations, verifying correctness through a complete channel open
+	/// and payment flow. Operations are auto-flushed via the `TestChainMonitor`
+	/// `release_pending_monitor_events` helper.
+	#[test]
+	fn test_deferred_monitor_payment() {
+		let chanmon_cfgs = create_chanmon_cfgs(2);
+		let node_cfgs = create_node_cfgs_deferred(2, &chanmon_cfgs);
+		let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+		let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+
+		let chain_monitor_a = &nodes[0].chain_monitor.chain_monitor;
+		let chain_monitor_b = &nodes[1].chain_monitor.chain_monitor;
+
+		create_announced_chan_between_nodes(&nodes, 0, 1);
+
+		let (preimage, _hash, ..) = route_payment(&nodes[0], &[&nodes[1]], 10_000);
+		claim_payment(&nodes[0], &[&nodes[1]], preimage);
+
+		assert_eq!(chain_monitor_a.list_monitors().len(), 1);
+		assert_eq!(chain_monitor_b.list_monitors().len(), 1);
+		assert_eq!(chain_monitor_a.pending_operation_count(), 0);
+		assert_eq!(chain_monitor_b.pending_operation_count(), 0);
 	}
 }

@@ -56,7 +56,7 @@ use core::str::FromStr;
 #[cfg(feature = "std")]
 use std::net::SocketAddr;
 
-use crate::crypto::streams::ChaChaDualPolyReadAdapter;
+use crate::crypto::streams::{ChaChaTriPolyReadAdapter, TriPolyAADUsed};
 use crate::util::base32;
 use crate::util::logger;
 use crate::util::ser::{
@@ -68,14 +68,6 @@ use crate::routing::gossip::{NodeAlias, NodeId};
 
 /// 21 million * 10^8 * 1000
 pub(crate) const MAX_VALUE_MSAT: u64 = 21_000_000_0000_0000_000;
-
-#[cfg(taproot)]
-/// A partial signature that also contains the Musig2 nonce its signer used
-#[derive(Clone, Debug, Hash, PartialEq, Eq)]
-pub struct PartialSignatureWithNonce(
-	pub musig2::types::PartialSignature,
-	pub musig2::types::PublicNonce,
-);
 
 /// An error in decoding a message or struct.
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
@@ -313,6 +305,8 @@ pub struct OpenChannelV2 {
 	pub second_per_commitment_point: PublicKey,
 	/// Optionally, a requirement that only confirmed inputs can be added
 	pub require_confirmed_inputs: Option<()>,
+	/// Optionally, disables the channel reserve of the receiver
+	pub disable_channel_reserve: Option<()>,
 }
 
 /// Contains fields that are both common to [`accept_channel`] and [`accept_channel2`] messages.
@@ -372,9 +366,6 @@ pub struct AcceptChannel {
 	pub common_fields: CommonAcceptChannelFields,
 	/// The minimum value unencumbered by HTLCs for the counterparty to keep in the channel
 	pub channel_reserve_satoshis: u64,
-	#[cfg(taproot)]
-	/// Next nonce the channel initiator should use to create a funding output signature against
-	pub next_local_nonce: Option<musig2::types::PublicNonce>,
 }
 
 /// An [`accept_channel2`] message to be sent by or received from the channel accepter.
@@ -392,6 +383,8 @@ pub struct AcceptChannelV2 {
 	pub second_per_commitment_point: PublicKey,
 	/// Optionally, a requirement that only confirmed inputs can be added
 	pub require_confirmed_inputs: Option<()>,
+	/// Optionally, disables the channel reserve of the receiver
+	pub disable_channel_reserve: Option<()>,
 }
 
 /// A [`funding_created`] message to be sent to or received from a peer.
@@ -409,12 +402,6 @@ pub struct FundingCreated {
 	pub funding_output_index: u16,
 	/// The signature of the channel initiator (funder) on the initial commitment transaction
 	pub signature: Signature,
-	#[cfg(taproot)]
-	/// The partial signature of the channel initiator (funder)
-	pub partial_signature_with_nonce: Option<PartialSignatureWithNonce>,
-	#[cfg(taproot)]
-	/// Next nonce the channel acceptor should use to finalize the funding output signature
-	pub next_local_nonce: Option<musig2::types::PublicNonce>,
 }
 
 /// A [`funding_signed`] message to be sent to or received from a peer.
@@ -428,9 +415,6 @@ pub struct FundingSigned {
 	pub channel_id: ChannelId,
 	/// The signature of the channel acceptor (fundee) on the initial commitment transaction
 	pub signature: Signature,
-	#[cfg(taproot)]
-	/// The partial signature of the channel acceptor (fundee)
-	pub partial_signature_with_nonce: Option<PartialSignatureWithNonce>,
 }
 
 /// A [`channel_ready`] message to be sent to or received from a peer.
@@ -781,10 +765,10 @@ pub struct UpdateAddHTLC {
 
 struct AccountableBool<T>(T);
 
-impl Writeable for AccountableBool<bool> {
+impl Writeable for AccountableBool<&bool> {
 	#[inline]
 	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), io::Error> {
-		let wire_value = if self.0 { 7u8 } else { 0u8 };
+		let wire_value = if *self.0 { 7u8 } else { 0u8 };
 		writer.write_all(&[wire_value])
 	}
 }
@@ -908,9 +892,6 @@ pub struct CommitmentSigned {
 	pub htlc_signatures: Vec<Signature>,
 	/// The funding transaction, to discriminate among multiple pending funding transactions (e.g. in case of splicing)
 	pub funding_txid: Option<Txid>,
-	#[cfg(taproot)]
-	/// The partial Taproot signature on the commitment transaction
-	pub partial_signature_with_nonce: Option<PartialSignatureWithNonce>,
 }
 
 /// A [`revoke_and_ack`] message to be sent to or received from a peer.
@@ -924,9 +905,6 @@ pub struct RevokeAndACK {
 	pub per_commitment_secret: [u8; 32],
 	/// The next sender-broadcast commitment transaction's per-commitment point
 	pub next_per_commitment_point: PublicKey,
-	#[cfg(taproot)]
-	/// Musig nonce the recipient should use in their next commitment signature message
-	pub next_local_nonce: Option<musig2::types::PublicNonce>,
 	/// A list of `(htlc_id, blinded_path)`. The receiver of this message will use the blinded paths
 	/// as reply paths to [`HeldHtlcAvailable`] onion messages that they send to the often-offline
 	/// receiver of this HTLC. The `htlc_id` is used by the receiver of this message to identify which
@@ -1515,9 +1493,9 @@ pub struct UnsignedChannelUpdate {
 	/// The number of blocks such that if:
 	/// `incoming_htlc.cltv_expiry < outgoing_htlc.cltv_expiry + cltv_expiry_delta`
 	/// then we need to fail the HTLC backwards. When forwarding an HTLC, `cltv_expiry_delta` determines
-	/// the outgoing HTLC's minimum `cltv_expiry` value -- so, if an incoming HTLC comes in with a
+	/// the outgoing HTLC's maximum `cltv_expiry` value -- so, if an incoming HTLC comes in with a
 	/// `cltv_expiry` of 100000, and the node we're forwarding to has a `cltv_expiry_delta` value of 10,
-	/// then we'll check that the outgoing HTLC's `cltv_expiry` value is at least 100010 before
+	/// then we'll check that the outgoing HTLC's `cltv_expiry` value is at most 99990 before
 	/// forwarding. Note that the HTLC sender is the one who originally sets this value when
 	/// constructing the route.
 	pub cltv_expiry_delta: u16,
@@ -2911,16 +2889,9 @@ impl Writeable for AcceptChannel {
 		self.common_fields.delayed_payment_basepoint.write(w)?;
 		self.common_fields.htlc_basepoint.write(w)?;
 		self.common_fields.first_per_commitment_point.write(w)?;
-		#[cfg(not(taproot))]
 		encode_tlv_stream!(w, {
 			(0, self.common_fields.shutdown_scriptpubkey.as_ref().map(|s| WithoutLength(s)), option), // Don't encode length twice.
 			(1, self.common_fields.channel_type, option),
-		});
-		#[cfg(taproot)]
-		encode_tlv_stream!(w, {
-			(0, self.common_fields.shutdown_scriptpubkey.as_ref().map(|s| WithoutLength(s)), option), // Don't encode length twice.
-			(1, self.common_fields.channel_type, option),
-			(4, self.next_local_nonce, option),
 		});
 		Ok(())
 	}
@@ -2945,18 +2916,9 @@ impl LengthReadable for AcceptChannel {
 
 		let mut shutdown_scriptpubkey: Option<ScriptBuf> = None;
 		let mut channel_type: Option<ChannelTypeFeatures> = None;
-		#[cfg(not(taproot))]
 		decode_tlv_stream!(r, {
 			(0, shutdown_scriptpubkey, (option, encoding: (ScriptBuf, WithoutLength))),
 			(1, channel_type, option),
-		});
-		#[cfg(taproot)]
-		let mut next_local_nonce: Option<musig2::types::PublicNonce> = None;
-		#[cfg(taproot)]
-		decode_tlv_stream!(r, {
-			(0, shutdown_scriptpubkey, (option, encoding: (ScriptBuf, WithoutLength))),
-			(1, channel_type, option),
-			(4, next_local_nonce, option),
 		});
 
 		Ok(AcceptChannel {
@@ -2978,8 +2940,6 @@ impl LengthReadable for AcceptChannel {
 				channel_type,
 			},
 			channel_reserve_satoshis,
-			#[cfg(taproot)]
-			next_local_nonce,
 		})
 	}
 }
@@ -3006,6 +2966,7 @@ impl Writeable for AcceptChannelV2 {
 			(0, self.common_fields.shutdown_scriptpubkey.as_ref().map(|s| WithoutLength(s)), option), // Don't encode length twice.
 			(1, self.common_fields.channel_type, option),
 			(2, self.require_confirmed_inputs, option),
+			(103, self.disable_channel_reserve, option),
 		});
 		Ok(())
 	}
@@ -3032,10 +2993,12 @@ impl LengthReadable for AcceptChannelV2 {
 		let mut shutdown_scriptpubkey: Option<ScriptBuf> = None;
 		let mut channel_type: Option<ChannelTypeFeatures> = None;
 		let mut require_confirmed_inputs: Option<()> = None;
+		let mut disable_channel_reserve: Option<()> = None;
 		decode_tlv_stream!(r, {
 			(0, shutdown_scriptpubkey, (option, encoding: (ScriptBuf, WithoutLength))),
 			(1, channel_type, option),
 			(2, require_confirmed_inputs, option),
+			(103, disable_channel_reserve, option),
 		});
 
 		Ok(AcceptChannelV2 {
@@ -3059,6 +3022,7 @@ impl LengthReadable for AcceptChannelV2 {
 			funding_satoshis,
 			second_per_commitment_point,
 			require_confirmed_inputs,
+			disable_channel_reserve,
 		})
 	}
 }
@@ -3247,23 +3211,12 @@ impl_writeable!(ClosingSignedFeeRange, {
 	max_fee_satoshis
 });
 
-#[cfg(not(taproot))]
 impl_writeable_msg!(CommitmentSigned, {
 	channel_id,
 	signature,
 	htlc_signatures
 }, {
 	(1, funding_txid, option),
-});
-
-#[cfg(taproot)]
-impl_writeable_msg!(CommitmentSigned, {
-	channel_id,
-	signature,
-	htlc_signatures
-}, {
-	(1, funding_txid, option),
-	(2, partial_signature_with_nonce, option),
 });
 
 impl_writeable!(DecodedOnionErrorPacket, {
@@ -3272,37 +3225,17 @@ impl_writeable!(DecodedOnionErrorPacket, {
 	pad
 });
 
-#[cfg(not(taproot))]
 impl_writeable_msg!(FundingCreated, {
 	temporary_channel_id,
 	funding_txid,
 	funding_output_index,
 	signature
 }, {});
-#[cfg(taproot)]
-impl_writeable_msg!(FundingCreated, {
-	temporary_channel_id,
-	funding_txid,
-	funding_output_index,
-	signature
-}, {
-	(2, partial_signature_with_nonce, option),
-	(4, next_local_nonce, option)
-});
 
-#[cfg(not(taproot))]
 impl_writeable_msg!(FundingSigned, {
 	channel_id,
 	signature
 }, {});
-
-#[cfg(taproot)]
-impl_writeable_msg!(FundingSigned, {
-	channel_id,
-	signature
-}, {
-	(2, partial_signature_with_nonce, option)
-});
 
 impl_writeable_msg!(ChannelReady, {
 	channel_id,
@@ -3467,6 +3400,7 @@ impl Writeable for OpenChannelV2 {
 			(0, self.common_fields.shutdown_scriptpubkey.as_ref().map(|s| WithoutLength(s)), option), // Don't encode length twice.
 			(1, self.common_fields.channel_type, option),
 			(2, self.require_confirmed_inputs, option),
+			(103, self.disable_channel_reserve, option),
 		});
 		Ok(())
 	}
@@ -3497,10 +3431,12 @@ impl LengthReadable for OpenChannelV2 {
 		let mut shutdown_scriptpubkey: Option<ScriptBuf> = None;
 		let mut channel_type: Option<ChannelTypeFeatures> = None;
 		let mut require_confirmed_inputs: Option<()> = None;
+		let mut disable_channel_reserve: Option<()> = None;
 		decode_tlv_stream!(r, {
 			(0, shutdown_scriptpubkey, (option, encoding: (ScriptBuf, WithoutLength))),
 			(1, channel_type, option),
 			(2, require_confirmed_inputs, option),
+			(103, disable_channel_reserve, option),
 		});
 		Ok(OpenChannelV2 {
 			common_fields: CommonOpenChannelFields {
@@ -3527,26 +3463,16 @@ impl LengthReadable for OpenChannelV2 {
 			locktime,
 			second_per_commitment_point,
 			require_confirmed_inputs,
+			disable_channel_reserve,
 		})
 	}
 }
 
-#[cfg(not(taproot))]
 impl_writeable_msg!(RevokeAndACK, {
 	channel_id,
 	per_commitment_secret,
 	next_per_commitment_point
 }, {
-	(75537, release_htlc_message_paths, optional_vec)
-});
-
-#[cfg(taproot)]
-impl_writeable_msg!(RevokeAndACK, {
-	channel_id,
-	per_commitment_secret,
-	next_per_commitment_point
-}, {
-	(4, next_local_nonce, option),
 	(75537, release_htlc_message_paths, optional_vec)
 });
 
@@ -3929,10 +3855,13 @@ impl<NS: NodeSigner> ReadableArgs<(Option<PublicKey>, NS)> for InboundOnionPaylo
 				.map_err(|_| DecodeError::InvalidValue)?;
 			let rho = onion_utils::gen_rho_from_shared_secret(&enc_tlvs_ss.secret_bytes());
 			let receive_auth_key = node_signer.get_receive_auth_key();
+			let phantom_auth_key = node_signer.get_expanded_key().phantom_node_blinded_path_key;
+			let read_args = (rho, receive_auth_key.0, phantom_auth_key);
+
 			let mut s = Cursor::new(&enc_tlvs);
 			let mut reader = FixedLengthReader::new(&mut s, enc_tlvs.len() as u64);
-			match ChaChaDualPolyReadAdapter::read(&mut reader, (rho, receive_auth_key.0))? {
-				ChaChaDualPolyReadAdapter {
+			match ChaChaTriPolyReadAdapter::read(&mut reader, read_args)? {
+				ChaChaTriPolyReadAdapter {
 					readable:
 						BlindedPaymentTlvs::Forward(ForwardTlvs {
 							short_channel_id,
@@ -3948,7 +3877,7 @@ impl<NS: NodeSigner> ReadableArgs<(Option<PublicKey>, NS)> for InboundOnionPaylo
 						|| total_msat.is_some()
 						|| keysend_preimage.is_some()
 						|| invoice_request.is_some()
-						|| used_aad
+						|| used_aad != TriPolyAADUsed::None
 					{
 						return Err(DecodeError::InvalidValue);
 					}
@@ -3961,7 +3890,7 @@ impl<NS: NodeSigner> ReadableArgs<(Option<PublicKey>, NS)> for InboundOnionPaylo
 						next_blinding_override,
 					}))
 				},
-				ChaChaDualPolyReadAdapter {
+				ChaChaTriPolyReadAdapter {
 					readable:
 						BlindedPaymentTlvs::Dummy(DummyTlvs { payment_relay, payment_constraints }),
 					used_aad,
@@ -3970,7 +3899,7 @@ impl<NS: NodeSigner> ReadableArgs<(Option<PublicKey>, NS)> for InboundOnionPaylo
 						|| cltv_value.is_some() || total_msat.is_some()
 						|| keysend_preimage.is_some()
 						|| invoice_request.is_some()
-						|| !used_aad
+						|| used_aad == TriPolyAADUsed::None
 					{
 						return Err(DecodeError::InvalidValue);
 					}
@@ -3980,11 +3909,11 @@ impl<NS: NodeSigner> ReadableArgs<(Option<PublicKey>, NS)> for InboundOnionPaylo
 						intro_node_blinding_point,
 					}))
 				},
-				ChaChaDualPolyReadAdapter {
+				ChaChaTriPolyReadAdapter {
 					readable: BlindedPaymentTlvs::Receive(receive_tlvs),
 					used_aad,
 				} => {
-					if !used_aad {
+					if used_aad == TriPolyAADUsed::None {
 						return Err(DecodeError::InvalidValue);
 					}
 
@@ -4047,6 +3976,7 @@ impl<NS: NodeSigner> ReadableArgs<(Option<PublicKey>, NS)> for InboundTrampoline
 	fn read<R: Read>(r: &mut R, args: (Option<PublicKey>, NS)) -> Result<Self, DecodeError> {
 		let (update_add_blinding_point, node_signer) = args;
 		let receive_auth_key = node_signer.get_receive_auth_key();
+		let phantom_auth_key = node_signer.get_expanded_key().phantom_node_blinded_path_key;
 
 		let mut amt = None;
 		let mut cltv_value = None;
@@ -4100,8 +4030,9 @@ impl<NS: NodeSigner> ReadableArgs<(Option<PublicKey>, NS)> for InboundTrampoline
 			let rho = onion_utils::gen_rho_from_shared_secret(&enc_tlvs_ss.secret_bytes());
 			let mut s = Cursor::new(&enc_tlvs);
 			let mut reader = FixedLengthReader::new(&mut s, enc_tlvs.len() as u64);
-			match ChaChaDualPolyReadAdapter::read(&mut reader, (rho, receive_auth_key.0))? {
-				ChaChaDualPolyReadAdapter {
+			let read_args = (rho, receive_auth_key.0, phantom_auth_key);
+			match ChaChaTriPolyReadAdapter::read(&mut reader, read_args)? {
+				ChaChaTriPolyReadAdapter {
 					readable:
 						BlindedTrampolineTlvs::Forward(TrampolineForwardTlvs {
 							next_trampoline,
@@ -4117,7 +4048,7 @@ impl<NS: NodeSigner> ReadableArgs<(Option<PublicKey>, NS)> for InboundTrampoline
 						|| total_msat.is_some()
 						|| keysend_preimage.is_some()
 						|| invoice_request.is_some()
-						|| used_aad
+						|| used_aad != TriPolyAADUsed::None
 					{
 						return Err(DecodeError::InvalidValue);
 					}
@@ -4130,11 +4061,11 @@ impl<NS: NodeSigner> ReadableArgs<(Option<PublicKey>, NS)> for InboundTrampoline
 						next_blinding_override,
 					}))
 				},
-				ChaChaDualPolyReadAdapter {
+				ChaChaTriPolyReadAdapter {
 					readable: BlindedTrampolineTlvs::Receive(receive_tlvs),
 					used_aad,
 				} => {
-					if !used_aad {
+					if used_aad == TriPolyAADUsed::None {
 						return Err(DecodeError::InvalidValue);
 					}
 
@@ -5275,6 +5206,7 @@ mod tests {
 
 	fn do_encoding_open_channelv2(
 		random_bit: bool, shutdown: bool, incl_chan_type: bool, require_confirmed_inputs: bool,
+		disable_channel_reserve: bool,
 	) {
 		let secp_ctx = Secp256k1::new();
 		let (_, pubkey_1) = get_keys_from!(
@@ -5343,7 +5275,8 @@ mod tests {
 			funding_feerate_sat_per_1000_weight: 821716,
 			locktime: 305419896,
 			second_per_commitment_point: pubkey_7,
-			require_confirmed_inputs: if require_confirmed_inputs { Some(()) } else { None },
+			require_confirmed_inputs: require_confirmed_inputs.then_some(()),
+			disable_channel_reserve: disable_channel_reserve.then_some(()),
 		};
 		let encoded_value = open_channelv2.encode();
 		let mut target_value = Vec::new();
@@ -5428,27 +5361,46 @@ mod tests {
 		if require_confirmed_inputs {
 			target_value.append(&mut <Vec<u8>>::from_hex("0200").unwrap());
 		}
+		if disable_channel_reserve {
+			target_value.append(&mut <Vec<u8>>::from_hex("6700").unwrap());
+		}
 		assert_eq!(encoded_value, target_value);
 	}
 
 	#[test]
 	fn encoding_open_channelv2() {
-		do_encoding_open_channelv2(false, false, false, false);
-		do_encoding_open_channelv2(false, false, false, true);
-		do_encoding_open_channelv2(false, false, true, false);
-		do_encoding_open_channelv2(false, false, true, true);
-		do_encoding_open_channelv2(false, true, false, false);
-		do_encoding_open_channelv2(false, true, false, true);
-		do_encoding_open_channelv2(false, true, true, false);
-		do_encoding_open_channelv2(false, true, true, true);
-		do_encoding_open_channelv2(true, false, false, false);
-		do_encoding_open_channelv2(true, false, false, true);
-		do_encoding_open_channelv2(true, false, true, false);
-		do_encoding_open_channelv2(true, false, true, true);
-		do_encoding_open_channelv2(true, true, false, false);
-		do_encoding_open_channelv2(true, true, false, true);
-		do_encoding_open_channelv2(true, true, true, false);
-		do_encoding_open_channelv2(true, true, true, true);
+		do_encoding_open_channelv2(false, false, false, false, false);
+		do_encoding_open_channelv2(false, false, false, false, true);
+		do_encoding_open_channelv2(false, false, false, true, false);
+		do_encoding_open_channelv2(false, false, false, true, true);
+		do_encoding_open_channelv2(false, false, true, false, false);
+		do_encoding_open_channelv2(false, false, true, false, true);
+		do_encoding_open_channelv2(false, false, true, true, false);
+		do_encoding_open_channelv2(false, false, true, true, true);
+		do_encoding_open_channelv2(false, true, false, false, false);
+		do_encoding_open_channelv2(false, true, false, false, true);
+		do_encoding_open_channelv2(false, true, false, true, false);
+		do_encoding_open_channelv2(false, true, false, true, true);
+		do_encoding_open_channelv2(false, true, true, false, false);
+		do_encoding_open_channelv2(false, true, true, false, true);
+		do_encoding_open_channelv2(false, true, true, true, false);
+		do_encoding_open_channelv2(false, true, true, true, true);
+		do_encoding_open_channelv2(true, false, false, false, false);
+		do_encoding_open_channelv2(true, false, false, false, true);
+		do_encoding_open_channelv2(true, false, false, true, false);
+		do_encoding_open_channelv2(true, false, false, true, true);
+		do_encoding_open_channelv2(true, false, true, false, false);
+		do_encoding_open_channelv2(true, false, true, false, true);
+		do_encoding_open_channelv2(true, false, true, true, false);
+		do_encoding_open_channelv2(true, false, true, true, true);
+		do_encoding_open_channelv2(true, true, false, false, false);
+		do_encoding_open_channelv2(true, true, false, false, true);
+		do_encoding_open_channelv2(true, true, false, true, false);
+		do_encoding_open_channelv2(true, true, false, true, true);
+		do_encoding_open_channelv2(true, true, true, false, false);
+		do_encoding_open_channelv2(true, true, true, false, true);
+		do_encoding_open_channelv2(true, true, true, true, false);
+		do_encoding_open_channelv2(true, true, true, true, true);
 	}
 
 	fn do_encoding_accept_channel(shutdown: bool) {
@@ -5506,8 +5458,6 @@ mod tests {
 				channel_type: None,
 			},
 			channel_reserve_satoshis: 3608586615801332854,
-			#[cfg(taproot)]
-			next_local_nonce: None,
 		};
 		let encoded_value = accept_channel.encode();
 		let mut target_value = <Vec<u8>>::from_hex("020202020202020202020202020202020202020202020202020202020202020212345678901234562334032891223698321446687011447600083a840000034d000c89d4c0bcc0bc031b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f024d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d076602531fe6068134503d2723133227c867ac8fa6c83c537e9a44c3c5bdbdcb1fe33703462779ad4aad39514614751a71085f2f10e1c7a593e4e030efb5b8721ce55b0b0362c0a046dacce86ddd0343c6d3c7c79c2208ba0d9c9cf24a6d046d21d21f90f703f006a18d5653c4edf5391ff23a61f03ff83d237e880ee61187fa9f379a028e0a").unwrap();
@@ -5526,7 +5476,10 @@ mod tests {
 		do_encoding_accept_channel(true);
 	}
 
-	fn do_encoding_accept_channelv2(shutdown: bool) {
+	fn do_encoding_accept_channelv2(
+		shutdown: bool, incl_chan_type: bool, require_confirmed_inputs: bool,
+		disable_channel_reserve: bool,
+	) {
 		let secp_ctx = Secp256k1::new();
 		let (_, pubkey_1) = get_keys_from!(
 			"0101010101010101010101010101010101010101010101010101010101010101",
@@ -5582,11 +5535,16 @@ mod tests {
 				} else {
 					None
 				},
-				channel_type: None,
+				channel_type: if incl_chan_type {
+					Some(ChannelTypeFeatures::empty())
+				} else {
+					None
+				},
 			},
 			funding_satoshis: 1311768467284833366,
 			second_per_commitment_point: pubkey_7,
-			require_confirmed_inputs: None,
+			require_confirmed_inputs: require_confirmed_inputs.then_some(()),
+			disable_channel_reserve: disable_channel_reserve.then_some(()),
 		};
 		let encoded_value = accept_channelv2.encode();
 		let mut target_value =
@@ -5647,13 +5605,36 @@ mod tests {
 					.unwrap(),
 			);
 		}
+		if incl_chan_type {
+			target_value.append(&mut <Vec<u8>>::from_hex("0100").unwrap());
+		}
+		if require_confirmed_inputs {
+			target_value.append(&mut <Vec<u8>>::from_hex("0200").unwrap());
+		}
+		if disable_channel_reserve {
+			target_value.append(&mut <Vec<u8>>::from_hex("6700").unwrap());
+		}
 		assert_eq!(encoded_value, target_value);
 	}
 
 	#[test]
 	fn encoding_accept_channelv2() {
-		do_encoding_accept_channelv2(false);
-		do_encoding_accept_channelv2(true);
+		do_encoding_accept_channelv2(false, false, false, false);
+		do_encoding_accept_channelv2(false, false, false, true);
+		do_encoding_accept_channelv2(false, false, true, false);
+		do_encoding_accept_channelv2(false, false, true, true);
+		do_encoding_accept_channelv2(false, true, false, false);
+		do_encoding_accept_channelv2(false, true, false, true);
+		do_encoding_accept_channelv2(false, true, true, false);
+		do_encoding_accept_channelv2(false, true, true, true);
+		do_encoding_accept_channelv2(true, false, false, false);
+		do_encoding_accept_channelv2(true, false, false, true);
+		do_encoding_accept_channelv2(true, false, true, false);
+		do_encoding_accept_channelv2(true, false, true, true);
+		do_encoding_accept_channelv2(true, true, false, false);
+		do_encoding_accept_channelv2(true, true, false, true);
+		do_encoding_accept_channelv2(true, true, true, false);
+		do_encoding_accept_channelv2(true, true, true, true);
 	}
 
 	#[test]
@@ -5673,10 +5654,6 @@ mod tests {
 			.unwrap(),
 			funding_output_index: 255,
 			signature: sig_1,
-			#[cfg(taproot)]
-			partial_signature_with_nonce: None,
-			#[cfg(taproot)]
-			next_local_nonce: None,
 		};
 		let encoded_value = funding_created.encode();
 		let target_value = <Vec<u8>>::from_hex("02020202020202020202020202020202020202020202020202020202020202026e96fe9f8b0ddcd729ba03cfafa5a27b050b39d354dd980814268dfa9a44d4c200ffd977cb9b53d93a6ff64bb5f1e158b4094b66e798fb12911168a3ccdf80a83096340a6a95da0ae8d9f776528eecdbb747eb6b545495a4319ed5378e35b21e073a").unwrap();
@@ -5692,12 +5669,8 @@ mod tests {
 		);
 		let sig_1 =
 			get_sig_on!(privkey_1, secp_ctx, String::from("01010101010101010101010101010101"));
-		let funding_signed = msgs::FundingSigned {
-			channel_id: ChannelId::from_bytes([2; 32]),
-			signature: sig_1,
-			#[cfg(taproot)]
-			partial_signature_with_nonce: None,
-		};
+		let funding_signed =
+			msgs::FundingSigned { channel_id: ChannelId::from_bytes([2; 32]), signature: sig_1 };
 		let encoded_value = funding_signed.encode();
 		let target_value = <Vec<u8>>::from_hex("0202020202020202020202020202020202020202020202020202020202020202d977cb9b53d93a6ff64bb5f1e158b4094b66e798fb12911168a3ccdf80a83096340a6a95da0ae8d9f776528eecdbb747eb6b545495a4319ed5378e35b21e073a").unwrap();
 		assert_eq!(encoded_value, target_value);
@@ -6236,8 +6209,6 @@ mod tests {
 				Txid::from_str("c2d4449afa8d26140898dd54d3390b057ba2a5afcf03ba29d7dc0d8b9ffe966e")
 					.unwrap(),
 			),
-			#[cfg(taproot)]
-			partial_signature_with_nonce: None,
 		};
 		let encoded_value = commitment_signed.encode();
 		let mut target_value = "0202020202020202020202020202020202020202020202020202020202020202d977cb9b53d93a6ff64bb5f1e158b4094b66e798fb12911168a3ccdf80a83096340a6a95da0ae8d9f776528eecdbb747eb6b545495a4319ed5378e35b21e073a".to_string();
@@ -6272,8 +6243,6 @@ mod tests {
 				1, 1, 1, 1,
 			],
 			next_per_commitment_point: pubkey_1,
-			#[cfg(taproot)]
-			next_local_nonce: None,
 			release_htlc_message_paths: Vec::new(),
 		};
 		let encoded_value = raa.encode();

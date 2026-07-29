@@ -10,7 +10,6 @@
 //! Various user-configurable channel limits and settings which ChannelManager
 //! applies for you.
 
-use crate::ln::channel::MAX_FUNDING_SATOSHIS_NO_WUMBO;
 use crate::ln::channelmanager::{BREAKDOWN_TIMEOUT, MAX_LOCAL_BREAKDOWN_TIMEOUT};
 
 #[cfg(fuzzing)]
@@ -32,11 +31,11 @@ pub struct ChannelHandshakeConfig {
 	/// A lower-bound of `1` is applied, requiring all channels to have a confirmed commitment
 	/// transaction before operation. If you wish to accept channels with zero confirmations,
 	/// manually accept them via [`Event::OpenChannelRequest`] using
-	/// [`ChannelManager::accept_inbound_channel_from_trusted_peer_0conf`].
+	/// [`ChannelManager::accept_inbound_channel_from_trusted_peer`].
 	///
 	/// Default value: `6`
 	///
-	/// [`ChannelManager::accept_inbound_channel_from_trusted_peer_0conf`]: crate::ln::channelmanager::ChannelManager::accept_inbound_channel_from_trusted_peer_0conf
+	/// [`ChannelManager::accept_inbound_channel_from_trusted_peer`]: crate::ln::channelmanager::ChannelManager::accept_inbound_channel_from_trusted_peer
 	/// [`Event::OpenChannelRequest`]: crate::events::Event::OpenChannelRequest
 	pub minimum_depth: u32,
 	/// Set to the number of blocks we require our counterparty to wait to claim their money (ie
@@ -63,17 +62,13 @@ pub struct ChannelHandshakeConfig {
 	/// Default value: `1` (If the value is less than `1`, it is ignored and set to `1`, as is
 	/// required by the protocol.
 	pub our_htlc_minimum_msat: u64,
-	/// Sets the percentage of the channel value we will cap the total value of outstanding inbound
-	/// HTLCs to.
+	/// Sets the maximum percentage of the total channel value that can be allocated to inbound
+	/// HTLCs in announced channels.
 	///
 	/// This can be set to a value between 1-100, where the value corresponds to the percent of the
 	/// channel value in whole percentages.
 	///
 	/// Note that:
-	/// * If configured to another value than the default value `10`, any new channels created with
-	///   the non default value will cause versions of LDK prior to 0.0.104 to refuse to read the
-	///   `ChannelManager`.
-	///
 	/// * This caps the total value for inbound HTLCs in-flight only, and there's currently
 	///   no way to configure the cap for the total value of outbound HTLCs in-flight.
 	///
@@ -83,12 +78,34 @@ pub struct ChannelHandshakeConfig {
 	///   See [`ChannelHandshakeConfig::our_to_self_delay`] and [`ChannelConfig::cltv_expiry_delta`]
 	///   for more information.
 	///
-	/// Default value: `10`
+	/// Default value: `25`
 	///
 	/// Minimum value: `1` (Any values less will be treated as `1` instead.)
 	///
 	/// Maximum value: `100` (Any values larger will be treated as `100` instead.)
-	pub max_inbound_htlc_value_in_flight_percent_of_channel: u8,
+	pub announced_channel_max_inbound_htlc_value_in_flight_percentage: u8,
+	/// Sets the maximum percentage of the total channel value that can be allocated to inbound
+	/// HTLCs in unannounced channels.
+	///
+	/// This can be set to a value between 1-100, where the value corresponds to the percent of the
+	/// channel value in whole percentages.
+	///
+	/// Note that:
+	/// * This caps the total value for inbound HTLCs in-flight only, and there's currently
+	///   no way to configure the cap for the total value of outbound HTLCs in-flight.
+	///
+	/// * The requirements for your node being online to ensure the safety of HTLC-encumbered funds
+	///   are different from the non-HTLC-encumbered funds. This makes this an important knob to
+	///   restrict exposure to loss due to being offline for too long.
+	///   See [`ChannelHandshakeConfig::our_to_self_delay`] and [`ChannelConfig::cltv_expiry_delta`]
+	///   for more information.
+	///
+	/// Default value: `100`
+	///
+	/// Minimum value: `1` (Any values less will be treated as `1` instead.)
+	///
+	/// Maximum value: `100` (Any values larger will be treated as `100` instead.)
+	pub unannounced_channel_max_inbound_htlc_value_in_flight_percentage: u8,
 	/// If set, we attempt to negotiate the `scid_privacy` (referred to as `scid_alias` in the
 	/// BOLTs) option for outbound private channels. This provides better privacy by not including
 	/// our real on-chain channel UTXO in each invoice and requiring that our counterparty only
@@ -247,7 +264,8 @@ impl Default for ChannelHandshakeConfig {
 			minimum_depth: 6,
 			our_to_self_delay: BREAKDOWN_TIMEOUT,
 			our_htlc_minimum_msat: 1,
-			max_inbound_htlc_value_in_flight_percent_of_channel: 10,
+			announced_channel_max_inbound_htlc_value_in_flight_percentage: 25,
+			unannounced_channel_max_inbound_htlc_value_in_flight_percentage: 100,
 			negotiate_scid_privacy: false,
 			announce_for_forwarding: false,
 			commit_upfront_shutdown_pubkey: true,
@@ -265,11 +283,21 @@ impl Default for ChannelHandshakeConfig {
 #[cfg(fuzzing)]
 impl Readable for ChannelHandshakeConfig {
 	fn read<R: crate::io::Read>(reader: &mut R) -> Result<Self, crate::ln::msgs::DecodeError> {
+		let minimum_depth = Readable::read(reader)?;
+		let our_to_self_delay = Readable::read(reader)?;
+		let our_htlc_minimum_msat = Readable::read(reader)?;
+		// Apply the same byte to both the announced and the unannounced maximums so as to
+		// not invalidate the existing fuzz corpus
+		let max_inbound_htlc_value_in_flight_percentage = Readable::read(reader)?;
+
 		Ok(Self {
-			minimum_depth: Readable::read(reader)?,
-			our_to_self_delay: Readable::read(reader)?,
-			our_htlc_minimum_msat: Readable::read(reader)?,
-			max_inbound_htlc_value_in_flight_percent_of_channel: Readable::read(reader)?,
+			minimum_depth,
+			our_to_self_delay,
+			our_htlc_minimum_msat,
+			announced_channel_max_inbound_htlc_value_in_flight_percentage:
+				max_inbound_htlc_value_in_flight_percentage,
+			unannounced_channel_max_inbound_htlc_value_in_flight_percentage:
+				max_inbound_htlc_value_in_flight_percentage,
 			negotiate_scid_privacy: Readable::read(reader)?,
 			announce_for_forwarding: Readable::read(reader)?,
 			commit_upfront_shutdown_pubkey: Readable::read(reader)?,
@@ -295,16 +323,13 @@ impl Readable for ChannelHandshakeConfig {
 #[derive(Copy, Clone, Debug)]
 pub struct ChannelHandshakeLimits {
 	/// Minimum allowed satoshis when a channel is funded. This is supplied by the sender and so
-	/// only applies to inbound channels.
+	/// only applies to inbound channels. It is also enforced for inbound channels on splices in
+	/// which the counterparty's contribution is negative.
 	///
 	/// Default value: `1000`
-	/// (Minimum of [`ChannelHandshakeConfig::their_channel_reserve_proportional_millionths`])
-	pub min_funding_satoshis: u64,
-	/// Maximum allowed satoshis when a channel is funded. This is supplied by the sender and so
-	/// only applies to inbound channels.
 	///
-	/// Default value: `2^24 - 1`
-	pub max_funding_satoshis: u64,
+	/// Minimum value: `1000` (Any values less will be treated as `1000` instead.)
+	pub min_funding_satoshis: u64,
 	/// The remote node sets a limit on the minimum size of HTLCs we can send to them. This allows
 	/// you to limit the maximum minimum-size they can require.
 	///
@@ -374,7 +399,6 @@ impl Default for ChannelHandshakeLimits {
 	fn default() -> Self {
 		ChannelHandshakeLimits {
 			min_funding_satoshis: 1000,
-			max_funding_satoshis: MAX_FUNDING_SATOSHIS_NO_WUMBO,
 			max_htlc_minimum_msat: u64::MAX,
 			min_max_htlc_value_in_flight_msat: 0,
 			max_channel_reserve_satoshis: u64::MAX,
@@ -395,7 +419,6 @@ impl Readable for ChannelHandshakeLimits {
 	fn read<R: crate::io::Read>(reader: &mut R) -> Result<Self, crate::ln::msgs::DecodeError> {
 		Ok(Self {
 			min_funding_satoshis: Readable::read(reader)?,
-			max_funding_satoshis: Readable::read(reader)?,
 			max_htlc_minimum_msat: Readable::read(reader)?,
 			min_max_htlc_value_in_flight_msat: Readable::read(reader)?,
 			max_channel_reserve_satoshis: Readable::read(reader)?,
@@ -458,7 +481,7 @@ pub enum MaxDustHTLCExposure {
 	FeeRateMultiplier(u64),
 }
 
-impl_writeable_tlv_based_enum_legacy!(MaxDustHTLCExposure, ;
+impl_ser_tlv_based_enum_legacy!(MaxDustHTLCExposure, ;
 	(1, FixedLimitMsat),
 	(3, FeeRateMultiplier),
 );
@@ -928,6 +951,51 @@ pub enum HTLCInterceptionFlags {
 		| Self::ToOfflinePrivateChannels as isize
 		| Self::ToOnlinePrivateChannels as isize
 		| Self::ToPublicChannels as isize,
+	/// If this flag is set, any attempts to forward a payment from a private channel (to anywhere)
+	/// will instead generate an [`Event::HTLCIntercepted`] which must be handled the same as any
+	/// other intercepted HTLC.
+	///
+	/// This is useful for an LSP that may wish to apply a higher fee policy on their channels when
+	/// the HTLC comes from a private channel client. Note that HTLCs which do not pay the
+	/// configured fee rate or do not meet the [`ChannelConfig::cltv_expiry_delta`] will fail.
+	/// Thus, this cannot be used to allow forwarding for less than the public fees.
+	///
+	/// Note that no HTLCs to unknown channels will be intercepted by this flag. For that, use
+	/// [`Self::ToUnknownSCIDs`].
+	///
+	/// [`Event::HTLCIntercepted`]: crate::events::Event::HTLCIntercepted
+	FromPrivateChannels = 1 << 4,
+	/// If this flag is set, any attempts to forward a payment from a public channel to a private
+	/// channel will instead generate an [`Event::HTLCIntercepted`] which must be handled the same
+	/// as any other intercepted HTLC.
+	///
+	/// This is useful for an LSP that may wish to take an additional fee on any HTLCs which are
+	/// forwarded to a private channel client but wishes to avoid taking that fee when forwarding
+	/// an HTLC from a private channel client to another private channel client.
+	///
+	/// Note that HTLCs which do not pay the configured fee rate or do not meet the
+	/// [`ChannelConfig::cltv_expiry_delta`] will fail and not be intercepted.
+	///
+	/// Note that no HTLCs to unknown channels will be intercepted by this flag. For that, use
+	/// [`Self::ToUnknownSCIDs`].
+	///
+	/// [`Event::HTLCIntercepted`]: crate::events::Event::HTLCIntercepted
+	FromPublicToPrivateChannels = 1 << 5,
+	/// If this flag is set, any attempts to forward a payment from a public channel to another
+	/// public channel will instead generate an [`Event::HTLCIntercepted`] which must be handled
+	/// the same as any other intercepted HTLC.
+	///
+	/// This primarily exists for completeness, and generally interception of HTLCs between public
+	/// channels is *strongly* discouraged.
+	///
+	/// Note that HTLCs which do not pay the configured fee rate or do not meet the
+	/// [`ChannelConfig::cltv_expiry_delta`] will fail and not be intercepted.
+	///
+	/// Note that no HTLCs to unknown channels will be intercepted by this flag. For that, use
+	/// [`Self::ToUnknownSCIDs`].
+	///
+	/// [`Event::HTLCIntercepted`]: crate::events::Event::HTLCIntercepted
+	FromPublicToPublicChannels = 1 << 6,
 	/// If this flag is set, any attempts to forward a payment to an unknown short channel id will
 	/// instead generate an [`Event::HTLCIntercepted`] which must be handled the same as any other
 	/// intercepted HTLC.
@@ -939,7 +1007,7 @@ pub enum HTLCInterceptionFlags {
 	/// delta meets your requirements before forwarding the HTLC.
 	///
 	/// [`Event::HTLCIntercepted`]: crate::events::Event::HTLCIntercepted
-	ToUnknownSCIDs = 1 << 4,
+	ToUnknownSCIDs = 1 << 7,
 	/// If these flags are set, all HTLCs being forwarded over this node will instead generate an
 	/// [`Event::HTLCIntercepted`] which must be handled the same as any other intercepted HTLC.
 	///
@@ -949,7 +1017,7 @@ pub enum HTLCInterceptionFlags {
 	/// validate the fee and CLTV delta meets your requirements before forwarding the HTLC.
 	///
 	/// [`Event::HTLCIntercepted`]: crate::events::Event::HTLCIntercepted
-	AllValidHTLCs = Self::ToAllKnownSCIDs as isize | Self::ToUnknownSCIDs as isize,
+	AllValidHTLCs = 0xff,
 }
 
 impl Into<u8> for HTLCInterceptionFlags {
@@ -1134,9 +1202,15 @@ impl UserConfig {
 /// Config structure for overriding channel handshake parameters.
 #[derive(Default)]
 pub struct ChannelHandshakeConfigUpdate {
-	/// Overrides the percentage of the channel value we will cap the total value of outstanding inbound HTLCs to. See
-	/// [`ChannelHandshakeConfig::max_inbound_htlc_value_in_flight_percent_of_channel`].
-	pub max_inbound_htlc_value_in_flight_percent_of_channel: Option<u8>,
+	/// Overrides the maximum percentage of the total channel value that can be allocated to inbound
+	/// HTLCs in announced channels. See
+	/// [`ChannelHandshakeConfig::announced_channel_max_inbound_htlc_value_in_flight_percentage`].
+	pub announced_channel_max_inbound_htlc_value_in_flight_percentage: Option<u8>,
+
+	/// Overrides the maximum percentage of the total channel value that can be allocated to inbound
+	/// HTLCs in unannounced channels. See
+	/// [`ChannelHandshakeConfig::unannounced_channel_max_inbound_htlc_value_in_flight_percentage`].
+	pub unannounced_channel_max_inbound_htlc_value_in_flight_percentage: Option<u8>,
 
 	/// Overrides the smallest value HTLC we will accept to process. See [`ChannelHandshakeConfig::our_htlc_minimum_msat`].
 	pub htlc_minimum_msat: Option<u64>,
@@ -1158,13 +1232,41 @@ pub struct ChannelHandshakeConfigUpdate {
 	pub channel_reserve_proportional_millionths: Option<u32>,
 }
 
+impl From<ChannelHandshakeConfig> for ChannelHandshakeConfigUpdate {
+	fn from(config: ChannelHandshakeConfig) -> Self {
+		Self {
+			announced_channel_max_inbound_htlc_value_in_flight_percentage: Some(
+				config.announced_channel_max_inbound_htlc_value_in_flight_percentage,
+			),
+			unannounced_channel_max_inbound_htlc_value_in_flight_percentage: Some(
+				config.unannounced_channel_max_inbound_htlc_value_in_flight_percentage,
+			),
+			htlc_minimum_msat: Some(config.our_htlc_minimum_msat),
+			minimum_depth: Some(config.minimum_depth),
+			to_self_delay: Some(config.our_to_self_delay),
+			max_accepted_htlcs: Some(config.our_max_accepted_htlcs),
+			channel_reserve_proportional_millionths: Some(
+				config.their_channel_reserve_proportional_millionths,
+			),
+		}
+	}
+}
+
 impl ChannelHandshakeConfig {
 	/// Applies the provided handshake config update.
 	pub fn apply(&mut self, config: &ChannelHandshakeConfigUpdate) {
 		if let Some(max_in_flight_percent) =
-			config.max_inbound_htlc_value_in_flight_percent_of_channel
+			config.announced_channel_max_inbound_htlc_value_in_flight_percentage
 		{
-			self.max_inbound_htlc_value_in_flight_percent_of_channel = max_in_flight_percent;
+			self.announced_channel_max_inbound_htlc_value_in_flight_percentage =
+				max_in_flight_percent;
+		}
+
+		if let Some(max_in_flight_percent) =
+			config.unannounced_channel_max_inbound_htlc_value_in_flight_percentage
+		{
+			self.unannounced_channel_max_inbound_htlc_value_in_flight_percentage =
+				max_in_flight_percent;
 		}
 
 		if let Some(htlc_minimum_msat) = config.htlc_minimum_msat {

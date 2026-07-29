@@ -11,7 +11,6 @@
 
 use super::msgs::OnionErrorPacket;
 use crate::blinded_path::BlindedHop;
-use crate::crypto::chacha20::ChaCha20;
 use crate::crypto::streams::ChaChaReader;
 use crate::events::HTLCHandlingFailureReason;
 use crate::ln::channel::TOTAL_BITCOIN_SUPPLY_SATOSHIS;
@@ -39,6 +38,8 @@ use bitcoin::hashes::{Hash, HashEngine};
 use bitcoin::secp256k1;
 use bitcoin::secp256k1::ecdh::SharedSecret;
 use bitcoin::secp256k1::{PublicKey, Scalar, Secp256k1, SecretKey};
+
+use chacha20_poly1305::chacha20::{ChaCha20, Key, Nonce};
 
 use crate::io::{Cursor, Read};
 
@@ -193,7 +194,7 @@ trait OnionPayload<'a, 'b> {
 	) -> Self;
 	fn new_receive(
 		recipient_onion: &'a RecipientOnionFields, keysend_preimage: Option<PaymentPreimage>,
-		sender_intended_htlc_amt_msat: u64, total_msat: u64, cltv_expiry_height: u32,
+		sender_intended_htlc_amt_msat: u64, cltv_expiry_height: u32,
 	) -> Result<Self::ReceiveType, APIError>;
 	fn new_blinded_forward(
 		encrypted_tlvs: &'a Vec<u8>, intro_node_blinding_point: Option<PublicKey>,
@@ -205,8 +206,8 @@ trait OnionPayload<'a, 'b> {
 		custom_tlvs: &'a Vec<(u64, Vec<u8>)>,
 	) -> Self;
 	fn new_trampoline_entry(
-		total_msat: u64, amt_to_forward: u64, outgoing_cltv_value: u32,
-		recipient_onion: &'a RecipientOnionFields, packet: msgs::TrampolineOnionPacket,
+		amt_to_forward: u64, outgoing_cltv_value: u32, recipient_onion: &'a RecipientOnionFields,
+		packet: msgs::TrampolineOnionPacket,
 	) -> Result<Self::ReceiveType, APIError>;
 }
 impl<'a, 'b> OnionPayload<'a, 'b> for msgs::OutboundOnionPayload<'a> {
@@ -217,12 +218,15 @@ impl<'a, 'b> OnionPayload<'a, 'b> for msgs::OutboundOnionPayload<'a> {
 	}
 	fn new_receive(
 		recipient_onion: &'a RecipientOnionFields, keysend_preimage: Option<PaymentPreimage>,
-		sender_intended_htlc_amt_msat: u64, total_msat: u64, cltv_expiry_height: u32,
+		sender_intended_htlc_amt_msat: u64, cltv_expiry_height: u32,
 	) -> Result<Self::ReceiveType, APIError> {
 		Ok(Self::Receive {
-			payment_data: recipient_onion
-				.payment_secret
-				.map(|payment_secret| msgs::FinalOnionHopData { payment_secret, total_msat }),
+			payment_data: recipient_onion.payment_secret.map(|payment_secret| {
+				msgs::FinalOnionHopData {
+					payment_secret,
+					total_msat: recipient_onion.total_mpp_amount_msat,
+				}
+			}),
 			payment_metadata: recipient_onion.payment_metadata.as_ref(),
 			keysend_preimage,
 			custom_tlvs: &recipient_onion.custom_tlvs,
@@ -254,15 +258,18 @@ impl<'a, 'b> OnionPayload<'a, 'b> for msgs::OutboundOnionPayload<'a> {
 	}
 
 	fn new_trampoline_entry(
-		total_msat: u64, amt_to_forward: u64, outgoing_cltv_value: u32,
-		recipient_onion: &'a RecipientOnionFields, packet: msgs::TrampolineOnionPacket,
+		amt_to_forward: u64, outgoing_cltv_value: u32, recipient_onion: &'a RecipientOnionFields,
+		packet: msgs::TrampolineOnionPacket,
 	) -> Result<Self, APIError> {
 		Ok(Self::TrampolineEntrypoint {
 			amt_to_forward,
 			outgoing_cltv_value,
-			multipath_trampoline_data: recipient_onion
-				.payment_secret
-				.map(|payment_secret| msgs::FinalOnionHopData { payment_secret, total_msat }),
+			multipath_trampoline_data: recipient_onion.payment_secret.map(|payment_secret| {
+				msgs::FinalOnionHopData {
+					payment_secret,
+					total_msat: recipient_onion.total_mpp_amount_msat,
+				}
+			}),
 			trampoline_packet: packet,
 		})
 	}
@@ -277,7 +284,7 @@ impl<'a, 'b> OnionPayload<'a, 'b> for msgs::OutboundTrampolinePayload<'a> {
 	}
 	fn new_receive(
 		_recipient_onion: &'a RecipientOnionFields, _keysend_preimage: Option<PaymentPreimage>,
-		_sender_intended_htlc_amt_msat: u64, _total_msat: u64, _cltv_expiry_height: u32,
+		_sender_intended_htlc_amt_msat: u64, _cltv_expiry_height: u32,
 	) -> Result<Self::ReceiveType, APIError> {
 		Err(APIError::InvalidRoute {
 			err: "Unblinded receiving is not supported for Trampoline!".to_string(),
@@ -306,7 +313,7 @@ impl<'a, 'b> OnionPayload<'a, 'b> for msgs::OutboundTrampolinePayload<'a> {
 	}
 
 	fn new_trampoline_entry(
-		_total_msat: u64, _amt_to_forward: u64, _outgoing_cltv_value: u32,
+		_amt_to_forward: u64, _outgoing_cltv_value: u32,
 		_recipient_onion: &'a RecipientOnionFields, _packet: msgs::TrampolineOnionPacket,
 	) -> Result<Self::ReceiveType, APIError> {
 		Err(APIError::InvalidRoute {
@@ -408,9 +415,9 @@ pub(super) fn construct_trampoline_onion_keys<T: secp256k1::Signing>(
 }
 
 pub(super) fn build_trampoline_onion_payloads<'a>(
-	blinded_tail: &'a BlindedTail, total_msat: u64, recipient_onion: &'a RecipientOnionFields,
-	starting_htlc_offset: u32, keysend_preimage: &Option<PaymentPreimage>,
-) -> Result<(Vec<msgs::OutboundTrampolinePayload<'a>>, u64, u32), APIError> {
+	blinded_tail: &'a BlindedTail, recipient_onion: &'a RecipientOnionFields,
+	cur_block_height: u32, keysend_preimage: &Option<PaymentPreimage>,
+) -> Result<(Vec<msgs::OutboundTrampolinePayload<'a>>, u64), APIError> {
 	let mut res: Vec<msgs::OutboundTrampolinePayload> =
 		Vec::with_capacity(blinded_tail.trampoline_hops.len() + blinded_tail.hops.len());
 	let blinded_tail_with_hop_iter = BlindedTailDetails::DirectEntry {
@@ -420,12 +427,11 @@ pub(super) fn build_trampoline_onion_payloads<'a>(
 		excess_final_cltv_expiry_delta: blinded_tail.excess_final_cltv_expiry_delta,
 	};
 
-	let (value_msat, cltv) = build_onion_payloads_callback(
+	let (value_msat, _) = build_onion_payloads_callback(
 		blinded_tail.trampoline_hops.iter(),
 		Some(blinded_tail_with_hop_iter),
-		total_msat,
 		recipient_onion,
-		starting_htlc_offset,
+		cur_block_height,
 		keysend_preimage,
 		None,
 		|action, payload| match action {
@@ -433,14 +439,30 @@ pub(super) fn build_trampoline_onion_payloads<'a>(
 			PayloadCallbackAction::PushFront => res.insert(0, payload),
 		},
 	)?;
-	Ok((res, value_msat, cltv))
+	Ok((res, value_msat))
 }
 
 /// returns the hop data, as well as the first-hop value_msat and CLTV value we should send.
-pub(super) fn build_onion_payloads<'a>(
-	path: &'a Path, total_msat: u64, recipient_onion: &'a RecipientOnionFields,
-	starting_htlc_offset: u32, keysend_preimage: &Option<PaymentPreimage>,
-	invoice_request: Option<&'a InvoiceRequest>,
+#[cfg(any(test, feature = "_externalize_tests"))]
+pub(crate) fn test_build_onion_payloads<'a>(
+	path: &'a Path, recipient_onion: &'a RecipientOnionFields, cur_block_height: u32,
+	keysend_preimage: &Option<PaymentPreimage>, invoice_request: Option<&'a InvoiceRequest>,
+	trampoline_packet: Option<msgs::TrampolineOnionPacket>,
+) -> Result<(Vec<msgs::OutboundOnionPayload<'a>>, u64, u32), APIError> {
+	build_onion_payloads(
+		path,
+		recipient_onion,
+		cur_block_height,
+		keysend_preimage,
+		invoice_request,
+		trampoline_packet,
+	)
+}
+
+/// returns the hop data, as well as the first-hop value_msat and CLTV value we should send.
+fn build_onion_payloads<'a>(
+	path: &'a Path, recipient_onion: &'a RecipientOnionFields, cur_block_height: u32,
+	keysend_preimage: &Option<PaymentPreimage>, invoice_request: Option<&'a InvoiceRequest>,
 	trampoline_packet: Option<msgs::TrampolineOnionPacket>,
 ) -> Result<(Vec<msgs::OutboundOnionPayload<'a>>, u64, u32), APIError> {
 	let mut res: Vec<msgs::OutboundOnionPayload> = Vec::with_capacity(
@@ -468,9 +490,8 @@ pub(super) fn build_onion_payloads<'a>(
 	let (value_msat, cltv) = build_onion_payloads_callback(
 		path.hops.iter(),
 		blinded_tail_with_hop_iter,
-		total_msat,
 		recipient_onion,
-		starting_htlc_offset,
+		cur_block_height,
 		keysend_preimage,
 		invoice_request,
 		|action, payload| match action {
@@ -499,8 +520,8 @@ enum PayloadCallbackAction {
 	PushFront,
 }
 fn build_onion_payloads_callback<'a, 'b, H, B, F, OP>(
-	hops: H, mut blinded_tail: Option<BlindedTailDetails<'a, B>>, total_msat: u64,
-	recipient_onion: &'a RecipientOnionFields, starting_htlc_offset: u32,
+	hops: H, mut blinded_tail: Option<BlindedTailDetails<'a, B>>,
+	recipient_onion: &'a RecipientOnionFields, cur_block_height: u32,
 	keysend_preimage: &Option<PaymentPreimage>, invoice_request: Option<&'a InvoiceRequest>,
 	mut callback: F,
 ) -> Result<(u64, u32), APIError>
@@ -511,7 +532,7 @@ where
 	OP: OnionPayload<'a, 'b, ReceiveType = OP>,
 {
 	let mut cur_value_msat = 0u64;
-	let mut cur_cltv = starting_htlc_offset;
+	let mut cur_cltv = cur_block_height;
 	let mut last_hop_id = None;
 
 	for (idx, hop) in hops.rev().enumerate() {
@@ -519,12 +540,8 @@ where
 		// exactly as it should be (and the next hop isn't trying to probe to find out if we're
 		// the intended recipient).
 		let value_msat = if cur_value_msat == 0 { hop.fee_msat() } else { cur_value_msat };
-		let cltv = if cur_cltv == starting_htlc_offset {
-			hop.cltv_expiry_delta().saturating_add(starting_htlc_offset)
-		} else {
-			cur_cltv
-		};
 		if idx == 0 {
+			let declared_incoming_cltv = hop.cltv_expiry_delta().saturating_add(cur_cltv);
 			match blinded_tail.take() {
 				Some(BlindedTailDetails::DirectEntry {
 					blinding_point,
@@ -542,8 +559,8 @@ where
 								PayloadCallbackAction::PushBack,
 								OP::new_blinded_receive(
 									final_value_msat,
-									total_msat,
-									cur_cltv + excess_final_cltv_expiry_delta,
+									recipient_onion.total_mpp_amount_msat,
+									cur_block_height + excess_final_cltv_expiry_delta,
 									&blinded_hop.encrypted_payload,
 									blinding_point.take(),
 									*keysend_preimage,
@@ -570,9 +587,8 @@ where
 					callback(
 						PayloadCallbackAction::PushBack,
 						OP::new_trampoline_entry(
-							total_msat,
 							final_value_msat + hop.fee_msat(),
-							cur_cltv,
+							declared_incoming_cltv,
 							&recipient_onion,
 							trampoline_packet,
 						)?,
@@ -585,8 +601,7 @@ where
 							&recipient_onion,
 							*keysend_preimage,
 							value_msat,
-							total_msat,
-							cltv,
+							declared_incoming_cltv,
 						)?,
 					);
 				},
@@ -597,7 +612,7 @@ where
 					err: "Next hop ID must be known for non-final hops".to_string(),
 				})?,
 				value_msat,
-				cltv,
+				cur_cltv,
 			);
 			callback(PayloadCallbackAction::PushFront, payload);
 		}
@@ -661,11 +676,14 @@ pub(crate) fn set_max_path_length(
 		maybe_announced_channel: false,
 	};
 	let mut num_reserved_bytes: usize = 0;
+	// TODO: Find a way to avoid `clone`ing the whole recipient onion without re-adding the
+	// explicit amount parameter to build_onion_payloads_callback.
+	let mut recipient_onion_with_excess_value = recipient_onion.clone();
+	recipient_onion_with_excess_value.total_mpp_amount_msat = final_value_msat_with_overpay_buffer;
 	let build_payloads_res = build_onion_payloads_callback(
 		core::iter::once(&unblinded_route_hop),
 		blinded_tail_opt,
-		final_value_msat_with_overpay_buffer,
-		&recipient_onion,
+		&recipient_onion_with_excess_value,
 		best_block_height,
 		&keysend_preimage,
 		invoice_request,
@@ -708,8 +726,8 @@ pub(super) fn construct_onion_packet(
 ) -> Result<msgs::OnionPacket, ()> {
 	let mut packet_data = [0; ONION_DATA_LEN];
 
-	let mut chacha = ChaCha20::new(&prng_seed, &[0; 8]);
-	chacha.process(&[0; ONION_DATA_LEN], &mut packet_data);
+	let mut chacha = ChaCha20::new(Key::new(prng_seed), Nonce::new([0; 12]), 0);
+	chacha.apply_keystream(&mut packet_data);
 
 	debug_assert_eq!(payloads.len(), onion_keys.len(), "Payloads and keys must have equal lengths");
 
@@ -746,8 +764,8 @@ pub(super) fn construct_trampoline_onion_packet(
 	}
 
 	let mut packet_data = vec![0u8; packet_length];
-	let mut chacha = ChaCha20::new(&prng_seed, &[0; 8]);
-	chacha.process_in_place(&mut packet_data);
+	let mut chacha = ChaCha20::new(Key::new(prng_seed), Nonce::new([0; 12]), 0);
+	chacha.apply_keystream(&mut packet_data);
 
 	construct_onion_packet_with_init_noise::<_, _>(
 		payloads,
@@ -766,8 +784,8 @@ pub(super) fn construct_onion_packet_with_writable_hopdata<HD: Writeable>(
 ) -> Result<msgs::OnionPacket, ()> {
 	let mut packet_data = [0; ONION_DATA_LEN];
 
-	let mut chacha = ChaCha20::new(&prng_seed, &[0; 8]);
-	chacha.process(&[0; ONION_DATA_LEN], &mut packet_data);
+	let mut chacha = ChaCha20::new(Key::new(prng_seed), Nonce::new([0; 12]), 0);
+	chacha.apply_keystream(&mut packet_data);
 
 	let packet = FixedSizeOnionPacket(packet_data);
 	construct_onion_packet_with_init_noise::<_, _>(
@@ -805,8 +823,8 @@ pub(crate) fn construct_onion_message_packet<HD: Writeable, P: Packet<Data = Vec
 ) -> Result<P, ()> {
 	let mut packet_data = vec![0; packet_data_len];
 
-	let mut chacha = ChaCha20::new(&prng_seed, &[0; 8]);
-	chacha.process_in_place(&mut packet_data);
+	let mut chacha = ChaCha20::new(Key::new(prng_seed), Nonce::new([0; 12]), 0);
+	chacha.apply_keystream(&mut packet_data);
 
 	construct_onion_packet_with_init_noise::<_, _>(payloads, onion_keys, packet_data, None)
 }
@@ -815,6 +833,10 @@ fn construct_onion_packet_with_init_noise<HD: Writeable, P: Packet>(
 	mut payloads: Vec<HD>, onion_keys: Vec<OnionKeys>, mut packet_data: P::Data,
 	associated_data: Option<&PaymentHash>,
 ) -> Result<P, ()> {
+	if payloads.is_empty() {
+		return Err(());
+	}
+
 	let filler = {
 		let packet_data = packet_data.as_mut();
 		const ONION_HOP_DATA_LEN: usize = 65; // We may decrease this eventually after TLV is common
@@ -822,12 +844,9 @@ fn construct_onion_packet_with_init_noise<HD: Writeable, P: Packet>(
 
 		let mut pos = 0;
 		for (i, (payload, keys)) in payloads.iter().zip(onion_keys.iter()).enumerate() {
-			let mut chacha = ChaCha20::new(&keys.rho, &[0u8; 8]);
-			// TODO: Batch this.
-			for _ in 0..(packet_data.len() - pos) {
-				let mut dummy = [0; 1];
-				chacha.process_in_place(&mut dummy); // We don't have a seek function :(
-			}
+			// Seek to the position in the keystream where we want to start encrypting
+			let seek_pos = (packet_data.len() - pos) as u32;
+			let mut chacha = ChaCha20::new(Key::new(keys.rho), Nonce::new([0; 12]), seek_pos);
 
 			let mut payload_len = LengthCalculatingWriter(0);
 			payload.write(&mut payload_len).expect("Failed to calculate length");
@@ -841,7 +860,7 @@ fn construct_onion_packet_with_init_noise<HD: Writeable, P: Packet>(
 			}
 
 			res.resize(pos, 0u8);
-			chacha.process_in_place(&mut res);
+			chacha.apply_keystream(&mut res);
 		}
 		res
 	};
@@ -856,8 +875,8 @@ fn construct_onion_packet_with_init_noise<HD: Writeable, P: Packet>(
 		packet_data[0..payload_len.0].copy_from_slice(&payload.encode()[..]);
 		packet_data[payload_len.0..(payload_len.0 + 32)].copy_from_slice(&hmac_res);
 
-		let mut chacha = ChaCha20::new(&keys.rho, &[0u8; 8]);
-		chacha.process_in_place(packet_data);
+		let mut chacha = ChaCha20::new(Key::new(keys.rho), Nonce::new([0; 12]), 0);
+		chacha.apply_keystream(packet_data);
 
 		if i == 0 {
 			let stop_index = packet_data.len();
@@ -879,8 +898,8 @@ fn construct_onion_packet_with_init_noise<HD: Writeable, P: Packet>(
 /// Encrypts/decrypts a failure packet.
 fn crypt_failure_packet(shared_secret: &[u8], packet: &mut OnionErrorPacket) {
 	let ammag = gen_ammag_from_shared_secret(&shared_secret);
-	let mut chacha = ChaCha20::new(&ammag, &[0u8; 8]);
-	chacha.process_in_place(&mut packet.data);
+	let mut chacha = ChaCha20::new(Key::new(ammag), Nonce::new([0; 12]), 0);
+	chacha.apply_keystream(&mut packet.data);
 
 	if let Some(ref mut attribution_data) = packet.attribution_data {
 		attribution_data.crypt(shared_secret);
@@ -1941,7 +1960,7 @@ impl Readable for HTLCFailReason {
 	}
 }
 
-impl_writeable_tlv_based_enum!(HTLCFailReasonRepr,
+impl_ser_tlv_based_enum!(HTLCFailReasonRepr,
 	(0, LightningError) => {
 		(0, data, (legacy, Vec<u8>, |_| Ok(()), |us|
 			if let &HTLCFailReasonRepr::LightningError { err: msgs::OnionErrorPacket { ref data, .. }, .. } = us {
@@ -2107,6 +2126,10 @@ impl HTLCFailReason {
 				let mut err = err.clone();
 				let hold_time = hold_time.unwrap_or(0);
 
+				if let Some(secondary_shared_secret) = secondary_shared_secret {
+					process_failure_packet(&mut err, secondary_shared_secret, hold_time);
+					crypt_failure_packet(secondary_shared_secret, &mut err);
+				}
 				process_failure_packet(&mut err, incoming_packet_shared_secret, hold_time);
 				crypt_failure_packet(incoming_packet_shared_secret, &mut err);
 
@@ -2118,33 +2141,44 @@ impl HTLCFailReason {
 	pub(super) fn decode_onion_failure<T: secp256k1::Signing, L: Logger>(
 		&self, secp_ctx: &Secp256k1<T>, logger: &L, htlc_source: &HTLCSource,
 	) -> DecodedOnionFailure {
+		let decoded_onion_failure = |short_channel_id: Option<u64>,
+		                             _failure_reason: LocalHTLCFailureReason,
+		                             _data: &[u8]| {
+			DecodedOnionFailure {
+				network_update: None,
+				payment_failed_permanently: false,
+				short_channel_id,
+				failed_within_blinded_path: false,
+				hold_times: Vec::new(),
+				#[cfg(any(test, feature = "_test_utils"))]
+				onion_error_code: Some(_failure_reason),
+				#[cfg(any(test, feature = "_test_utils"))]
+				onion_error_data: Some(_data.to_vec()),
+				#[cfg(test)]
+				attribution_failed_channel: None,
+			}
+		};
 		match self.0 {
 			HTLCFailReasonRepr::LightningError { ref err, .. } => {
 				process_onion_failure(secp_ctx, logger, &htlc_source, err.clone())
 			},
-			#[allow(unused)]
 			HTLCFailReasonRepr::Reason { ref data, ref failure_reason } => {
 				// we get a fail_malformed_htlc from the first hop
 				// TODO: We'd like to generate a NetworkUpdate for temporary
 				// failures here, but that would be insufficient as find_route
 				// generally ignores its view of our own channels as we provide them via
 				// ChannelDetails.
-				if let &HTLCSource::OutboundRoute { ref path, .. } = htlc_source {
-					DecodedOnionFailure {
-						network_update: None,
-						payment_failed_permanently: false,
-						short_channel_id: Some(path.hops[0].short_channel_id),
-						failed_within_blinded_path: false,
-						hold_times: Vec::new(),
-						#[cfg(any(test, feature = "_test_utils"))]
-						onion_error_code: Some(*failure_reason),
-						#[cfg(any(test, feature = "_test_utils"))]
-						onion_error_data: Some(data.clone()),
-						#[cfg(test)]
-						attribution_failed_channel: None,
-					}
-				} else {
-					unreachable!();
+				match htlc_source {
+					&HTLCSource::OutboundRoute { ref path, .. } => decoded_onion_failure(
+						Some(path.hops[0].short_channel_id),
+						*failure_reason,
+						data,
+					),
+					&HTLCSource::TrampolineForward { ref outbound_payment, .. } => {
+						debug_assert!(outbound_payment.is_none());
+						decoded_onion_failure(None, *failure_reason, data)
+					},
+					_ => unreachable!(),
 				}
 			},
 		}
@@ -2586,7 +2620,7 @@ pub(super) fn peel_dummy_hop_update_add_htlc<NS: NodeSigner, T: secp256k1::Verif
 ///
 /// `cur_block_height` should be set to the best known block height + 1.
 pub fn create_payment_onion<T: secp256k1::Signing>(
-	secp_ctx: &Secp256k1<T>, path: &Path, session_priv: &SecretKey, total_msat: u64,
+	secp_ctx: &Secp256k1<T>, path: &Path, session_priv: &SecretKey,
 	recipient_onion: &RecipientOnionFields, cur_block_height: u32, payment_hash: &PaymentHash,
 	keysend_preimage: &Option<PaymentPreimage>, invoice_request: Option<&InvoiceRequest>,
 	prng_seed: [u8; 32],
@@ -2595,7 +2629,6 @@ pub fn create_payment_onion<T: secp256k1::Signing>(
 		secp_ctx,
 		path,
 		session_priv,
-		total_msat,
 		recipient_onion,
 		cur_block_height,
 		payment_hash,
@@ -2617,27 +2650,40 @@ pub(super) fn compute_trampoline_session_priv(outer_onion_session_priv: &SecretK
 /// Build a payment onion, returning the first hop msat and cltv values as well.
 /// `cur_block_height` should be set to the best known block height + 1.
 pub(crate) fn create_payment_onion_internal<T: secp256k1::Signing>(
-	secp_ctx: &Secp256k1<T>, path: &Path, session_priv: &SecretKey, total_msat: u64,
+	secp_ctx: &Secp256k1<T>, path: &Path, session_priv: &SecretKey,
 	recipient_onion: &RecipientOnionFields, cur_block_height: u32, payment_hash: &PaymentHash,
 	keysend_preimage: &Option<PaymentPreimage>, invoice_request: Option<&InvoiceRequest>,
 	prng_seed: [u8; 32], trampoline_session_priv_override: Option<SecretKey>,
 	trampoline_prng_seed_override: Option<[u8; 32]>,
 ) -> Result<(msgs::OnionPacket, u64, u32), APIError> {
-	let mut outer_total_msat = total_msat;
-	let mut outer_starting_htlc_offset = cur_block_height;
-	let mut trampoline_packet_option = None;
+	// If we're paying to a recipient through a trampoline, we use the `payment_secret` provided in
+	// `recipient_onion` as the MPP identifier for the trampoline entry point, allowing it to
+	// detect when when it has received all the MPP parts.
+	// A `total_mpp_amount_msat` is also provided to the trampoline entry point, but set in the
+	// below `if` block.
+	let mut trampoline_outer_onion = RecipientOnionFields {
+		payment_secret: recipient_onion.payment_secret,
+		total_mpp_amount_msat: 0,
+		payment_metadata: None,
+		custom_tlvs: Vec::new(),
+	};
+	let (outer_onion, trampoline_packet_option) = if let Some(blinded_tail) = &path.blinded_tail {
+		if recipient_onion.payment_metadata.is_some() {
+			return Err(APIError::InvalidRoute {
+				err: "Cannot pass payment_metadata to a blinded recipient".to_owned(),
+			});
+		}
 
-	if let Some(blinded_tail) = &path.blinded_tail {
 		if !blinded_tail.trampoline_hops.is_empty() {
 			let trampoline_payloads;
-			(trampoline_payloads, outer_total_msat, outer_starting_htlc_offset) =
-				build_trampoline_onion_payloads(
-					&blinded_tail,
-					total_msat,
-					recipient_onion,
-					cur_block_height,
-					keysend_preimage,
-				)?;
+			let outer_total_msat;
+			(trampoline_payloads, outer_total_msat) = build_trampoline_onion_payloads(
+				&blinded_tail,
+				recipient_onion,
+				cur_block_height,
+				keysend_preimage,
+			)?;
+			trampoline_outer_onion.total_mpp_amount_msat = outer_total_msat;
 
 			let trampoline_session_priv = trampoline_session_priv_override
 				.unwrap_or_else(|| compute_trampoline_session_priv(session_priv));
@@ -2653,27 +2699,31 @@ pub(crate) fn create_payment_onion_internal<T: secp256k1::Signing>(
 				None,
 			)
 			.map_err(|_| APIError::InvalidRoute {
-				err: "Route size too large considering onion data".to_owned(),
+				err: "Route size too large (or empty) considering onion data".to_owned(),
 			})?;
 
-			trampoline_packet_option = Some(trampoline_packet);
+			(&trampoline_outer_onion, Some(trampoline_packet))
+		} else {
+			(recipient_onion, None)
 		}
-	}
+	} else {
+		(recipient_onion, None)
+	};
 
 	let (onion_payloads, htlc_msat, htlc_cltv) = build_onion_payloads(
 		&path,
-		outer_total_msat,
-		recipient_onion,
-		outer_starting_htlc_offset,
+		outer_onion,
+		cur_block_height,
 		keysend_preimage,
 		invoice_request,
 		trampoline_packet_option,
 	)?;
+	debug_assert_eq!(htlc_cltv - cur_block_height, path.total_cltv_expiry_delta());
 
 	let onion_keys = construct_onion_keys(&secp_ctx, &path, session_priv);
 	let onion_packet = construct_onion_packet(onion_payloads, onion_keys, prng_seed, payment_hash)
 		.map_err(|_| APIError::InvalidRoute {
-			err: "Route size too large considering onion data".to_owned(),
+			err: "Route size too large (or empty) considering onion data".to_owned(),
 		})?;
 	Ok((onion_packet, htlc_msat, htlc_cltv))
 }
@@ -2701,7 +2751,7 @@ fn decode_next_hop<T, R: ReadableArgs<T>, N: NextPacketBytes>(
 		});
 	}
 
-	let mut chacha = ChaCha20::new(&rho, &[0u8; 8]);
+	let mut chacha = ChaCha20::new(Key::new(rho), Nonce::new([0; 12]), 0);
 	let mut chacha_stream = ChaChaReader { chacha: &mut chacha, read: Cursor::new(&hop_data[..]) };
 	match R::read(&mut chacha_stream, read_args) {
 		Err(err) => {
@@ -2776,7 +2826,7 @@ fn decode_next_hop<T, R: ReadableArgs<T>, N: NextPacketBytes>(
 				}
 				// Once we've emptied the set of bytes our peer gave us, encrypt 0 bytes until we
 				// fill the onion hop data we'll forward to our next-hop peer.
-				chacha_stream.chacha.process_in_place(&mut new_packet_bytes.as_mut()[read_pos..]);
+				chacha_stream.chacha.apply_keystream(&mut new_packet_bytes.as_mut()[read_pos..]);
 				return Ok((msg, Some((hmac, new_packet_bytes)))); // This packet needs forwarding
 			}
 		},
@@ -2818,9 +2868,9 @@ impl AttributionData {
 	/// Encrypts or decrypts the attribution data using the provided shared secret.
 	pub(crate) fn crypt(&mut self, shared_secret: &[u8]) {
 		let ammagext = gen_ammagext_from_shared_secret(&shared_secret);
-		let mut chacha = ChaCha20::new(&ammagext, &[0u8; 8]);
-		chacha.process_in_place(&mut self.hold_times);
-		chacha.process_in_place(&mut self.hmacs);
+		let mut chacha = ChaCha20::new(Key::new(ammagext), Nonce::new([0; 12]), 0);
+		chacha.apply_keystream(&mut self.hold_times);
+		chacha.apply_keystream(&mut self.hmacs);
 	}
 
 	/// Adds the current node's HMACs for all possible positions to this packet.
@@ -3009,7 +3059,7 @@ mod tests {
 	use crate::ln::channelmanager::PaymentId;
 	use crate::ln::msgs::{self, UpdateFailHTLC};
 	use crate::ln::types::ChannelId;
-	use crate::routing::router::{Path, PaymentParameters, Route, RouteHop};
+	use crate::routing::router::{Path, PaymentParameters, Route, RouteHop, RouteParameters};
 	use crate::types::features::{ChannelFeatures, NodeFeatures};
 	use crate::types::payment::PaymentHash;
 	use crate::util::ser::{VecWriter, Writeable, Writer};
@@ -3117,7 +3167,10 @@ mod tests {
 		let secp_ctx = Secp256k1::new();
 
 		let path = build_test_path();
-		let route = Route { paths: vec![path], route_params: None };
+		let payment_params = PaymentParameters::from_node_id(path.hops.last().unwrap().pubkey, 0);
+		let route_params =
+			RouteParameters::from_payment_params_and_value(payment_params, path.final_value_msat());
+		let route = Route { paths: vec![path], route_params };
 
 		let onion_keys =
 			super::construct_onion_keys(&secp_ctx, &route.paths[0], &get_test_session_key());
@@ -4039,7 +4092,7 @@ mod tests {
 			max_total_routing_fee_msat: Some(u64::MAX),
 		};
 		route_params.payment_params.max_total_cltv_expiry_delta = u32::MAX;
-		let recipient_onion = RecipientOnionFields::spontaneous_empty();
+		let recipient_onion = RecipientOnionFields::spontaneous_empty(u64::MAX);
 		set_max_path_length(&mut route_params, &recipient_onion, None, None, 42).unwrap();
 	}
 
@@ -4080,5 +4133,34 @@ mod tests {
 		msg.write(&mut buffer).unwrap();
 
 		assert_eq!(buffer.len(), 65535);
+	}
+
+	#[test]
+	fn create_payment_onion_fails_for_empty_route() {
+		let secp_ctx = Secp256k1::new();
+		let session_priv = get_test_session_key();
+		let recipient_onion = RecipientOnionFields::spontaneous_empty(1000);
+		let payment_hash = PaymentHash([0; 32]);
+		let empty_path = Path { hops: vec![], blinded_tail: None };
+
+		let err = super::create_payment_onion(
+			&secp_ctx,
+			&empty_path,
+			&session_priv,
+			&recipient_onion,
+			100,
+			&payment_hash,
+			&None,
+			None,
+			[0; 32],
+		)
+		.unwrap_err();
+
+		match err {
+			APIError::InvalidRoute { err } => {
+				assert_eq!(err, "Route size too large (or empty) considering onion data");
+			},
+			_ => panic!("Expected InvalidRoute error, got {:?}", err),
+		}
 	}
 }

@@ -21,6 +21,9 @@ macro_rules! _encode_tlv {
 	($stream: expr, $type: expr, $field: expr, (default_value, $default: expr) $(, $self: ident)?) => {
 		$crate::_encode_tlv!($stream, $type, $field, required)
 	};
+	($stream: expr, $type: expr, $field: expr, (default_value_vec, $default: expr) $(, $self: ident)?) => {
+		$crate::_encode_tlv!($stream, $type, $field, required_vec)
+	};
 	($stream: expr, $type: expr, $field: expr, (static_value, $value: expr) $(, $self: ident)?) => {
 		let _ = &$field; // Ensure we "use" the $field
 	};
@@ -77,8 +80,8 @@ macro_rules! _encode_tlv {
 	($stream: expr, $type: expr, $field: expr, upgradable_option $(, $self: ident)?) => {
 		$crate::_encode_tlv!($stream, $type, $field, option);
 	};
-	($stream: expr, $type: expr, $field: expr, (option, encoding: ($fieldty: ty, $encoding: ident) $(, $self: ident)?)) => {
-		$crate::_encode_tlv!($stream, $type, $field.map(|f| $encoding(f)), option);
+	($stream: expr, $type: expr, $field: expr, (option, encoding: ($fieldty: ty, $encoding: ident)) $(, $self: ident)?) => {
+		$crate::_encode_tlv!($stream, $type, $field.as_ref().map(|f| $encoding(f)), option);
 	};
 	($stream: expr, $type: expr, $field: expr, (option, encoding: $fieldty: ty) $(, $self: ident)?) => {
 		$crate::_encode_tlv!($stream, $type, $field, option);
@@ -200,6 +203,9 @@ macro_rules! _get_varint_length_prefixed_tlv_length {
 	($len: expr, $type: expr, $field: expr, (default_value, $default: expr) $(, $self: ident)?) => {
 		$crate::_get_varint_length_prefixed_tlv_length!($len, $type, $field, required)
 	};
+	($len: expr, $type: expr, $field: expr, (default_value_vec, $default: expr) $(, $self: ident)?) => {
+		$crate::_get_varint_length_prefixed_tlv_length!($len, $type, $field, required_vec)
+	};
 	($len: expr, $type: expr, $field: expr, (static_value, $value: expr) $(, $self: ident)?) => {};
 	($len: expr, $type: expr, $field: expr, required $(, $self: ident)?) => {
 		BigSize($type).write(&mut $len).expect("No in-memory data may fail to serialize");
@@ -247,8 +253,7 @@ macro_rules! _get_varint_length_prefixed_tlv_length {
 		$crate::_get_varint_length_prefixed_tlv_length!($len, $type, $field, option);
 	};
 	($len: expr, $type: expr, $field: expr, (option, encoding: ($fieldty: ty, $encoding: ident)) $(, $self: ident)?) => {
-		let field = $field.map(|f| $encoding(f));
-		$crate::_get_varint_length_prefixed_tlv_length!($len, $type, field, option);
+		$crate::_get_varint_length_prefixed_tlv_length!($len, $type, $field.as_ref().map(|f| $encoding(f)), option);
 	};
 	($len: expr, $type: expr, $field: expr, upgradable_required $(, $self: ident)?) => {
 		$crate::_get_varint_length_prefixed_tlv_length!($len, $type, $field, required);
@@ -300,6 +305,15 @@ macro_rules! _check_decoded_tlv_order {
 		if invalid_order {
 			$field = $default.into();
 		}
+	}};
+	($last_seen_type: expr, $typ: expr, $type: expr, $field: ident, (default_value_vec, $default: expr)) => {{
+		$crate::_check_decoded_tlv_order!(
+			$last_seen_type,
+			$typ,
+			$type,
+			$field,
+			(default_value, $default)
+		);
 	}};
 	($last_seen_type: expr, $typ: expr, $type: expr, $field: ident, (static_value, $value: expr)) => {};
 	($last_seen_type: expr, $typ: expr, $type: expr, $field: ident, required) => {{
@@ -372,6 +386,9 @@ macro_rules! _check_missing_tlv {
 			$field = $default.into();
 		}
 	}};
+	($last_seen_type: expr, $type: expr, $field: ident, (default_value_vec, $default: expr)) => {{
+		$crate::_check_missing_tlv!($last_seen_type, $type, $field, (default_value, $default));
+	}};
 	($last_seen_type: expr, $type: expr, $field: expr, (static_value, $value: expr)) => {
 		$field = $value;
 	};
@@ -439,6 +456,10 @@ macro_rules! _check_missing_tlv {
 macro_rules! _decode_tlv {
 	($outer_reader: expr, $reader: expr, $field: ident, (default_value, $default: expr)) => {{
 		$crate::_decode_tlv!($outer_reader, $reader, $field, required)
+	}};
+	($outer_reader: expr, $reader: expr, $field: ident, (default_value_vec, $default: expr)) => {{
+		let f: $crate::util::ser::WithoutLength<Vec<_>> = $crate::util::ser::LengthReadable::read_from_fixed_length_buffer(&mut $reader)?;
+		$field = $crate::util::ser::RequiredWrapper(Some(f.0));
 	}};
 	($outer_reader: expr, $reader: expr, $field: ident, (static_value, $value: expr)) => {{
 	}};
@@ -818,6 +839,58 @@ macro_rules! write_tlv_fields {
 	}
 }
 
+#[doc(hidden)]
+#[macro_export]
+macro_rules! _tlv_fields_serialized_length {
+	({$(($type: expr, $field: expr, $fieldty: tt $(, $self: ident)?)),* $(,)*}) => { {
+		use $crate::util::ser::BigSize;
+		let len = {
+			#[allow(unused_mut)]
+			let mut len = $crate::util::ser::LengthCalculatingWriter(0);
+			$(
+				$crate::_get_varint_length_prefixed_tlv_length!(len, $type, &$field, $fieldty $(, $self)?);
+			)*
+			len.0
+		};
+		let mut len_calc = $crate::util::ser::LengthCalculatingWriter(0);
+		BigSize(len as u64).write(&mut len_calc).expect("No in-memory data may fail to serialize");
+		len + len_calc.0
+	} }
+}
+
+/// Implements [`Writeable`] for a type serialized as a length-prefixed TLV stream.
+///
+/// This is useful for types that share the TLV-writing format used by
+/// [`impl_ser_tlv_based`] but need a custom read implementation. The field list uses the
+/// same entries accepted by [`write_tlv_fields`], and the macro derives both `write` and
+/// `serialized_length` from that list so the two paths stay aligned.
+///
+/// The `$self` argument names the generated `self` binding, allowing field expressions to refer
+/// to it explicitly.
+///
+/// [`Writeable`]: crate::util::ser::Writeable
+/// [`impl_ser_tlv_based`]: crate::impl_ser_tlv_based
+/// [`write_tlv_fields`]: crate::write_tlv_fields
+macro_rules! impl_writeable_tlv_based {
+	($st: ty, $self: ident, {$(($type: expr, $field: expr, $fieldty: tt)),* $(,)*}) => {
+		impl $crate::util::ser::Writeable for $st {
+			fn write<W: $crate::util::ser::Writer>(&$self, writer: &mut W) -> Result<(), $crate::io::Error> {
+				write_tlv_fields!(writer, {
+					$(($type, $field, $fieldty)),*
+				});
+				Ok(())
+			}
+
+			#[inline]
+			fn serialized_length(&$self) -> usize {
+				$crate::_tlv_fields_serialized_length!({
+					$(($type, $field, $fieldty)),*
+				})
+			}
+		}
+	}
+}
+
 /// Reads a prefix added by [`write_ver_prefix`], above. Takes the current version of the
 /// serialization logic for this object. This is compared against the
 /// `$min_version_that_can_read_this` added by [`write_ver_prefix`].
@@ -853,6 +926,9 @@ macro_rules! read_tlv_fields {
 macro_rules! _init_tlv_based_struct_field {
 	($field: ident, (default_value, $default: expr)) => {
 		$field.0.unwrap()
+	};
+	($field: ident, (default_value_vec, $default: expr)) => {
+		$crate::_init_tlv_based_struct_field!($field, (default_value, $default))
 	};
 	($field: ident, (static_value, $value: expr)) => {
 		$field
@@ -904,6 +980,9 @@ macro_rules! _init_tlv_based_struct_field {
 macro_rules! _init_tlv_field_var {
 	($field: ident, (default_value, $default: expr)) => {
 		let mut $field = $crate::util::ser::RequiredWrapper(None);
+	};
+	($field: ident, (default_value_vec, $default: expr)) => {
+		$crate::_init_tlv_field_var!($field, (default_value, $default));
 	};
 	($field: ident, (static_value, $value: expr)) => {
 		let $field;
@@ -1007,6 +1086,9 @@ macro_rules! _decode_and_build {
 ///
 /// If `$fieldty` is `required`, then `$field` is a required field that is not an [`Option`] nor a [`Vec`].
 /// If `$fieldty` is `(default_value, $default)`, then `$field` will be set to `$default` if not present.
+/// If `$fieldty` is `(default_value_vec, $default)`, then `$field` is a [`Vec`] which will be set to `$default`
+///    if not present. Elements are serialized individually without a count prefix (like `required_vec`).
+///    The TLV is always written, even if the vec is empty (matching `default_value` behavior).
 /// If `$fieldty` is `(static_value, $static)`, then `$field` will be set to `$static`.
 /// If `$fieldty` is `option`, then `$field` is optional field.
 /// If `$fieldty` is `upgradable_option`, then `$field` is optional and read via [`MaybeReadable`].
@@ -1019,7 +1101,7 @@ macro_rules! _decode_and_build {
 ///    `Some`. When reading, an optional field of type `$ty` is read, and after all TLV fields are
 ///    read, the `$read` closure is called with the `Option<&$ty>` value. The `$read` closure should
 ///    return a `Result<(), DecodeError>`. Legacy field values can be used in later
-///    `default_value` or `static_value` fields by referring to the value by name.
+///    `default_value`, `default_value_vec`, or `static_value` fields by referring to the value by name.
 /// If `$fieldty` is `(custom, $ty, $read, $write)` then, when writing, the same behavior as
 ///    `legacy`, above is used. When reading, if a TLV is present, it is read as `$ty` and the
 ///    `$read` method is called with `Some(decoded_$ty_object)`. If no TLV is present, the field
@@ -1029,7 +1111,7 @@ macro_rules! _decode_and_build {
 ///
 /// For example,
 /// ```
-/// # use lightning::impl_writeable_tlv_based;
+/// # use lightning::impl_ser_tlv_based;
 /// struct LightningMessage {
 /// 	tlv_integer: u32,
 /// 	tlv_default_integer: u32,
@@ -1038,7 +1120,7 @@ macro_rules! _decode_and_build {
 ///		tlv_upgraded_integer: u32,
 /// }
 ///
-/// impl_writeable_tlv_based!(LightningMessage, {
+/// impl_ser_tlv_based!(LightningMessage, {
 /// 	(0, tlv_integer, required),
 /// 	(1, tlv_default_integer, (default_value, 7)),
 /// 	(2, tlv_optional_integer, option),
@@ -1053,7 +1135,7 @@ macro_rules! _decode_and_build {
 /// [`Writeable`]: crate::util::ser::Writeable
 /// [`Vec`]: crate::prelude::Vec
 #[macro_export]
-macro_rules! impl_writeable_tlv_based {
+macro_rules! impl_ser_tlv_based {
 	($st: ident, {$(($type: expr, $field: ident, $fieldty: tt)),* $(,)*}) => {
 		impl $crate::util::ser::Writeable for $st {
 			fn write<W: $crate::util::ser::Writer>(&self, writer: &mut W) -> Result<(), $crate::io::Error> {
@@ -1065,18 +1147,9 @@ macro_rules! impl_writeable_tlv_based {
 
 			#[inline]
 			fn serialized_length(&self) -> usize {
-				use $crate::util::ser::BigSize;
-				let len = {
-					#[allow(unused_mut)]
-					let mut len = $crate::util::ser::LengthCalculatingWriter(0);
-					$(
-						$crate::_get_varint_length_prefixed_tlv_length!(len, $type, &self.$field, $fieldty, self);
-					)*
-					len.0
-				};
-				let mut len_calc = $crate::util::ser::LengthCalculatingWriter(0);
-				BigSize(len as u64).write(&mut len_calc).expect("No in-memory data may fail to serialize");
-				len + len_calc.0
+				$crate::_tlv_fields_serialized_length!({
+					$(($type, self.$field, $fieldty, self)),*
+				})
 			}
 		}
 
@@ -1176,9 +1249,9 @@ macro_rules! _impl_writeable_tlv_based_enum_common {
 	($st: ident, $(($variant_id: expr, $variant_name: ident) =>
 		{$(($type: expr, $field: ident, $fieldty: tt)),* $(,)*}
 	),* $(,)?;
-	// $tuple_variant_* are only passed from `impl_writeable_tlv_based_enum_*_legacy`
+	// $tuple_variant_* are only passed from legacy enum macros.
 	$(($tuple_variant_id: expr, $tuple_variant_name: ident)),* $(,)?;
-	// $length_prefixed_* are only passed from `impl_writeable_tlv_based_enum_*` non-`legacy`
+	// $length_prefixed_* are only passed from non-legacy enum macros.
 	$(($length_prefixed_tuple_variant_id: expr, $length_prefixed_tuple_variant_name: ident)),* $(,)?) => {
 		impl $crate::util::ser::Writeable for $st {
 			fn write<W: $crate::util::ser::Writer>(&self, writer: &mut W) -> Result<(), $crate::io::Error> {
@@ -1226,8 +1299,8 @@ macro_rules! _impl_writeable_tlv_based_enum_common {
 ///   TupleVariantA(),
 ///   TupleVariantB(Vec<u8>),
 /// }
-/// # use lightning::impl_writeable_tlv_based_enum;
-/// impl_writeable_tlv_based_enum!(EnumName,
+/// # use lightning::impl_ser_tlv_based_enum;
+/// impl_ser_tlv_based_enum!(EnumName,
 ///   (0, StructVariantA) => {(0, required_variant_field, required), (1, optional_variant_field, option)},
 ///   (1, StructVariantB) => {(0, variant_field_a, required), (1, variant_field_b, required), (2, variant_vec_field, optional_vec)},
 ///   (2, TupleVariantA) => {}, // Note that empty tuple variants have to use the struct syntax due to rust limitations
@@ -1246,7 +1319,7 @@ macro_rules! _impl_writeable_tlv_based_enum_common {
 /// [`Writeable`]: crate::util::ser::Writeable
 /// [`DecodeError::UnknownRequiredFeature`]: crate::ln::msgs::DecodeError::UnknownRequiredFeature
 #[macro_export]
-macro_rules! impl_writeable_tlv_based_enum {
+macro_rules! impl_ser_tlv_based_enum {
 	($st: ident,
 		$(($variant_id: expr, $variant_name: ident) =>
 			{$(($type: expr, $field: ident, $fieldty: tt)),* $(,)*}
@@ -1291,9 +1364,9 @@ macro_rules! impl_writeable_tlv_based_enum {
 	}
 }
 
-/// See [`impl_writeable_tlv_based_enum`] and use that unless backwards-compatibility with tuple
+/// See [`impl_ser_tlv_based_enum`] and use that unless backwards-compatibility with tuple
 /// variants is required.
-macro_rules! impl_writeable_tlv_based_enum_legacy {
+macro_rules! impl_ser_tlv_based_enum_legacy {
 	($st: ident, $(($variant_id: expr, $variant_name: ident) =>
 		{$(($type: expr, $field: ident, $fieldty: tt)),* $(,)*}
 	),* $(,)*;
@@ -1329,7 +1402,7 @@ macro_rules! impl_writeable_tlv_based_enum_legacy {
 /// Implement [`MaybeReadable`] and [`Writeable`] for an enum, with struct variants stored as TLVs and
 /// tuple variants stored directly.
 ///
-/// This is largely identical to [`impl_writeable_tlv_based_enum`], except that odd variants will
+/// This is largely identical to [`impl_ser_tlv_based_enum`], except that odd variants will
 /// return `Ok(None)` instead of `Err(`[`DecodeError::UnknownRequiredFeature`]`)`. It should generally be preferred
 /// when [`MaybeReadable`] is practical instead of just [`Readable`] as it provides an upgrade path for
 /// new variants to be added which are simply ignored by existing clients.
@@ -1590,7 +1663,7 @@ mod tests {
 		other_field: u32,
 	}
 
-	impl_writeable_tlv_based!(OuterStructOptionalEnumV1, {
+	impl_ser_tlv_based!(OuterStructOptionalEnumV1, {
 		(0, inner_enum, upgradable_option),
 		(2, other_field, required),
 	});
@@ -1615,7 +1688,7 @@ mod tests {
 		other_field: u32,
 	}
 
-	impl_writeable_tlv_based!(OuterStructOptionalEnumV2, {
+	impl_ser_tlv_based!(OuterStructOptionalEnumV2, {
 		(0, inner_enum, upgradable_option),
 		(2, other_field, required),
 	});
@@ -1666,7 +1739,7 @@ mod tests {
 		other_field: u32,
 	}
 
-	impl_writeable_tlv_based!(OuterOuterStruct, {
+	impl_ser_tlv_based!(OuterOuterStruct, {
 		(0, outer_struct, upgradable_option),
 		(2, other_field, required),
 	});
@@ -1934,7 +2007,7 @@ mod tests {
 		// old_field: u8,
 		new_field: (u8, u8),
 	}
-	impl_writeable_tlv_based!(ExpandedField, {
+	impl_ser_tlv_based!(ExpandedField, {
 		(0, old_field, (legacy, u8, |_| Ok(()), |us: &ExpandedField| Some(us.new_field.0))),
 		(1, new_field, (default_value, (old_field.ok_or(DecodeError::InvalidValue)?, 0))),
 	});
@@ -1956,6 +2029,59 @@ mod tests {
 		assert_eq!(read, ExpandedField { new_field: (42, 0) });
 	}
 
+	#[derive(Debug, PartialEq, Eq)]
+	struct DefaultValueVecStruct {
+		items: Vec<u32>,
+	}
+	impl_ser_tlv_based!(DefaultValueVecStruct, {
+		(1, items, (default_value_vec, vec![4, 5, 6])),
+	});
+
+	#[test]
+	fn test_default_value_vec() {
+		// Non-empty vec round-trips correctly.
+		let instance = DefaultValueVecStruct { items: vec![1, 2, 3] };
+		let encoded = instance.encode();
+		let decoded: DefaultValueVecStruct = Readable::read(&mut &encoded[..]).unwrap();
+		assert_eq!(decoded, instance);
+
+		// Empty TLV stream falls back to the default.
+		let empty_encoded = <Vec<u8>>::from_hex("00").unwrap(); // zero-length TLV stream
+		let decoded: DefaultValueVecStruct = Readable::read(&mut &empty_encoded[..]).unwrap();
+		assert_eq!(decoded, DefaultValueVecStruct { items: vec![4, 5, 6] });
+
+		// Empty vec round-trips to empty vec (TLV is always written).
+		let empty_vec = DefaultValueVecStruct { items: vec![] };
+		let encoded = empty_vec.encode();
+		let decoded: DefaultValueVecStruct = Readable::read(&mut &encoded[..]).unwrap();
+		assert_eq!(decoded, DefaultValueVecStruct { items: vec![] });
+	}
+
+	#[derive(Debug, PartialEq, Eq)]
+	struct LegacyToVecStruct {
+		new_items: Vec<u32>,
+	}
+	impl_ser_tlv_based!(LegacyToVecStruct, {
+		(0, old_item, (legacy, u32, |_| Ok(()),
+			|us: &LegacyToVecStruct| us.new_items.first().copied())),
+		(1, new_items, (default_value_vec,
+			old_item.map(|v| vec![v]).unwrap_or_default())),
+	});
+
+	#[test]
+	fn test_default_value_vec_with_legacy_fallback() {
+		// New format: round-trips via the new TLV.
+		let instance = LegacyToVecStruct { new_items: vec![10, 20, 30] };
+		let encoded = instance.encode();
+		let decoded: LegacyToVecStruct = Readable::read(&mut &encoded[..]).unwrap();
+		assert_eq!(decoded, instance);
+
+		// Old format: only the legacy type-0 field is present, falls back via default expression.
+		let old_encoded = <Vec<u8>>::from_hex("0600040000002a").unwrap(); // TLV len 6, type 0, len 4, value 42u32
+		let decoded: LegacyToVecStruct = Readable::read(&mut &old_encoded[..]).unwrap();
+		assert_eq!(decoded, LegacyToVecStruct { new_items: vec![42] });
+	}
+
 	#[test]
 	fn required_vec_with_encoding() {
 		// Ensure that serializing a required vec with a specified encoding will survive a ser round
@@ -1964,7 +2090,7 @@ mod tests {
 		struct MyCustomStruct {
 			tlv_field: Vec<u8>,
 		}
-		impl_writeable_tlv_based!(MyCustomStruct, {
+		impl_ser_tlv_based!(MyCustomStruct, {
 			(0, tlv_field, (required_vec, encoding: (Vec<u8>, WithoutLength))),
 		});
 

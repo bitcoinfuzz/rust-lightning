@@ -16,6 +16,7 @@ use crate::ln::msgs::{
 };
 use crate::ln::outbound_payment::RecipientOnionFields;
 use crate::sign::ecdsa::EcdsaChannelSigner;
+use crate::sign::ChannelSigner;
 use crate::types::features::ChannelTypeFeatures;
 use crate::util::config::UserConfig;
 use crate::util::errors::APIError;
@@ -80,7 +81,7 @@ pub fn test_async_inbound_update_fee() {
 	// ...but before it's delivered, nodes[1] starts to send a payment back to nodes[0]...
 	let (route, our_payment_hash, _, our_payment_secret) =
 		get_route_and_payment_hash!(nodes[1], nodes[0], 40000);
-	let onion = RecipientOnionFields::secret_only(our_payment_secret);
+	let onion = RecipientOnionFields::secret_only(our_payment_secret, 40000);
 	let id = PaymentId(our_payment_hash.0);
 	nodes[1].node.send_payment_with_route(route, our_payment_hash, onion, id).unwrap();
 	check_added_monitors(&nodes[1], 1);
@@ -181,7 +182,7 @@ pub fn test_update_fee_unordered_raa() {
 	// ...but before it's delivered, nodes[1] starts to send a payment back to nodes[0]...
 	let (route, our_payment_hash, _, our_payment_secret) =
 		get_route_and_payment_hash!(nodes[1], nodes[0], 40000);
-	let onion = RecipientOnionFields::secret_only(our_payment_secret);
+	let onion = RecipientOnionFields::secret_only(our_payment_secret, 40000);
 	let id = PaymentId(our_payment_hash.0);
 	nodes[1].node.send_payment_with_route(route, our_payment_hash, onion, id).unwrap();
 	check_added_monitors(&nodes[1], 1);
@@ -408,7 +409,8 @@ pub fn do_test_update_fee_that_funder_cannot_afford(channel_type_features: Chann
 	);
 	let channel_id = chan.2;
 	let secp_ctx = Secp256k1::new();
-	let bs_channel_reserve_sats = get_holder_selected_channel_reserve_satoshis(channel_value, &cfg);
+	let bs_channel_reserve_sats =
+		get_holder_selected_channel_reserve_satoshis(channel_value, 0, &cfg, false).unwrap();
 	let (anchor_outputs_value_sats, outputs_num_no_htlcs) =
 		if channel_type_features.supports_anchors_zero_fee_htlc_tx() {
 			(ANCHOR_OUTPUT_VALUE_SATOSHI * 2, 4)
@@ -471,7 +473,7 @@ pub fn do_test_update_fee_that_funder_cannot_afford(channel_type_features: Chann
 		let channel = get_channel_ref!(nodes[1], nodes[0], per_peer_lock, peer_state_lock, chan.2);
 		let chan_signer = channel.as_funded().unwrap().get_signer();
 		let point_number = INITIAL_COMMITMENT_NUMBER - 1;
-		chan_signer.as_ref().get_per_commitment_point(point_number, &secp_ctx).unwrap()
+		chan_signer.get_per_commitment_point(point_number, &secp_ctx).unwrap()
 	};
 
 	let res = {
@@ -497,8 +499,6 @@ pub fn do_test_update_fee_that_funder_cannot_afford(channel_type_features: Chann
 		);
 		let params = &local_chan.funding().channel_transaction_parameters;
 		local_chan_signer
-			.as_ecdsa()
-			.unwrap()
 			.sign_counterparty_commitment(params, &commitment_tx, Vec::new(), Vec::new(), &secp_ctx)
 			.unwrap()
 	};
@@ -508,8 +508,6 @@ pub fn do_test_update_fee_that_funder_cannot_afford(channel_type_features: Chann
 		signature: res.0,
 		htlc_signatures: res.1,
 		funding_txid: None,
-		#[cfg(taproot)]
-		partial_signature_with_nonce: None,
 	};
 
 	let update_fee = msgs::UpdateFee { channel_id: chan.2, feerate_per_kw: non_buffer_feerate + 4 };
@@ -523,7 +521,7 @@ pub fn do_test_update_fee_that_funder_cannot_afford(channel_type_features: Chann
 	let err = "Funding remote cannot afford proposed new fee";
 	nodes[1].logger.assert_log_contains("lightning::ln::channelmanager", err, 3);
 	check_added_monitors(&nodes[1], 1);
-	check_closed_broadcast!(nodes[1], true);
+	check_closed_broadcast(&nodes[1], 1, true);
 	let reason = ClosureReason::ProcessingError { err: err.to_string() };
 	check_closed_event(&nodes[1], 1, reason, &[node_a_id], channel_value);
 }
@@ -572,7 +570,7 @@ pub fn test_update_fee_that_saturates_subs() {
 
 		let channel = get_channel_ref!(nodes[1], nodes[0], per_peer_lock, peer_state_lock, chan_id);
 		let chan_signer = channel.as_funded().unwrap().get_signer();
-		chan_signer.as_ref().get_per_commitment_point(INITIAL_COMMITMENT_NUMBER, &secp_ctx).unwrap()
+		chan_signer.get_per_commitment_point(INITIAL_COMMITMENT_NUMBER, &secp_ctx).unwrap()
 	};
 
 	let res = {
@@ -597,8 +595,6 @@ pub fn test_update_fee_that_saturates_subs() {
 		);
 		let params = &local_chan.funding().channel_transaction_parameters;
 		local_chan_signer
-			.as_ecdsa()
-			.unwrap()
 			.sign_counterparty_commitment(params, &commitment_tx, Vec::new(), Vec::new(), &secp_ctx)
 			.unwrap()
 	};
@@ -608,8 +604,6 @@ pub fn test_update_fee_that_saturates_subs() {
 		signature: res.0,
 		htlc_signatures: res.1,
 		funding_txid: None,
-		#[cfg(taproot)]
-		partial_signature_with_nonce: None,
 	};
 
 	let update_fee = msgs::UpdateFee { channel_id: chan_id, feerate_per_kw: FEERATE };
@@ -620,7 +614,7 @@ pub fn test_update_fee_that_saturates_subs() {
 	let err = "Funding remote cannot afford proposed new fee";
 	nodes[1].logger.assert_log_contains("lightning::ln::channelmanager", err, 3);
 	check_added_monitors(&nodes[1], 1);
-	check_closed_broadcast!(nodes[1], true);
+	check_closed_broadcast(&nodes[1], 1, true);
 	let reason = ClosureReason::ProcessingError { err: err.to_string() };
 	check_closed_event(&nodes[1], 1, reason, &[node_a_id], 10_000);
 }
@@ -665,7 +659,7 @@ pub fn test_update_fee_with_fundee_update_add_htlc() {
 		get_route_and_payment_hash!(nodes[1], nodes[0], 800000);
 
 	// nothing happens since node[1] is in AwaitingRemoteRevoke
-	let onion = RecipientOnionFields::secret_only(our_payment_secret);
+	let onion = RecipientOnionFields::secret_only(our_payment_secret, 800000);
 	let id = PaymentId(our_payment_hash.0);
 	nodes[1].node.send_payment_with_route(route, our_payment_hash, onion, id).unwrap();
 	check_added_monitors(&nodes[1], 0);
@@ -882,12 +876,19 @@ pub fn test_chan_init_feerate_unaffordability() {
 		MIN_AFFORDABLE_HTLC_COUNT as u64,
 		&channel_type_features,
 	);
-	assert_eq!(nodes[0].node.create_channel(node_b_id, 100_000, push_amt + 1, 42, None, None).unwrap_err(),
-		APIError::APIMisuseError { err: "Funding amount (356) can't even pay fee for initial commitment transaction fee of 357.".to_string() });
+	assert_eq!(
+		nodes[0].node.create_channel(node_b_id, 100_000, push_amt + 1, 42, None, None).unwrap_err(),
+		APIError::APIMisuseError {
+			err: "Funding amount (356) can't even pay fee for initial commitment transaction."
+				.to_string()
+		}
+	);
 
 	// During open, we don't have a "counterparty channel reserve" to check against, so that
 	// requirement only comes into play on the open_channel handling side.
-	push_amt -= get_holder_selected_channel_reserve_satoshis(100_000, &default_config) * 1000;
+	push_amt -= get_holder_selected_channel_reserve_satoshis(100_000, 0, &default_config, false)
+		.unwrap()
+		* 1000;
 	nodes[0].node.create_channel(node_b_id, 100_000, push_amt, 42, None, None).unwrap();
 	let mut open_channel_msg =
 		get_event_msg!(nodes[0], MessageSendEvent::SendOpenChannel, node_b_id);
@@ -1002,7 +1003,7 @@ pub fn accept_busted_but_better_fee() {
 				required_feerate_sat_per_kw: 5000,
 			};
 			check_closed_event(&nodes[1], 1, reason, &[node_a_id], 100000);
-			check_closed_broadcast!(nodes[1], true);
+			check_closed_broadcast(&nodes[1], 1, true);
 			check_added_monitors(&nodes[1], 1);
 		},
 		_ => panic!("Unexpected event"),
@@ -1031,7 +1032,8 @@ pub fn do_cannot_afford_on_holding_cell_release(
 	let chanmon_cfgs = create_chanmon_cfgs(2);
 
 	let mut cfg = test_legacy_channel_config();
-	cfg.channel_handshake_config.max_inbound_htlc_value_in_flight_percent_of_channel = 100;
+	cfg.channel_handshake_config.announced_channel_max_inbound_htlc_value_in_flight_percentage =
+		100;
 	if channel_type_features.supports_anchors_zero_fee_htlc_tx() {
 		cfg.channel_handshake_config.negotiate_anchors_zero_fee_htlc_tx = true;
 	}
@@ -1089,15 +1091,19 @@ pub fn do_cannot_afford_on_holding_cell_release(
 		*feerate_lock = target_feerate;
 	}
 
-	// Put the update fee into the holding cell of node 0
-
-	nodes[0].node.maybe_update_chan_fees();
+	// Put the update fee into the holding cell of node 0. We use quiescence as an easy way to force
+	// the update into the holding cell.
+	nodes[0].node.maybe_propose_quiescence(&node_b_id, &chan_id).unwrap();
+	let stfu = get_event_msg!(nodes[0], MessageSendEvent::SendStfu, node_b_id);
+	nodes[0].node.timer_tick_occurred();
+	assert!(nodes[0].node.get_and_clear_pending_msg_events().is_empty());
+	check_added_monitors(&nodes[0], 0);
 
 	// While the update_fee is in the holding cell, add an inbound HTLC
 
 	let (route, payment_hash, _, payment_secret) =
 		get_route_and_payment_hash!(nodes[1], nodes[0], 5000 * 1000);
-	let onion = RecipientOnionFields::secret_only(payment_secret);
+	let onion = RecipientOnionFields::secret_only(payment_secret, 5000 * 1000);
 	let id = PaymentId(payment_hash.0);
 	nodes[1].node.send_payment_with_route(route, payment_hash, onion, id).unwrap();
 	check_added_monitors(&nodes[1], 1);
@@ -1132,11 +1138,17 @@ pub fn do_cannot_afford_on_holding_cell_release(
 		panic!();
 	}
 
-	// Release the update_fee from its holding cell
+	// Release the update_fee from its holding cell by completing the quiescence handshake.
+	nodes[1].node.handle_stfu(node_a_id, &stfu);
+	let stfu = get_event_msg!(nodes[1], MessageSendEvent::SendStfu, node_a_id);
+	nodes[0].node.handle_stfu(node_b_id, &stfu);
+	let _ = nodes[0].node.exit_quiescence(&node_b_id, &chan_id);
+	let _ = nodes[1].node.exit_quiescence(&node_a_id, &chan_id);
 	let mut events = nodes[0].node.get_and_clear_pending_msg_events();
 	if can_afford {
 		// We could afford the update_fee, sanity check everything
 		assert_eq!(events.len(), 1);
+		check_added_monitors(&nodes[0], 1);
 		if let MessageSendEvent::UpdateHTLCs { node_id, channel_id, updates } =
 			events.pop().unwrap()
 		{
@@ -1215,7 +1227,9 @@ pub fn do_can_afford_given_trimmed_htlcs(inequality_regions: core::cmp::Ordering
 	let chanmon_cfgs = create_chanmon_cfgs(2);
 
 	let mut legacy_cfg = test_legacy_channel_config();
-	legacy_cfg.channel_handshake_config.max_inbound_htlc_value_in_flight_percent_of_channel = 100;
+	legacy_cfg
+		.channel_handshake_config
+		.announced_channel_max_inbound_htlc_value_in_flight_percentage = 100;
 
 	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
 	let node_chanmgrs =

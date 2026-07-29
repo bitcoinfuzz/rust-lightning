@@ -4,7 +4,7 @@ use crate::{BlockData, BlockHeaderData, BlockSource, BlockSourceError, BlockSour
 
 use bitcoin::hash_types::BlockHash;
 use bitcoin::network::Network;
-use lightning::chain::BestBlock;
+use lightning::chain::BlockLocator;
 
 use std::future::Future;
 use std::ops::Deref;
@@ -31,6 +31,11 @@ pub trait Poll {
 	fn fetch_block<'a>(
 		&'a self, header: &'a ValidatedBlockHeader,
 	) -> impl Future<Output = BlockSourceResult<ValidatedBlock>> + Send + 'a;
+
+	/// Returns the header for a given hash and optional height hint.
+	fn get_header<'a>(
+		&'a self, block_hash: &'a BlockHash, height_hint: Option<u32>,
+	) -> impl Future<Output = BlockSourceResult<ValidatedBlockHeader>> + Send + 'a;
 }
 
 /// A chain tip relative to another chain tip in terms of block hash and chainwork.
@@ -155,7 +160,7 @@ impl ValidatedBlockHeader {
 		Ok(())
 	}
 
-	/// Returns the [`BestBlock`] corresponding to this validated block header, which can be passed
+	/// Returns the [`BlockLocator`] corresponding to this validated block header, which can be passed
 	/// into [`ChannelManager::new`] as part of its [`ChainParameters`]. Useful for ensuring that
 	/// the [`SpvClient`] and [`ChannelManager`] are initialized to the same block during a fresh
 	/// start.
@@ -164,8 +169,8 @@ impl ValidatedBlockHeader {
 	/// [`ChainParameters`]: lightning::ln::channelmanager::ChainParameters
 	/// [`ChannelManager`]: lightning::ln::channelmanager::ChannelManager
 	/// [`ChannelManager::new`]: lightning::ln::channelmanager::ChannelManager::new
-	pub fn to_best_block(&self) -> BestBlock {
-		BestBlock::new(self.block_hash, self.inner.height)
+	pub fn to_block_locator(&self) -> BlockLocator {
+		BlockLocator::new(self.block_hash, self.inner.height)
 	}
 }
 
@@ -257,6 +262,14 @@ impl<B: Deref<Target = T> + Sized + Send + Sync, T: BlockSource + ?Sized> Poll
 		&'a self, header: &'a ValidatedBlockHeader,
 	) -> impl Future<Output = BlockSourceResult<ValidatedBlock>> + Send + 'a {
 		async move { self.block_source.get_block(&header.block_hash).await?.validate(header.block_hash) }
+	}
+
+	fn get_header<'a>(
+		&'a self, block_hash: &'a BlockHash, height_hint: Option<u32>,
+	) -> impl Future<Output = BlockSourceResult<ValidatedBlockHeader>> + Send + 'a {
+		Box::pin(async move {
+			self.block_source.get_header(block_hash, height_hint).await?.validate(*block_hash)
+		})
 	}
 }
 

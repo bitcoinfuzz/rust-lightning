@@ -11,7 +11,7 @@ use bitcoin::absolute::LockTime;
 use bitcoin::amount::{Amount, SignedAmount};
 use bitcoin::consensus::encode;
 use bitcoin::constants::ChainHash;
-use bitcoin::script::{Builder, Script, ScriptBuf, WScriptHash};
+use bitcoin::script::{Builder, Script, ScriptBuf};
 use bitcoin::sighash::EcdsaSighashType;
 use bitcoin::transaction::{Transaction, TxOut};
 use bitcoin::Witness;
@@ -28,39 +28,39 @@ use bitcoin::{secp256k1, sighash, FeeRate, Sequence, TxIn};
 
 use crate::blinded_path::message::BlindedMessagePath;
 use crate::chain::chaininterface::{
-	fee_for_weight, ConfirmationTarget, FeeEstimator, LowerBoundedFeeEstimator, TransactionType,
+	ChannelFunding, ConfirmationTarget, FeeEstimator, FundingCandidate, FundingPurpose,
+	LowerBoundedFeeEstimator, TransactionType,
 };
 use crate::chain::channelmonitor::{
 	ChannelMonitor, ChannelMonitorUpdate, ChannelMonitorUpdateStep, CommitmentHTLCData,
 	LATENCY_GRACE_PERIOD_BLOCKS,
 };
 use crate::chain::transaction::{OutPoint, TransactionData};
-use crate::chain::BestBlock;
-use crate::events::{ClosureReason, FundingInfo};
+use crate::chain::BlockLocator;
+use crate::events::{ClosureReason, FundingInfo, NegotiationFailureReason};
 use crate::ln::chan_utils;
 use crate::ln::chan_utils::{
 	get_commitment_transaction_number_obscure_factor, max_htlcs, second_stage_tx_fees_sat,
 	selected_commitment_sat_per_1000_weight, ChannelPublicKeys, ChannelTransactionParameters,
 	ClosingTransaction, CommitmentTransaction, CounterpartyChannelTransactionParameters,
 	CounterpartyCommitmentSecrets, HTLCOutputInCommitment, HolderCommitmentTransaction,
-	BASE_INPUT_WEIGHT, EMPTY_SCRIPT_SIG_WEIGHT, FUNDING_TRANSACTION_WITNESS_WEIGHT,
+	EMPTY_SCRIPT_SIG_WEIGHT, FUNDING_TRANSACTION_WITNESS_WEIGHT,
 };
 use crate::ln::channel_state::{
-	ChannelShutdownState, CounterpartyForwardingInfo, InboundHTLCDetails, InboundHTLCStateDetails,
-	OutboundHTLCDetails, OutboundHTLCStateDetails,
+	ChannelShutdownState, ConfirmedSpliceCandidate, CounterpartyForwardingInfo, InboundHTLCDetails,
+	InboundHTLCStateDetails, OutboundHTLCDetails, OutboundHTLCStateDetails, SpliceCandidateDetails,
+	SpliceCandidateStatus, SpliceDetails,
 };
 use crate::ln::channelmanager::{
-	self, ChannelReadyOrder, FundingConfirmedMessage, HTLCFailureMsg, HTLCPreviousHopData,
-	HTLCSource, OpenChannelMessage, PaymentClaimDetails, PendingHTLCInfo, PendingHTLCStatus,
-	RAACommitmentOrder, SentHTLCId, BREAKDOWN_TIMEOUT, MAX_LOCAL_BREAKDOWN_TIMEOUT,
-	MIN_CLTV_EXPIRY_DELTA,
+	self, BlindedFailure, ChannelReadyOrder, FundingConfirmedMessage, HTLCFailureMsg,
+	HTLCPreviousHopData, HTLCSource, OpenChannelMessage, PaymentClaimDetails, PendingHTLCInfo,
+	PendingHTLCStatus, RAACommitmentOrder, SentHTLCId, TrustedChannelFeatures, TxSignaturesOrder,
+	BREAKDOWN_TIMEOUT, MAX_LOCAL_BREAKDOWN_TIMEOUT, MIN_CLTV_EXPIRY_DELTA,
 };
-use crate::ln::funding::{FundingTxInput, SpliceContribution};
+use crate::ln::funding::{FeeRateAdjustmentError, FundingContribution, FundingTemplate};
 use crate::ln::interactivetxs::{
-	calculate_change_output_value, get_output_weight, AbortReason, HandleTxCompleteValue,
-	InteractiveTxConstructor, InteractiveTxConstructorArgs, InteractiveTxMessageSend,
-	InteractiveTxSigningSession, NegotiationError, SharedOwnedInput, SharedOwnedOutput,
-	TX_COMMON_FIELDS_WEIGHT,
+	AbortReason, HandleTxCompleteValue, InteractiveTxConstructor, InteractiveTxConstructorArgs,
+	InteractiveTxMessageSend, InteractiveTxSigningSession, SharedOwnedInput, SharedOwnedOutput,
 };
 use crate::ln::msgs;
 use crate::ln::msgs::{ClosingSigned, ClosingSignedFeeRange, DecodeError, OnionErrorPacket};
@@ -69,11 +69,12 @@ use crate::ln::onion_utils::{
 };
 use crate::ln::script::{self, ShutdownScript};
 use crate::ln::types::ChannelId;
-use crate::ln::LN_MAX_MSG_LEN;
 use crate::offers::static_invoice::StaticInvoice;
 use crate::routing::gossip::NodeId;
 use crate::sign::ecdsa::EcdsaChannelSigner;
-use crate::sign::tx_builder::{HTLCAmountDirection, NextCommitmentStats, SpecTxBuilder, TxBuilder};
+use crate::sign::tx_builder::{
+	ChannelConstraints, ChannelStats, HTLCAmountDirection, SpecTxBuilder, TxBuilder,
+};
 use crate::sign::{ChannelSigner, EntropySource, NodeSigner, Recipient, SignerProvider};
 use crate::types::features::{ChannelTypeFeatures, InitFeatures};
 use crate::types::payment::{PaymentHash, PaymentPreimage};
@@ -82,16 +83,16 @@ use crate::util::config::{
 	MaxDustHTLCExposure, UserConfig,
 };
 use crate::util::errors::APIError;
-use crate::util::logger::{Logger, Record, WithContext};
+use crate::util::logger::{Level as LoggerLevel, Logger, Record, WithContext};
 use crate::util::scid_utils::{block_from_scid, scid_from_parts};
-use crate::util::ser::{Readable, ReadableArgs, RequiredWrapper, Writeable, Writer};
+use crate::util::ser::{Iterable, Readable, ReadableArgs, RequiredWrapper, Writeable, Writer};
+use crate::util::wallet_utils::{ConfirmedUtxo, Input};
 use crate::{impl_readable_for_vec, impl_writeable_for_vec};
 
 use alloc::collections::{btree_map, BTreeMap};
 
 use crate::io;
 use crate::prelude::*;
-use crate::sign::type_resolver::ChannelSignerType;
 #[cfg(any(test, fuzzing, debug_assertions))]
 use crate::sync::Mutex;
 use core::time::Duration;
@@ -121,6 +122,17 @@ pub struct AvailableBalances {
 	pub next_outbound_htlc_limit_msat: u64,
 	/// The minimum value we can assign to the next outbound HTLC
 	pub next_outbound_htlc_minimum_msat: u64,
+	/// The current total dust exposure on this channel, in millisatoshis.
+	///
+	/// This is the maximum of the dust exposure on the holder and counterparty commitment
+	/// transactions, and includes both the value of all pending HTLCs that are below the dust
+	/// threshold as well as any excess commitment transaction fees that contribute to dust
+	/// exposure.
+	///
+	/// See [`ChannelConfig::max_dust_htlc_exposure`] for more information on the dust calculation and to configure a limit.
+	pub dust_exposure_msat: u64,
+	/// The maximum value of the next splice-out
+	pub next_splice_out_maximum_sat: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -161,7 +173,7 @@ enum InboundHTLCResolution {
 	Pending { update_add_htlc: msgs::UpdateAddHTLC },
 }
 
-impl_writeable_tlv_based_enum!(InboundHTLCResolution,
+impl_ser_tlv_based_enum!(InboundHTLCResolution,
 	(0, Resolved) => {
 		(0, pending_htlc_status, required),
 	},
@@ -308,6 +320,32 @@ impl InboundHTLCState {
 	}
 }
 
+/// Information about the outbound hop for a forwarded HTLC. Useful for generating an accurate
+/// [`Event::PaymentForwarded`] if we need to claim this HTLC post-restart.
+///
+/// [`Event::PaymentForwarded`]: crate::events::Event::PaymentForwarded
+#[derive(Debug, Copy, Clone)]
+pub(super) struct OutboundHop {
+	/// The amount forwarded outbound.
+	pub(super) amt_msat: u64,
+	/// The outbound channel this HTLC was forwarded over.
+	pub(super) channel_id: ChannelId,
+	/// The next-hop recipient of this HTLC.
+	pub(super) node_id: PublicKey,
+	/// The outbound channel's funding outpoint.
+	pub(super) funding_txo: OutPoint,
+	/// The outbound channel's user channel ID.
+	pub(super) user_channel_id: u128,
+}
+
+impl_ser_tlv_based!(OutboundHop, {
+	(0, amt_msat, required),
+	(2, channel_id, required),
+	(4, node_id, required),
+	(6, funding_txo, required),
+	(8, user_channel_id, required),
+});
+
 /// A field of `InboundHTLCState::Committed` containing the HTLC's `update_add_htlc` message. If
 /// the HTLC is a forward and gets irrevocably committed to the outbound edge, we convert to
 /// `InboundUpdateAdd::Forwarded`, thus pruning the onion and not persisting it on every
@@ -315,23 +353,22 @@ impl InboundHTLCState {
 ///
 /// Useful for reconstructing the pending HTLC set on startup.
 #[derive(Debug, Clone)]
-pub(super) enum InboundUpdateAdd {
+enum InboundUpdateAdd {
 	/// The inbound committed HTLC's update_add_htlc message.
 	WithOnion { update_add_htlc: msgs::UpdateAddHTLC },
 	/// This inbound HTLC is a forward that was irrevocably committed to the outbound edge, allowing
 	/// its onion to be pruned and no longer persisted.
+	///
+	/// Contains data that is useful if we need to fail or claim this HTLC backwards after a restart
+	/// and it's missing in the outbound edge.
 	Forwarded {
-		/// Useful if we need to fail or claim this HTLC backwards after restart, if it's missing in the
-		/// outbound edge.
-		hop_data: HTLCPreviousHopData,
-		/// Useful if we need to claim this HTLC backwards after a restart and it's missing in the
-		/// outbound edge, to generate an accurate [`Event::PaymentForwarded`].
-		///
-		/// [`Event::PaymentForwarded`]: crate::events::Event::PaymentForwarded
-		outbound_amt_msat: u64,
+		incoming_packet_shared_secret: [u8; 32],
+		phantom_shared_secret: Option<[u8; 32]>,
+		trampoline_shared_secret: Option<[u8; 32]>,
+		blinded_failure: Option<BlindedFailure>,
+		outbound_hop: OutboundHop,
 	},
-	/// This HTLC was received pre-LDK 0.3, before we started persisting the onion for inbound
-	/// committed HTLCs.
+	/// This HTLC was received before we started persisting the onion for inbound committed HTLCs.
 	Legacy,
 }
 
@@ -341,8 +378,11 @@ impl_writeable_tlv_based_enum_upgradable!(InboundUpdateAdd,
 	},
 	(2, Legacy) => {},
 	(4, Forwarded) => {
-		(0, hop_data, required),
-		(2, outbound_amt_msat, required),
+		(0, incoming_packet_shared_secret, required),
+		(2, outbound_hop, required),
+		(4, phantom_shared_secret, option),
+		(6, trampoline_shared_secret, option),
+		(8, blinded_failure, option),
 	},
 );
 
@@ -651,10 +691,9 @@ mod state_flags {
 	pub const LOCAL_SHUTDOWN_SENT: u32 = 1 << 11;
 	pub const SHUTDOWN_COMPLETE: u32 = 1 << 12;
 	pub const WAITING_FOR_BATCH: u32 = 1 << 13;
-	pub const AWAITING_QUIESCENCE: u32 = 1 << 14;
-	pub const LOCAL_STFU_SENT: u32 = 1 << 15;
-	pub const REMOTE_STFU_SENT: u32 = 1 << 16;
-	pub const QUIESCENT: u32 = 1 << 17;
+	pub const LOCAL_STFU_SENT: u32 = 1 << 14;
+	pub const REMOTE_STFU_SENT: u32 = 1 << 15;
+	pub const QUIESCENT: u32 = 1 << 16;
 }
 
 define_state_flags!(
@@ -721,13 +760,8 @@ define_state_flags!(
 			implicit ACK, so instead we have to hold them away temporarily to be sent later.",
 			AWAITING_REMOTE_REVOKE, state_flags::AWAITING_REMOTE_REVOKE,
 			is_awaiting_remote_revoke, set_awaiting_remote_revoke, clear_awaiting_remote_revoke),
-		("Indicates a local request has been made for the channel to become quiescent. Both nodes \
-			must send `stfu` for the channel to become quiescent. This flag will be cleared and we \
-			will no longer attempt quiescence if either node requests a shutdown.",
-			AWAITING_QUIESCENCE, state_flags::AWAITING_QUIESCENCE,
-			is_awaiting_quiescence, set_awaiting_quiescence, clear_awaiting_quiescence),
 		("Indicates we have sent a `stfu` message to the counterparty. This message can only be sent \
-			if either `AWAITING_QUIESCENCE` or `REMOTE_STFU_SENT` is set. Shutdown requests are \
+			if `REMOTE_STFU_SENT` is set, or a `QuiescentAction` is pending. Shutdown requests are \
 			rejected if this flag is set.",
 			LOCAL_STFU_SENT, state_flags::LOCAL_STFU_SENT,
 			is_local_stfu_sent, set_local_stfu_sent, clear_local_stfu_sent),
@@ -922,12 +956,6 @@ impl ChannelState {
 		clear_awaiting_remote_revoke,
 		ChannelReady
 	);
-	impl_state_flag!(
-		is_awaiting_quiescence,
-		set_awaiting_quiescence,
-		clear_awaiting_quiescence,
-		ChannelReady
-	);
 	impl_state_flag!(is_local_stfu_sent, set_local_stfu_sent, clear_local_stfu_sent, ChannelReady);
 	impl_state_flag!(
 		is_remote_stfu_sent,
@@ -965,8 +993,11 @@ pub const TOTAL_BITCOIN_SUPPLY_SATOSHIS: u64 = 21_000_000 * 1_0000_0000;
 /// implementations use this value for their dust limit today.
 pub const MAX_STD_OUTPUT_DUST_LIMIT_SATOSHIS: u64 = 546;
 
+/// The maximum channel dust limit we will accept from our counterparty for non-anchor channels.
+pub const MAX_LEGACY_CHAN_DUST_LIMIT_SATOSHIS: u64 = MAX_STD_OUTPUT_DUST_LIMIT_SATOSHIS;
+
 /// The maximum channel dust limit we will accept from our counterparty.
-pub const MAX_CHAN_DUST_LIMIT_SATOSHIS: u64 = MAX_STD_OUTPUT_DUST_LIMIT_SATOSHIS;
+pub const MAX_CHAN_DUST_LIMIT_SATOSHIS: u64 = 10_000;
 
 /// The dust limit is used for both the commitment transaction outputs as well as the closing
 /// transactions. For cooperative closing transactions, we require segwit outputs, though accept
@@ -979,6 +1010,9 @@ pub const MIN_CHAN_DUST_LIMIT_SATOSHIS: u64 = 354;
 
 // Just a reasonable implementation-specific safe lower bound, higher than the dust limit.
 pub const MIN_THEIR_CHAN_RESERVE_SATOSHIS: u64 = 1000;
+
+// Just a reasonable implementation-specific safe lower bound.
+pub const MIN_CHANNEL_VALUE_SATOSHIS: u64 = 1000;
 
 /// Used to return a simple Error back to ChannelManager. Will get converted to a
 /// msgs::ErrorAction::SendErrorMessage or msgs::ErrorAction::IgnoreError as appropriate with our
@@ -1102,26 +1136,6 @@ pub enum AnnouncementSigsState {
 	PeerReceived,
 }
 
-/// An enum indicating whether the local or remote side offered a given HTLC.
-enum HTLCInitiator {
-	LocalOffered,
-	#[allow(dead_code)]
-	RemoteOffered,
-}
-
-/// Current counts of various HTLCs, useful for calculating current balances available exactly.
-struct HTLCStats {
-	pending_outbound_htlcs: usize,
-	pending_inbound_htlcs_value_msat: u64,
-	pending_outbound_htlcs_value_msat: u64,
-	on_counterparty_tx_dust_exposure_msat: u64,
-	// If the counterparty sets a feerate on the channel in excess of our dust_exposure_limiting_feerate,
-	// this will be set to the dust exposure that would result from us adding an additional nondust outbound
-	// htlc on the counterparty's commitment transaction.
-	extra_nondust_htlc_on_counterparty_tx_dust_exposure_msat: Option<u64>,
-	on_holder_tx_dust_exposure_msat: u64,
-}
-
 /// A struct gathering data on a commitment, either local or remote.
 struct CommitmentData<'a> {
 	tx: CommitmentTransaction,
@@ -1139,18 +1153,6 @@ pub(crate) struct CommitmentStats {
 	pub local_balance_before_fee_msat: u64,
 	/// The remote balance before fees *not* considering dust limits
 	pub remote_balance_before_fee_msat: u64,
-}
-
-/// Used when calculating whether we or the remote can afford an additional HTLC.
-struct HTLCCandidate {
-	amount_msat: u64,
-	origin: HTLCInitiator,
-}
-
-impl HTLCCandidate {
-	fn new(amount_msat: u64, origin: HTLCInitiator) -> Self {
-		Self { amount_msat, origin }
-	}
 }
 
 /// A return value enum for get_update_fulfill_htlc. See UpdateFulfillCommitFetch variants for
@@ -1176,6 +1178,44 @@ pub enum UpdateFulfillCommitFetch {
 	DuplicateClaim {},
 }
 
+/// Error returned when processing an invalid interactive-tx message from our counterparty.
+pub(super) struct InteractiveTxMsgError {
+	/// The underlying error.
+	pub(super) err: ChannelError,
+	/// If a splice was in progress when processing the message, this contains the splice funding
+	/// information for emitting a `SpliceNegotiationFailed` event.
+	pub(super) splice_funding_failed: Option<SpliceFundingFailed>,
+	/// The event reason to use if this error causes a `SpliceNegotiationFailed` event.
+	pub(super) negotiation_failure_reason: Option<NegotiationFailureReason>,
+}
+
+impl InteractiveTxMsgError {
+	fn new(err: ChannelError, splice_funding_failed: Option<SpliceFundingFailed>) -> Self {
+		Self { err, splice_funding_failed, negotiation_failure_reason: None }
+	}
+
+	fn with_negotiation_failure_reason(mut self, reason: NegotiationFailureReason) -> Self {
+		self.negotiation_failure_reason = Some(reason);
+		self
+	}
+
+	pub(super) fn into_parts(
+		self,
+	) -> (ChannelError, Option<(SpliceFundingFailed, NegotiationFailureReason)>) {
+		let Self { err, splice_funding_failed, negotiation_failure_reason } = self;
+		let splice_failure = splice_funding_failed.map(|splice_funding_failed| {
+			let reason =
+				negotiation_failure_reason.unwrap_or_else(|| Self::reason_from_channel_error(&err));
+			(splice_funding_failed, reason)
+		});
+		(err, splice_failure)
+	}
+
+	fn reason_from_channel_error(err: &ChannelError) -> NegotiationFailureReason {
+		NegotiationFailureReason::NegotiationError { msg: format!("{:?}", err) }
+	}
+}
+
 /// The return value of `monitor_updating_restored`
 pub(super) struct MonitorRestoreUpdates {
 	pub raa: Option<msgs::RevokeAndACK>,
@@ -1192,11 +1232,14 @@ pub(super) struct MonitorRestoreUpdates {
 	pub channel_ready: Option<msgs::ChannelReady>,
 	pub channel_ready_order: ChannelReadyOrder,
 	pub announcement_sigs: Option<msgs::AnnouncementSignatures>,
-	pub tx_signatures: Option<msgs::TxSignatures>,
+	pub funding_tx_signed: Option<FundingTxSigned>,
 	/// The sources of outbound HTLCs that were forwarded and irrevocably committed on this channel
 	/// (the outbound edge), along with their outbound amounts. Useful to store in the inbound HTLC
 	/// to ensure it gets resolved.
 	pub committed_outbound_htlc_sources: Vec<(HTLCPreviousHopData, u64)>,
+	/// Whether the restoration changed serialized channel state that needs ChannelManager
+	/// persistence.
+	pub requires_channel_manager_persistence: bool,
 }
 
 /// The return value of `signer_maybe_unblocked`
@@ -1207,8 +1250,7 @@ pub(super) struct SignerResumeUpdates {
 	pub accept_channel: Option<msgs::AcceptChannel>,
 	pub funding_created: Option<msgs::FundingCreated>,
 	pub funding_signed: Option<msgs::FundingSigned>,
-	pub funding_commit_sig: Option<msgs::CommitmentSigned>,
-	pub tx_signatures: Option<msgs::TxSignatures>,
+	pub funding_tx_signed: Option<FundingTxSigned>,
 	pub channel_ready: Option<msgs::ChannelReady>,
 	pub order: RAACommitmentOrder,
 	pub closing_signed: Option<msgs::ClosingSigned>,
@@ -1225,8 +1267,9 @@ pub(super) struct ReestablishResponses {
 	pub commitment_order: RAACommitmentOrder,
 	pub announcement_sigs: Option<msgs::AnnouncementSignatures>,
 	pub shutdown_msg: Option<msgs::Shutdown>,
-	pub tx_signatures: Option<msgs::TxSignatures>,
+	pub tx_signatures: Option<(TxSignaturesOrder, msgs::TxSignatures)>,
 	pub tx_abort: Option<msgs::TxAbort>,
+	pub splice_locked: Option<msgs::SpliceLocked>,
 	pub inferred_splice_locked: Option<msgs::SpliceLocked>,
 }
 
@@ -1257,7 +1300,7 @@ pub(crate) struct ShutdownResult {
 	pub(crate) channel_funding_txo: Option<OutPoint>,
 	pub(crate) last_local_balance_msat: u64,
 	/// If a splice was in progress when the channel was shut down, this contains
-	/// the splice funding information for emitting a SpliceFailed event.
+	/// the splice funding information for emitting a SpliceNegotiationFailed event.
 	pub(crate) splice_funding_failed: Option<SpliceFundingFailed>,
 }
 
@@ -1265,7 +1308,7 @@ pub(crate) struct ShutdownResult {
 pub(crate) struct DisconnectResult {
 	pub(crate) is_resumable: bool,
 	/// If a splice was in progress when the channel was shut down, this contains
-	/// the splice funding information for emitting a SpliceFailed event.
+	/// the splice funding information for emitting a SpliceNegotiationFailed event.
 	pub(crate) splice_funding_failed: Option<SpliceFundingFailed>,
 }
 
@@ -1289,14 +1332,14 @@ struct HolderCommitmentPoint {
 
 impl HolderCommitmentPoint {
 	#[rustfmt::skip]
-	pub fn new<SP: SignerProvider>(signer: &ChannelSignerType<SP>, secp_ctx: &Secp256k1<secp256k1::All>) -> Option<Self> {
+	pub fn new<S: ChannelSigner>(signer: &S, secp_ctx: &Secp256k1<secp256k1::All>) -> Option<Self> {
 		Some(HolderCommitmentPoint {
 			next_transaction_number: INITIAL_COMMITMENT_NUMBER,
 			previous_revoked_point: None,
 			last_revoked_point: None,
 			current_point: None,
-			next_point: signer.as_ref().get_per_commitment_point(INITIAL_COMMITMENT_NUMBER, secp_ctx).ok()?,
-			pending_next_point: signer.as_ref().get_per_commitment_point(INITIAL_COMMITMENT_NUMBER - 1, secp_ctx).ok(),
+			next_point: signer.get_per_commitment_point(INITIAL_COMMITMENT_NUMBER, secp_ctx).ok()?,
+			pending_next_point: signer.get_per_commitment_point(INITIAL_COMMITMENT_NUMBER - 1, secp_ctx).ok(),
 		})
 	}
 
@@ -1330,13 +1373,12 @@ impl HolderCommitmentPoint {
 
 	/// If we are pending advancing the next commitment point, this method tries asking the signer
 	/// again.
-	pub fn try_resolve_pending<SP: SignerProvider, L: Logger>(
-		&mut self, signer: &ChannelSignerType<SP>, secp_ctx: &Secp256k1<secp256k1::All>, logger: &L,
+	pub fn try_resolve_pending<S: ChannelSigner, L: Logger>(
+		&mut self, signer: &S, secp_ctx: &Secp256k1<secp256k1::All>, logger: &L,
 	) {
 		if !self.can_advance() {
-			let pending_next_point = signer
-				.as_ref()
-				.get_per_commitment_point(self.next_transaction_number - 1, secp_ctx);
+			let pending_next_point =
+				signer.get_per_commitment_point(self.next_transaction_number - 1, secp_ctx);
 			if let Ok(point) = pending_next_point {
 				log_trace!(
 					logger,
@@ -1364,8 +1406,8 @@ impl HolderCommitmentPoint {
 	///
 	/// If our signer is ready to provide the next commitment point, the next call to `advance` will
 	/// succeed.
-	pub fn advance<SP: SignerProvider, L: Logger>(
-		&mut self, signer: &ChannelSignerType<SP>, secp_ctx: &Secp256k1<secp256k1::All>, logger: &L,
+	pub fn advance<S: ChannelSigner, L: Logger>(
+		&mut self, signer: &S, secp_ctx: &Secp256k1<secp256k1::All>, logger: &L,
 	) -> Result<(), ()> {
 		if let Some(next_point) = self.pending_next_point {
 			*self = Self {
@@ -1398,7 +1440,7 @@ impl HolderCommitmentPoint {
 #[cfg(any(fuzzing, test, feature = "_test_utils"))]
 pub const FEE_SPIKE_BUFFER_FEE_INCREASE_MULTIPLE: u64 = 2;
 #[cfg(not(any(fuzzing, test, feature = "_test_utils")))]
-const FEE_SPIKE_BUFFER_FEE_INCREASE_MULTIPLE: u64 = 2;
+pub(crate) const FEE_SPIKE_BUFFER_FEE_INCREASE_MULTIPLE: u64 = 2;
 
 /// If we fail to see a funding transaction confirmed on-chain within this many blocks after the
 /// channel creation on an inbound channel, we simply force-close and move on.
@@ -1476,7 +1518,7 @@ struct PendingChannelMonitorUpdate {
 	update: ChannelMonitorUpdate,
 }
 
-impl_writeable_tlv_based!(PendingChannelMonitorUpdate, {
+impl_ser_tlv_based!(PendingChannelMonitorUpdate, {
 	(0, update, required),
 });
 
@@ -1642,11 +1684,11 @@ where
 
 	#[rustfmt::skip]
 	pub fn signer_maybe_unblocked<L: Logger, CBP>(
-		&mut self, chain_hash: ChainHash, logger: &L, path_for_release_htlc: CBP
+		&mut self, chain_hash: ChainHash, best_block_height: u32, logger: &L, path_for_release_htlc: CBP
 	) -> Result<Option<SignerResumeUpdates>, ChannelError> where CBP: Fn(u64) -> BlindedMessagePath {
 		match &mut self.phase {
 			ChannelPhase::Undefined => unreachable!(),
-			ChannelPhase::Funded(chan) => chan.signer_maybe_unblocked(logger, path_for_release_htlc).map(|r| Some(r)),
+			ChannelPhase::Funded(chan) => chan.signer_maybe_unblocked(best_block_height, logger, path_for_release_htlc).map(|r| Some(r)),
 			ChannelPhase::UnfundedOutboundV1(chan) => {
 				let (open_channel, funding_created) = chan.signer_maybe_unblocked(chain_hash, logger);
 				Ok(Some(SignerResumeUpdates {
@@ -1656,8 +1698,7 @@ where
 					accept_channel: None,
 					funding_created,
 					funding_signed: None,
-					funding_commit_sig: None,
-					tx_signatures: None,
+					funding_tx_signed: None,
 					channel_ready: None,
 					order: chan.context.resend_order.clone(),
 					closing_signed: None,
@@ -1674,8 +1715,7 @@ where
 					accept_channel,
 					funding_created: None,
 					funding_signed: None,
-					funding_commit_sig: None,
-					tx_signatures: None,
+					funding_tx_signed: None,
 					channel_ready: None,
 					order: chan.context.resend_order.clone(),
 					closing_signed: None,
@@ -1710,13 +1750,9 @@ where
 		let splice_funding_failed = if let ChannelPhase::Funded(chan) = &mut self.phase {
 			// Reset any quiescence-related state as it is implicitly terminated once disconnected.
 			if matches!(chan.context.channel_state, ChannelState::ChannelReady(_)) {
-				if chan.quiescent_action.is_some() {
-					// If we were trying to get quiescent, try again after reconnection.
-					chan.context.channel_state.set_awaiting_quiescence();
-				}
 				chan.context.channel_state.clear_local_stfu_sent();
 				chan.context.channel_state.clear_remote_stfu_sent();
-				if chan.should_reset_pending_splice_state(false) {
+				if chan.should_reset_pending_splice_state(true) {
 					// If there was a pending splice negotiation that failed due to disconnecting, we
 					// also take the opportunity to clean up our state.
 					let splice_funding_failed = chan.reset_pending_splice_state();
@@ -1726,7 +1762,10 @@ where
 					// We shouldn't be quiescent anymore upon reconnecting if:
 					// - We were in quiescence but a splice/RBF was never negotiated or
 					// - We were in quiescence but the splice negotiation failed due to disconnecting
-					chan.context.channel_state.clear_quiescent();
+					//
+					// NOTE: While `exit_quiescence` clears the disconnect timer, it should already
+					// have been cleared by `remove_uncommitted_htlcs_and_mark_paused`.
+					chan.exit_quiescence();
 					None
 				} else {
 					None
@@ -1818,7 +1857,7 @@ where
 
 	fn fail_interactive_tx_negotiation<L: Logger>(
 		&mut self, reason: AbortReason, logger: &L,
-	) -> (ChannelError, Option<SpliceFundingFailed>) {
+	) -> InteractiveTxMsgError {
 		let logger = WithChannelContext::from(logger, &self.context(), None);
 		log_info!(logger, "Failed interactive transaction negotiation: {reason}");
 
@@ -1830,7 +1869,7 @@ where
 				None
 			},
 			ChannelPhase::Funded(funded_channel) => {
-				if funded_channel.should_reset_pending_splice_state(false) {
+				if funded_channel.should_reset_pending_splice_state(true) {
 					funded_channel.reset_pending_splice_state()
 				} else {
 					debug_assert!(false, "We should never fail an interactive funding negotiation once we're exchanging tx_signatures");
@@ -1839,17 +1878,17 @@ where
 			},
 		};
 
-		(ChannelError::Abort(reason), splice_funding_failed)
+		InteractiveTxMsgError::new(ChannelError::Abort(reason), splice_funding_failed)
 	}
 
 	pub fn tx_add_input<L: Logger>(
 		&mut self, msg: &msgs::TxAddInput, logger: &L,
-	) -> Result<InteractiveTxMessageSend, (ChannelError, Option<SpliceFundingFailed>)> {
+	) -> Result<InteractiveTxMessageSend, InteractiveTxMsgError> {
 		match self.interactive_tx_constructor_mut() {
 			Some(interactive_tx_constructor) => interactive_tx_constructor
 				.handle_tx_add_input(msg)
 				.map_err(|reason| self.fail_interactive_tx_negotiation(reason, logger)),
-			None => Err((
+			None => Err(InteractiveTxMsgError::new(
 				ChannelError::WarnAndDisconnect(
 					"Received unexpected interactive transaction negotiation message".to_owned(),
 				),
@@ -1860,12 +1899,12 @@ where
 
 	pub fn tx_add_output<L: Logger>(
 		&mut self, msg: &msgs::TxAddOutput, logger: &L,
-	) -> Result<InteractiveTxMessageSend, (ChannelError, Option<SpliceFundingFailed>)> {
+	) -> Result<InteractiveTxMessageSend, InteractiveTxMsgError> {
 		match self.interactive_tx_constructor_mut() {
 			Some(interactive_tx_constructor) => interactive_tx_constructor
 				.handle_tx_add_output(msg)
 				.map_err(|reason| self.fail_interactive_tx_negotiation(reason, logger)),
-			None => Err((
+			None => Err(InteractiveTxMsgError::new(
 				ChannelError::WarnAndDisconnect(
 					"Received unexpected interactive transaction negotiation message".to_owned(),
 				),
@@ -1876,12 +1915,12 @@ where
 
 	pub fn tx_remove_input<L: Logger>(
 		&mut self, msg: &msgs::TxRemoveInput, logger: &L,
-	) -> Result<InteractiveTxMessageSend, (ChannelError, Option<SpliceFundingFailed>)> {
+	) -> Result<InteractiveTxMessageSend, InteractiveTxMsgError> {
 		match self.interactive_tx_constructor_mut() {
 			Some(interactive_tx_constructor) => interactive_tx_constructor
 				.handle_tx_remove_input(msg)
 				.map_err(|reason| self.fail_interactive_tx_negotiation(reason, logger)),
-			None => Err((
+			None => Err(InteractiveTxMsgError::new(
 				ChannelError::WarnAndDisconnect(
 					"Received unexpected interactive transaction negotiation message".to_owned(),
 				),
@@ -1892,12 +1931,12 @@ where
 
 	pub fn tx_remove_output<L: Logger>(
 		&mut self, msg: &msgs::TxRemoveOutput, logger: &L,
-	) -> Result<InteractiveTxMessageSend, (ChannelError, Option<SpliceFundingFailed>)> {
+	) -> Result<InteractiveTxMessageSend, InteractiveTxMsgError> {
 		match self.interactive_tx_constructor_mut() {
 			Some(interactive_tx_constructor) => interactive_tx_constructor
 				.handle_tx_remove_output(msg)
 				.map_err(|reason| self.fail_interactive_tx_negotiation(reason, logger)),
-			None => Err((
+			None => Err(InteractiveTxMsgError::new(
 				ChannelError::WarnAndDisconnect(
 					"Received unexpected interactive transaction negotiation message".to_owned(),
 				),
@@ -1908,14 +1947,17 @@ where
 
 	pub fn tx_complete<F: FeeEstimator, L: Logger>(
 		&mut self, msg: &msgs::TxComplete, fee_estimator: &LowerBoundedFeeEstimator<F>, logger: &L,
-	) -> Result<TxCompleteResult, (ChannelError, Option<SpliceFundingFailed>)> {
+	) -> Result<TxCompleteResult, InteractiveTxMsgError> {
 		let tx_complete_action = match self.interactive_tx_constructor_mut() {
 			Some(interactive_tx_constructor) => interactive_tx_constructor
 				.handle_tx_complete(msg)
 				.map_err(|reason| self.fail_interactive_tx_negotiation(reason, logger))?,
 			None => {
 				let err = "Received unexpected interactive transaction negotiation message";
-				return Err((ChannelError::WarnAndDisconnect(err.to_owned()), None));
+				return Err(InteractiveTxMsgError::new(
+					ChannelError::WarnAndDisconnect(err.to_owned()),
+					None,
+				));
 			},
 		};
 
@@ -2010,7 +2052,7 @@ where
 						"Received tx_abort while awaiting tx_signatures exchange".to_owned(),
 					));
 				}
-				if funded_channel.should_reset_pending_splice_state(true) {
+				if funded_channel.should_reset_pending_splice_state(false) {
 					let has_funding_negotiation = funded_channel
 						.pending_splice
 						.as_ref()
@@ -2029,9 +2071,12 @@ where
 
 		let tx_abort = should_ack.then(|| {
 			let logger = WithChannelContext::from(logger, &self.context(), None);
-			let reason =
-				types::string::UntrustedString(String::from_utf8_lossy(&msg.data).to_string());
-			log_info!(logger, "Counterparty failed interactive transaction negotiation: {reason}");
+			let reason = String::from_utf8_lossy(&msg.data);
+			log_info!(
+				logger,
+				"Counterparty failed interactive transaction negotiation: {}",
+				log_msg!(reason)
+			);
 			msgs::TxAbort {
 				channel_id: msg.channel_id,
 				data: "Acknowledged tx_abort".to_string().into_bytes(),
@@ -2043,7 +2088,7 @@ where
 
 	#[rustfmt::skip]
 	pub fn funding_signed<L: Logger>(
-		&mut self, msg: &msgs::FundingSigned, best_block: BestBlock, signer_provider: &SP, logger: &L
+		&mut self, msg: &msgs::FundingSigned, best_block: BlockLocator, signer_provider: &SP, logger: &L
 	) -> Result<(&mut FundedChannel<SP>, ChannelMonitor<SP::EcdsaSigner>), ChannelError> {
 		let phase = core::mem::replace(&mut self.phase, ChannelPhase::Undefined);
 		let result = if let ChannelPhase::UnfundedOutboundV1(chan) = phase {
@@ -2099,6 +2144,7 @@ where
 					let funding_negotiation = pending_splice.funding_negotiation.take();
 					if let Some(FundingNegotiation::ConstructingTransaction {
 						mut funding,
+						funding_feerate_sat_per_1000_weight,
 						interactive_tx_constructor,
 					}) = funding_negotiation
 					{
@@ -2109,6 +2155,7 @@ where
 							Some(FundingNegotiation::AwaitingSignatures {
 								is_initiator,
 								funding,
+								funding_feerate_sat_per_1000_weight,
 								initial_commitment_signed_from_counterparty: None,
 							});
 						interactive_tx_constructor
@@ -2158,9 +2205,6 @@ where
 			},
 		};
 
-		let channel_id = context.channel_id;
-		let counterparty_node_id = context.counterparty_node_id;
-
 		let signing_session = if let Some(signing_session) =
 			context.interactive_tx_signing_session.as_mut()
 		{
@@ -2175,9 +2219,7 @@ where
 					.unwrap_or(false));
 			}
 
-			if signing_session.holder_tx_signatures().is_some() {
-				// Our `tx_signatures` either should've been the first time we processed them,
-				// or we're waiting for our counterparty to send theirs first.
+			if signing_session.has_holder_witnesses() {
 				return Ok(FundingTxSigned {
 					commitment_signed: None,
 					counterparty_initial_commitment_signed_result: None,
@@ -2206,40 +2248,42 @@ where
 			return Err(APIError::APIMisuseError { err });
 		};
 
-		let tx = signing_session.unsigned_tx().tx();
-		if funding_txid_signed != tx.compute_txid() {
-			return Err(APIError::APIMisuseError {
-				err: "Transaction was malleated prior to signing".to_owned(),
-			});
-		}
-
-		let shared_input_signature =
-			if let Some(splice_input_index) = signing_session.unsigned_tx().shared_input_index() {
-				let sig = match &context.holder_signer {
-					ChannelSignerType::Ecdsa(signer) => signer.sign_splice_shared_input(
-						&funding.channel_transaction_parameters,
-						tx,
-						splice_input_index as usize,
-						&context.secp_ctx,
-					),
-					#[cfg(taproot)]
-					ChannelSignerType::Taproot(_) => todo!(),
-				};
-				Some(sig)
-			} else {
-				None
-			};
-		debug_assert_eq!(pending_splice.is_some(), shared_input_signature.is_some());
-
-		let tx_signatures = msgs::TxSignatures {
-			channel_id: context.channel_id,
-			tx_hash: funding_txid_signed,
-			witnesses,
-			shared_input_signature,
-		};
-		let (tx_signatures, funding_tx) = signing_session
-			.provide_holder_witnesses(tx_signatures, &context.secp_ctx)
+		let (mut tx_signatures, mut funding_tx) = signing_session
+			.provide_holder_witnesses(
+				context.channel_id,
+				funding_txid_signed,
+				witnesses,
+				&context.secp_ctx,
+			)
 			.map_err(|err| APIError::APIMisuseError { err })?;
+
+		debug_assert_eq!(
+			pending_splice.is_some(),
+			signing_session.unsigned_tx().shared_input_index().is_some()
+		);
+		if let Some(splice_input_index) = signing_session.unsigned_tx().shared_input_index() {
+			let sig = context
+				.holder_signer
+				.sign_splice_shared_input(
+					&funding.channel_transaction_parameters,
+					signing_session.unsigned_tx().tx(),
+					splice_input_index as usize,
+					&context.secp_ctx,
+				)
+				.ok();
+			if let Some(sig) = sig {
+				(tx_signatures, funding_tx) = signing_session
+					.provide_holder_shared_input_signature(sig)
+					.map_err(|err| APIError::APIMisuseError { err })?;
+			} else {
+				log_debug!(
+					logger,
+					"Splice shared input signature not available, waiting on async signer"
+				);
+				debug_assert!(tx_signatures.is_none());
+				debug_assert!(funding_tx.is_none());
+			}
+		}
 
 		let logger = WithChannelContext::from(logger, &context, None);
 		if tx_signatures.is_some() {
@@ -2256,33 +2300,18 @@ where
 			.unwrap_or(funding);
 		let commitment_signed = context.get_initial_commitment_signed_v2(funding, &&logger);
 
-		// For zero conf channels, we don't expect the funding transaction to be ready for broadcast
-		// yet as, according to the spec, our counterparty shouldn't have sent their `tx_signatures`
-		// without us having sent our initial commitment signed to them first. However, in the event
-		// they do, we choose to handle it anyway. Note that because of this behavior not being
-		// spec-compliant, we're not able to test this without custom logic.
-		let (splice_negotiated, splice_locked) = if let Some(funding_tx) = funding_tx.clone() {
-			debug_assert!(tx_signatures.is_some());
-			let funded_channel = self.as_funded_mut().expect(
-				"Funding transactions ready for broadcast can only exist for funded channels",
-			);
-			funded_channel.on_tx_signatures_exchange(funding_tx, best_block_height, &logger)
-		} else {
-			(None, None)
+		let mut funding_tx_signed = FundingTxSigned {
+			commitment_signed,
+			counterparty_initial_commitment_signed_result: None,
+			tx_signatures,
+			funding_tx: None,
+			splice_negotiated: None,
+			splice_locked: None,
 		};
-
-		let funding_tx = funding_tx.map(|tx| {
-			let tx_type = if splice_negotiated.is_some() {
-				TransactionType::Splice { counterparty_node_id, channel_id }
-			} else {
-				TransactionType::Funding { channels: vec![(counterparty_node_id, channel_id)] }
-			};
-			(tx, tx_type)
-		});
 
 		// If we have a pending splice with a buffered initial commitment signed from our
 		// counterparty, process it now that we have provided our signatures.
-		let counterparty_initial_commitment_signed_result =
+		funding_tx_signed.counterparty_initial_commitment_signed_result =
 			self.as_funded_mut().and_then(|funded_channel| {
 				funded_channel
 					.pending_splice
@@ -2308,14 +2337,25 @@ where
 					})
 			});
 
-		Ok(FundingTxSigned {
-			commitment_signed,
-			counterparty_initial_commitment_signed_result,
-			tx_signatures,
-			funding_tx,
-			splice_negotiated,
-			splice_locked,
-		})
+		// For zero conf channels, we don't expect the funding transaction to be ready for broadcast
+		// yet as, according to the spec, our counterparty shouldn't have sent their `tx_signatures`
+		// without us having sent our initial commitment signed to them first. However, in the event
+		// they do, we choose to handle it anyway. Note that because of this behavior not being
+		// spec-compliant, we're not able to test this without custom logic.
+		if let Some(funding_tx) = funding_tx {
+			debug_assert!(funding_tx_signed.tx_signatures.is_some());
+			let funded_channel = self.as_funded_mut().expect(
+				"Funding transactions ready for broadcast can only exist for funded channels",
+			);
+			funded_channel.on_tx_signatures_exchange(
+				&mut funding_tx_signed,
+				funding_tx,
+				best_block_height,
+				&logger,
+			)
+		};
+
+		Ok(funding_tx_signed)
 	}
 
 	pub fn force_shutdown(&mut self, closure_reason: ClosureReason) -> ShutdownResult {
@@ -2325,7 +2365,7 @@ where
 
 	#[rustfmt::skip]
 	pub fn commitment_signed<F: FeeEstimator, L: Logger>(
-		&mut self, msg: &msgs::CommitmentSigned, best_block: BestBlock, signer_provider: &SP, fee_estimator: &LowerBoundedFeeEstimator<F>, logger: &L
+		&mut self, msg: &msgs::CommitmentSigned, best_block: BlockLocator, signer_provider: &SP, fee_estimator: &LowerBoundedFeeEstimator<F>, logger: &L
 	) -> Result<(Option<ChannelMonitor<SP::EcdsaSigner>>, Option<ChannelMonitorUpdate>), ChannelError> {
 		let phase = core::mem::replace(&mut self.phase, ChannelPhase::Undefined);
 		match phase {
@@ -2375,18 +2415,17 @@ where
 					// which must always come after the initial commitment signed is sent.
 					.unwrap_or(true);
 				let res = if has_negotiated_pending_splice && !session_received_commitment_signed {
-					let has_holder_tx_signatures = funded_channel
+					let has_holder_witnesses = funded_channel
 						.context
 						.interactive_tx_signing_session
 						.as_ref()
-						.map(|session| session.holder_tx_signatures().is_some())
+						.map(|session| session.has_holder_witnesses())
 						.unwrap_or(false);
 
 					// We delay processing this until the user manually approves the splice via
-					// [`Channel::funding_transaction_signed`], as otherwise, there would be a
-					// [`ChannelMonitorUpdateStep::RenegotiatedFunding`] committed that we would
-					// need to undo if they no longer wish to proceed.
-					if has_holder_tx_signatures {
+					// [`Channel::funding_transaction_signed`], as otherwise, it would prevent the
+					// user from canceling their contribution if they no longer wish to proceed.
+					if has_holder_witnesses {
 						funded_channel
 							.splice_initial_commitment_signed(msg, fee_estimator, logger)
 							.map(|monitor_update_opt| (None, monitor_update_opt))
@@ -2395,6 +2434,7 @@ where
 							.expect("We have a pending splice negotiated");
 						let funding_negotiation = pending_splice.funding_negotiation.as_mut()
 							.expect("We have a pending splice negotiated");
+						log_debug!(logger, "Stashing counterparty initial commitment_signed to process after funding_transaction_signed");
 						if let FundingNegotiation::AwaitingSignatures {
 							ref mut initial_commitment_signed_from_counterparty, ..
 						} = funding_negotiation {
@@ -2418,13 +2458,13 @@ where
 		}
 	}
 
-	/// Get the available balances, see [`AvailableBalances`]'s fields for more info.
-	/// Doesn't bother handling the
-	/// if-we-removed-it-already-but-haven't-fully-resolved-they-can-still-send-an-inbound-HTLC
-	/// corner case properly.
+	/// Gets the available balances, see [`AvailableBalances`]'s fields for more info.
+	///
+	/// Returns `Err` if some party cannot currently pay for the HTLCs outbound from said party, and the anchors and
+	/// transaction fee if they are the funder.
 	pub fn get_available_balances<F: FeeEstimator>(
 		&self, fee_estimator: &LowerBoundedFeeEstimator<F>,
-	) -> AvailableBalances {
+	) -> Result<AvailableBalances, ()> {
 		match &self.phase {
 			ChannelPhase::Undefined => unreachable!(),
 			ChannelPhase::Funded(chan) => chan.get_available_balances(fee_estimator),
@@ -2520,6 +2560,9 @@ pub(super) struct FundingScope {
 	value_to_self_msat: u64, // Excluding all pending_htlcs, fees, and anchor outputs
 
 	/// minimum channel reserve for self to maintain - set by them.
+	#[cfg(any(test, feature = "_externalize_tests"))]
+	pub(super) counterparty_selected_channel_reserve_satoshis: Option<u64>,
+	#[cfg(not(any(test, feature = "_externalize_tests")))]
 	counterparty_selected_channel_reserve_satoshis: Option<u64>,
 
 	#[cfg(any(test, feature = "_externalize_tests"))]
@@ -2529,10 +2572,10 @@ pub(super) struct FundingScope {
 
 	#[cfg(debug_assertions)]
 	/// Max to_local and to_remote outputs in a locally-generated commitment transaction
-	holder_max_commitment_tx_output: Mutex<(u64, u64)>,
+	holder_prev_commitment_tx_balance: Mutex<(u64, u64)>,
 	#[cfg(debug_assertions)]
 	/// Max to_local and to_remote outputs in a remote-generated commitment transaction
-	counterparty_max_commitment_tx_output: Mutex<(u64, u64)>,
+	counterparty_prev_commitment_tx_balance: Mutex<(u64, u64)>,
 
 	// We save these values so we can make sure validation of channel updates properly predicts
 	// what the next commitment transaction fee will be, by comparing the cached values to the
@@ -2557,22 +2600,17 @@ pub(super) struct FundingScope {
 	minimum_depth_override: Option<u32>,
 }
 
-impl Writeable for FundingScope {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), io::Error> {
-		write_tlv_fields!(writer, {
-			(1, self.value_to_self_msat, required),
-			(3, self.counterparty_selected_channel_reserve_satoshis, option),
-			(5, self.holder_selected_channel_reserve_satoshis, required),
-			(7, self.channel_transaction_parameters, (required: ReadableArgs, None)),
-			(9, self.funding_transaction, option),
-			(11, self.funding_tx_confirmed_in, option),
-			(13, self.funding_tx_confirmation_height, required),
-			(15, self.short_channel_id, option),
-			(17, self.minimum_depth_override, option),
-		});
-		Ok(())
-	}
-}
+impl_writeable_tlv_based!(FundingScope, self, {
+	(1, self.value_to_self_msat, required),
+	(3, self.counterparty_selected_channel_reserve_satoshis, option),
+	(5, self.holder_selected_channel_reserve_satoshis, required),
+	(7, self.channel_transaction_parameters, (required: ReadableArgs, None)),
+	(9, self.funding_transaction, option),
+	(11, self.funding_tx_confirmed_in, option),
+	(13, self.funding_tx_confirmation_height, required),
+	(15, self.short_channel_id, option),
+	(17, self.minimum_depth_override, option),
+});
 
 impl Readable for FundingScope {
 	#[rustfmt::skip]
@@ -2604,9 +2642,9 @@ impl Readable for FundingScope {
 			counterparty_selected_channel_reserve_satoshis,
 			holder_selected_channel_reserve_satoshis: holder_selected_channel_reserve_satoshis.0.unwrap(),
 			#[cfg(debug_assertions)]
-			holder_max_commitment_tx_output: Mutex::new((0, 0)),
+			holder_prev_commitment_tx_balance: Mutex::new((0, 0)),
 			#[cfg(debug_assertions)]
-			counterparty_max_commitment_tx_output: Mutex::new((0, 0)),
+			counterparty_prev_commitment_tx_balance: Mutex::new((0, 0)),
 			channel_transaction_parameters: channel_transaction_parameters.0.unwrap(),
 			funding_transaction,
 			funding_tx_confirmed_in,
@@ -2655,6 +2693,20 @@ impl FundingScope {
 	/// get_funding_created.
 	pub fn get_funding_txo(&self) -> Option<OutPoint> {
 		self.channel_transaction_parameters.funding_outpoint
+	}
+
+	/// Gets the funding output for this channel, if available.
+	///
+	/// When a channel is spliced, this continues to refer to the original funding output (which
+	/// was spent by the splice transaction) until the splice transaction reaches sufficient
+	/// confirmations to be locked (and we exchange `splice_locked` messages with our peer).
+	pub fn get_funding_output(&self) -> Option<TxOut> {
+		self.channel_transaction_parameters.make_funding_redeemscript_opt().map(|redeem_script| {
+			TxOut {
+				value: Amount::from_sat(self.get_value_satoshis()),
+				script_pubkey: redeem_script.to_p2wsh(),
+			}
+		})
 	}
 
 	fn get_funding_txid(&self) -> Option<Txid> {
@@ -2729,21 +2781,68 @@ impl FundingScope {
 	fn for_splice<SP: SignerProvider>(
 		prev_funding: &Self, context: &ChannelContext<SP>, our_funding_contribution: SignedAmount,
 		their_funding_contribution: SignedAmount, counterparty_funding_pubkey: PublicKey,
-		our_new_holder_keys: ChannelPublicKeys,
-	) -> Self {
-		debug_assert!(our_funding_contribution.unsigned_abs() <= Amount::MAX_MONEY);
-		debug_assert!(their_funding_contribution.unsigned_abs() <= Amount::MAX_MONEY);
+		our_new_holder_keys: ChannelPublicKeys, min_funding_satoshis: u64,
+	) -> Result<Self, String> {
+		if our_funding_contribution.unsigned_abs() > Amount::MAX_MONEY {
+			return Err(format!(
+				"Our {} contribution exceeds the total bitcoin supply",
+				our_funding_contribution,
+			));
+		}
 
-		let post_channel_value = prev_funding.compute_post_splice_value(
-			our_funding_contribution.to_sat(),
-			their_funding_contribution.to_sat(),
-		);
+		if their_funding_contribution.unsigned_abs() > Amount::MAX_MONEY {
+			return Err(format!(
+				"Their {} contribution exceeds the total bitcoin supply",
+				their_funding_contribution,
+			));
+		}
+
+		let channel_value_satoshis = prev_funding.get_value_satoshis();
+		let value_to_self_satoshis = prev_funding.get_value_to_self_msat() / 1000;
+		let value_to_counterparty_satoshis = channel_value_satoshis
+			.checked_sub(value_to_self_satoshis)
+			.expect("value_to_self is greater than channel value");
+		let our_funding_contribution_sat = our_funding_contribution.to_sat();
+		let their_funding_contribution_sat = their_funding_contribution.to_sat();
 
 		let post_value_to_self_msat = prev_funding
-			.value_to_self_msat
-			.checked_add_signed(our_funding_contribution.to_sat() * 1000);
-		debug_assert!(post_value_to_self_msat.is_some());
-		let post_value_to_self_msat = post_value_to_self_msat.unwrap();
+			.get_value_to_self_msat()
+			.checked_add_signed(our_funding_contribution_sat * 1000)
+			.ok_or(format!(
+				"Our contribution candidate {our_funding_contribution_sat}sat is \
+				greater than our total balance in the channel {value_to_self_satoshis}sat"
+			))?;
+
+		value_to_counterparty_satoshis.checked_add_signed(their_funding_contribution_sat).ok_or(
+			format!(
+				"Their contribution candidate {their_funding_contribution_sat}sat is \
+				greater than their total balance in the channel {value_to_counterparty_satoshis}sat"
+			),
+		)?;
+
+		let post_channel_value_sat = prev_funding
+			.get_value_satoshis()
+			.checked_add_signed(our_funding_contribution.to_sat())
+			.and_then(|v| v.checked_add_signed(their_funding_contribution.to_sat()))
+			.ok_or(format!(
+				"The sum of contributions {our_funding_contribution} and \
+				{their_funding_contribution} is greater than the channel's value"
+			))?;
+		if post_channel_value_sat < MIN_CHANNEL_VALUE_SATOSHIS {
+			return Err(format!(
+				"Spliced channel value must be at least 1000 satoshis. It would be \
+				{post_channel_value_sat}"
+			));
+		}
+		if post_channel_value_sat < min_funding_satoshis
+			&& their_funding_contribution.is_negative()
+			&& !prev_funding.is_outbound()
+		{
+			return Err(format!(
+				"Spliced channel value {post_channel_value_sat} would be smaller \
+				than the configured min_funding_satoshis {min_funding_satoshis}"
+			));
+		}
 
 		let channel_parameters = &prev_funding.channel_transaction_parameters;
 		let mut post_channel_transaction_parameters = ChannelTransactionParameters {
@@ -2755,7 +2854,7 @@ impl FundingScope {
 			funding_outpoint: None, // filled later
 			splice_parent_funding_txid: prev_funding.get_funding_txid(),
 			channel_type_features: channel_parameters.channel_type_features.clone(),
-			channel_value_satoshis: post_channel_value,
+			channel_value_satoshis: post_channel_value_sat,
 		};
 		post_channel_transaction_parameters
 			.counterparty_parameters
@@ -2765,29 +2864,60 @@ impl FundingScope {
 			.funding_pubkey = counterparty_funding_pubkey;
 
 		// New reserve values are based on the new channel value and are v2-specific
-		let counterparty_selected_channel_reserve_satoshis =
-			Some(get_v2_channel_reserve_satoshis(post_channel_value, MIN_CHAN_DUST_LIMIT_SATOSHIS));
+		let counterparty_selected_channel_reserve_satoshis = get_v2_channel_reserve_satoshis(
+			post_channel_value_sat,
+			context.holder_dust_limit_satoshis,
+			prev_funding
+				.counterparty_selected_channel_reserve_satoshis
+				.expect("counterparty reserve is set")
+				== 0,
+		)
+		.map_err(|()| {
+			format!(
+				"The post-splice channel value {post_channel_value_sat} is smaller \
+				than our dust limit {}",
+				context.holder_dust_limit_satoshis
+			)
+		})?;
 		let holder_selected_channel_reserve_satoshis = get_v2_channel_reserve_satoshis(
-			post_channel_value,
+			post_channel_value_sat,
 			context.counterparty_dust_limit_satoshis,
-		);
+			prev_funding.holder_selected_channel_reserve_satoshis == 0,
+		)
+		.map_err(|()| {
+			format!(
+				"The post-splice channel value {post_channel_value_sat} is smaller \
+				than their dust limit {}",
+				context.counterparty_dust_limit_satoshis,
+			)
+		})?;
 
-		Self {
+		Ok(Self {
 			channel_transaction_parameters: post_channel_transaction_parameters,
 			value_to_self_msat: post_value_to_self_msat,
 			funding_transaction: None,
-			counterparty_selected_channel_reserve_satoshis,
+			counterparty_selected_channel_reserve_satoshis: Some(
+				counterparty_selected_channel_reserve_satoshis,
+			),
 			holder_selected_channel_reserve_satoshis,
 			#[cfg(debug_assertions)]
-			holder_max_commitment_tx_output: Mutex::new((
-				post_value_to_self_msat,
-				(post_channel_value * 1000).saturating_sub(post_value_to_self_msat),
-			)),
+			holder_prev_commitment_tx_balance: {
+				let prev = *prev_funding.holder_prev_commitment_tx_balance.lock().unwrap();
+				let new_holder_balance_msat =
+					prev.0.saturating_add_signed(our_funding_contribution.to_sat() * 1000);
+				let new_counterparty_balance_msat =
+					prev.1.saturating_add_signed(their_funding_contribution.to_sat() * 1000);
+				Mutex::new((new_holder_balance_msat, new_counterparty_balance_msat))
+			},
 			#[cfg(debug_assertions)]
-			counterparty_max_commitment_tx_output: Mutex::new((
-				post_value_to_self_msat,
-				(post_channel_value * 1000).saturating_sub(post_value_to_self_msat),
-			)),
+			counterparty_prev_commitment_tx_balance: {
+				let prev = *prev_funding.counterparty_prev_commitment_tx_balance.lock().unwrap();
+				let new_holder_balance_msat =
+					prev.0.saturating_add_signed(our_funding_contribution.to_sat() * 1000);
+				let new_counterparty_balance_msat =
+					prev.1.saturating_add_signed(their_funding_contribution.to_sat() * 1000);
+				Mutex::new((new_holder_balance_msat, new_counterparty_balance_msat))
+			},
 			#[cfg(any(test, fuzzing))]
 			next_local_fee: Mutex::new(PredictedNextFee::default()),
 			#[cfg(any(test, fuzzing))]
@@ -2796,16 +2926,7 @@ impl FundingScope {
 			funding_tx_confirmed_in: None,
 			minimum_depth_override: None,
 			short_channel_id: None,
-		}
-	}
-
-	/// Compute the post-splice channel value from each counterparty's contributions.
-	pub(super) fn compute_post_splice_value(
-		&self, our_funding_contribution: i64, their_funding_contribution: i64,
-	) -> u64 {
-		self.get_value_satoshis().saturating_add_signed(
-			our_funding_contribution.saturating_add(their_funding_contribution),
-		)
+		})
 	}
 
 	/// Returns a `SharedOwnedInput` for using this `FundingScope` as the input to a new splice.
@@ -2844,22 +2965,48 @@ impl FundingScope {
 struct PendingFunding {
 	funding_negotiation: Option<FundingNegotiation>,
 
+	/// Our contribution to the funding negotiation round currently in progress, if we are
+	/// contributing to it. Set when the round starts, moved into the [`NegotiatedCandidate`]
+	/// when negotiation completes, and dropped in
+	/// [`FundedChannel::reset_pending_splice_state`] if the round is abandoned.
+	///
+	/// When the counterparty initiates an RBF and a prior round included our contribution, this
+	/// is set to that contribution adjusted to the new feerate (or the RBF is rejected if the
+	/// adjustment fails, in which case no round starts). This ensures a splice we contributed to
+	/// never loses our contribution in subsequent rounds.
+	negotiation_contribution: Option<FundingContribution>,
+
 	/// Funding candidates that have been negotiated but have not reached enough confirmations
 	/// by both counterparties to have exchanged `splice_locked` and be promoted.
-	negotiated_candidates: Vec<FundingScope>,
+	negotiated_candidates: Vec<NegotiatedCandidate>,
 
 	/// The funding txid used in the `splice_locked` sent to the counterparty.
 	sent_funding_txid: Option<Txid>,
 
 	/// The funding txid used in the `splice_locked` received from the counterparty.
 	received_funding_txid: Option<Txid>,
+
+	/// The feerate used in the last successfully negotiated funding transaction.
+	/// Used for validating the minimum feerate increase rule on RBF attempts.
+	last_funding_feerate_sat_per_1000_weight: Option<u32>,
 }
 
-impl_writeable_tlv_based!(PendingFunding, {
-	(1, funding_negotiation, upgradable_option),
-	(3, negotiated_candidates, required_vec),
-	(5, sent_funding_txid, option),
-	(7, received_funding_txid, option),
+/// A funding candidate that has been negotiated, together with our contribution, if any, to the
+/// negotiation round that produced it.
+#[derive(Debug)]
+struct NegotiatedCandidate {
+	funding: FundingScope,
+
+	/// Our contribution to the negotiation round that produced this candidate, or `None` if only
+	/// the counterparty contributed. Once a candidate includes our contribution, every later
+	/// candidate does as well: RBF rounds carry the contribution forward (possibly adjusted to a
+	/// new feerate) rather than dropping it, preserving the splice intention.
+	contribution: Option<FundingContribution>,
+}
+
+impl_ser_tlv_based!(NegotiatedCandidate, {
+	(1, funding, required),
+	(3, contribution, option),
 });
 
 #[derive(Debug)]
@@ -2870,10 +3017,12 @@ enum FundingNegotiation {
 	},
 	ConstructingTransaction {
 		funding: FundingScope,
+		funding_feerate_sat_per_1000_weight: u32,
 		interactive_tx_constructor: InteractiveTxConstructor,
 	},
 	AwaitingSignatures {
 		funding: FundingScope,
+		funding_feerate_sat_per_1000_weight: u32,
 		is_initiator: bool,
 		/// The initial [`msgs::CommitmentSigned`] message received for the [`FundingScope`] above.
 		/// We delay processing this until the user manually approves the splice via
@@ -2893,10 +3042,130 @@ impl_writeable_tlv_based_enum_upgradable!(FundingNegotiation,
 	(0, AwaitingSignatures) => {
 		(1, funding, required),
 		(3, is_initiator, required),
+		(5, funding_feerate_sat_per_1000_weight, (default_value, 0)),
 		(_unused, initial_commitment_signed_from_counterparty, (static_value, None)),
 	},
 	unread_variants: AwaitingAck, ConstructingTransaction
 );
+
+struct PendingFundingWriteable<'a> {
+	pending_funding: &'a PendingFunding,
+	reset_funding_negotiation: bool,
+}
+
+impl Writeable for PendingFundingWriteable<'_> {
+	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), io::Error> {
+		let funding_negotiation = if self.reset_funding_negotiation {
+			None
+		} else {
+			self.pending_funding.funding_negotiation.as_ref()
+		};
+		debug_assert!(
+			funding_negotiation.is_none()
+				|| matches!(
+					funding_negotiation,
+					Some(FundingNegotiation::AwaitingSignatures { .. })
+				)
+		);
+		// The in-flight round's contribution is only written if its negotiation survives
+		// serialization round trips. It goes in an odd TLV that LDK 0.2 skips (0.2 never tracked
+		// contributions), so a single in-flight splice we contributed to stays loadable there.
+		let negotiation_contribution = funding_negotiation
+			.is_some()
+			.then(|| self.pending_funding.negotiation_contribution.as_ref())
+			.flatten();
+		let candidates = &self.pending_funding.negotiated_candidates;
+		debug_assert!(
+			self.pending_funding.contributions_form_suffix(),
+			"contributions must form a suffix of the negotiated candidates",
+		);
+		// TLV 3 exposes only the first candidate's funding: the single-splice view LDK 0.2
+		// understands. The authoritative candidate list -- each funding bundled with its
+		// contribution -- goes in the odd TLV 11, which current reads and 0.2 skips. A single
+		// non-contributory splice is fully captured by TLV 3 alone, so the bundle is then omitted.
+		// When a single splice does carry a contribution, 0.2 skips it (and operates the splice
+		// without it), so it need not block 0.2 from loading.
+		//
+		// The even TLV 14 is the only thing that makes 0.2 refuse, and it's written exactly when
+		// there is more than one negotiation round (RBF) -- the one thing 0.2 cannot operate. The
+		// odd contribution fields are safe despite being load-bearing for RBF: this gate makes 0.2
+		// refuse the whole channel in that case, so no reader ever skips them when they matter.
+		let first_funding = Iterable(candidates.iter().take(1).map(|candidate| &candidate.funding));
+		let any_contribution = candidates.iter().any(|candidate| candidate.contribution.is_some());
+		let negotiated_candidates =
+			(candidates.len() > 1 || any_contribution).then(|| Iterable(candidates.iter()));
+		let is_rbf = candidates.len() + usize::from(funding_negotiation.is_some()) > 1;
+		let rbf_gate = is_rbf.then_some(());
+		write_tlv_fields!(writer, {
+			(1, funding_negotiation, upgradable_option),
+			(3, first_funding, required),
+			(5, self.pending_funding.sent_funding_txid, option),
+			(7, self.pending_funding.received_funding_txid, option),
+			(9, self.pending_funding.last_funding_feerate_sat_per_1000_weight, option),
+			(11, negotiated_candidates, option),
+			(13, negotiation_contribution, option),
+			(14, rbf_gate, option),
+		});
+		Ok(())
+	}
+}
+
+impl Readable for PendingFunding {
+	fn read<R: io::Read>(reader: &mut R) -> Result<Self, DecodeError> {
+		let mut funding_negotiation = None;
+		let mut legacy_negotiated_candidates: Option<Vec<FundingScope>> = None;
+		let mut sent_funding_txid = None;
+		let mut received_funding_txid = None;
+		let mut last_funding_feerate_sat_per_1000_weight = None;
+		let mut negotiated_candidates: Option<Vec<NegotiatedCandidate>> = None;
+		let mut negotiation_contribution: Option<FundingContribution> = None;
+		let mut rbf_gate: Option<()> = None;
+
+		read_tlv_fields!(reader, {
+			(1, funding_negotiation, upgradable_option),
+			(3, legacy_negotiated_candidates, optional_vec),
+			(5, sent_funding_txid, option),
+			(7, received_funding_txid, option),
+			(9, last_funding_feerate_sat_per_1000_weight, option),
+			(11, negotiated_candidates, optional_vec),
+			(13, negotiation_contribution, option),
+			(14, rbf_gate, option),
+		});
+
+		// TLV 11 (the candidate list, each funding bundled with its contribution) is authoritative
+		// when present. It is omitted for a single non-contributory splice (TLV 3 holds its
+		// funding) and for data written by LDK 0.2 (which only ever wrote TLV 3 and tracked no
+		// contributions); in both cases the candidates carry no contribution.
+		let negotiated_candidates = negotiated_candidates.unwrap_or_else(|| {
+			legacy_negotiated_candidates
+				.unwrap_or_default()
+				.into_iter()
+				.map(|funding| NegotiatedCandidate { funding, contribution: None })
+				.collect()
+		});
+		// An in-flight contribution is only written alongside a surviving negotiation round, so a
+		// contribution without one is invalid.
+		if funding_negotiation.is_none() && negotiation_contribution.is_some() {
+			return Err(DecodeError::InvalidValue);
+		}
+		// TLV 14 (the RBF gate) is written exactly when there is more than one negotiation round, so
+		// pre-RBF readers (LDK 0.2) refuse an RBF they cannot operate. Current reconstructs RBF state
+		// from the candidate list, but a gate inconsistent with that state is invalid.
+		let is_rbf = negotiated_candidates.len() + usize::from(funding_negotiation.is_some()) > 1;
+		if rbf_gate.is_some() != is_rbf {
+			return Err(DecodeError::InvalidValue);
+		}
+
+		Ok(PendingFunding {
+			funding_negotiation,
+			negotiation_contribution,
+			negotiated_candidates,
+			sent_funding_txid,
+			received_funding_txid,
+			last_funding_feerate_sat_per_1000_weight,
+		})
+	}
+}
 
 impl FundingNegotiation {
 	fn as_funding(&self) -> Option<&FundingScope> {
@@ -2904,6 +3173,21 @@ impl FundingNegotiation {
 			FundingNegotiation::AwaitingAck { .. } => None,
 			FundingNegotiation::ConstructingTransaction { funding, .. } => Some(funding),
 			FundingNegotiation::AwaitingSignatures { funding, .. } => Some(funding),
+		}
+	}
+
+	fn funding_feerate_sat_per_1000_weight(&self) -> u32 {
+		match self {
+			FundingNegotiation::AwaitingAck { context, .. } => {
+				context.funding_feerate_sat_per_1000_weight
+			},
+			FundingNegotiation::ConstructingTransaction {
+				funding_feerate_sat_per_1000_weight,
+				..
+			} => *funding_feerate_sat_per_1000_weight,
+			FundingNegotiation::AwaitingSignatures {
+				funding_feerate_sat_per_1000_weight, ..
+			} => *funding_feerate_sat_per_1000_weight,
 		}
 	}
 
@@ -2916,15 +3200,283 @@ impl FundingNegotiation {
 			FundingNegotiation::AwaitingSignatures { is_initiator, .. } => *is_initiator,
 		}
 	}
+	fn for_initiator<SP: SignerProvider, ES: EntropySource>(
+		funding: FundingScope, context: &ChannelContext<SP>,
+		funding_negotiation_context: FundingNegotiationContext, entropy_source: &ES,
+		holder_node_id: &PublicKey,
+	) -> (FundingNegotiation, Option<InteractiveTxMessageSend>) {
+		let funding_feerate_sat_per_1000_weight =
+			funding_negotiation_context.funding_feerate_sat_per_1000_weight;
+		let (interactive_tx_constructor, tx_msg_opt) = funding_negotiation_context
+			.into_interactive_tx_constructor(
+				context,
+				&funding,
+				entropy_source,
+				holder_node_id.clone(),
+			);
+		debug_assert!(tx_msg_opt.is_some());
+
+		(
+			FundingNegotiation::ConstructingTransaction {
+				funding,
+				funding_feerate_sat_per_1000_weight,
+				interactive_tx_constructor,
+			},
+			tx_msg_opt,
+		)
+	}
+
+	fn for_acceptor<SP: SignerProvider, ES: EntropySource>(
+		funding: FundingScope, context: &ChannelContext<SP>, entropy_source: &ES,
+		holder_node_id: &PublicKey, our_funding_contribution: SignedAmount,
+		prev_funding_input: SharedOwnedInput, locktime: u32, feerate_sat_per_1000_weight: u32,
+		our_funding_inputs: Vec<ConfirmedUtxo>, our_funding_outputs: Vec<TxOut>,
+	) -> FundingNegotiation {
+		let funding_negotiation_context = FundingNegotiationContext {
+			is_initiator: false,
+			our_funding_contribution,
+			funding_tx_locktime: LockTime::from_consensus(locktime),
+			funding_feerate_sat_per_1000_weight: feerate_sat_per_1000_weight,
+			shared_funding_input: Some(prev_funding_input),
+			our_funding_inputs,
+			our_funding_outputs,
+		};
+
+		let (interactive_tx_constructor, first_message) = funding_negotiation_context
+			.into_interactive_tx_constructor(
+				context,
+				&funding,
+				entropy_source,
+				holder_node_id.clone(),
+			);
+		debug_assert!(first_message.is_none());
+
+		FundingNegotiation::ConstructingTransaction {
+			funding,
+			funding_feerate_sat_per_1000_weight: feerate_sat_per_1000_weight,
+			interactive_tx_constructor,
+		}
+	}
 }
 
 impl PendingFunding {
+	/// Whether our contributions form a suffix of the negotiated candidates: once a round includes
+	/// our contribution, every later round carries it forward (so the splice intention is never
+	/// lost).
+	fn contributions_form_suffix(&self) -> bool {
+		self.negotiated_candidates
+			.iter()
+			.skip_while(|candidate| candidate.contribution.is_none())
+			.all(|candidate| candidate.contribution.is_some())
+	}
+
+	fn awaiting_ack_context(
+		&self, msg_name: &str,
+	) -> Result<(&FundingNegotiationContext, &PublicKey), ChannelError> {
+		match &self.funding_negotiation {
+			Some(FundingNegotiation::AwaitingAck { context, new_holder_funding_key }) => {
+				Ok((context, new_holder_funding_key))
+			},
+			Some(FundingNegotiation::ConstructingTransaction { .. })
+			| Some(FundingNegotiation::AwaitingSignatures { .. }) => Err(ChannelError::WarnAndDisconnect(
+				format!("Got unexpected {}; funding negotiation already in progress", msg_name,),
+			)),
+			None => Err(ChannelError::Ignore(format!(
+				"Got unexpected {}; no funding negotiation in progress",
+				msg_name,
+			))),
+		}
+	}
+
+	fn take_awaiting_ack_context(
+		&mut self, msg_name: &str,
+	) -> Result<FundingNegotiationContext, ChannelError> {
+		match self.funding_negotiation.take() {
+			Some(FundingNegotiation::AwaitingAck { context, .. }) => Ok(context),
+			Some(other) => {
+				self.funding_negotiation = Some(other);
+				Err(ChannelError::WarnAndDisconnect(format!(
+					"Got unexpected {}; funding negotiation already in progress",
+					msg_name,
+				)))
+			},
+			None => Err(ChannelError::Ignore(format!(
+				"Got unexpected {}; no funding negotiation in progress",
+				msg_name,
+			))),
+		}
+	}
+
+	/// Returns the minimum feerate for RBF attempts given a previous feerate.
+	///
+	/// The spec (tx_init_rbf) requires the new feerate to be >= the maximum of 25/24 of the
+	/// previous feerate and the previous feerate + 25 sat/kwu. The flat +25 sat/kwu increment
+	/// ensures BIP125's relay requirement of an absolute fee increase is satisfied at low feerates
+	/// where the multiplicative 25/24 rule alone would be insufficient.
+	fn min_rbf_feerate_above(prev_feerate: u32) -> FeeRate {
+		let flat_increment = (prev_feerate as u64).saturating_add(25);
+		let spec_increment = (prev_feerate as u64) * 25 / 24;
+		FeeRate::from_sat_per_kwu(cmp::max(flat_increment, spec_increment))
+	}
+
+	/// The minimum feerate a new contribution must pay to replace the pending splice via RBF,
+	/// derived from the most recent round's feerate:
+	/// - `last_funding_feerate_sat_per_1000_weight`: from a completed but unlocked negotiation
+	/// - the `funding_negotiation` feerate: from an in-progress negotiation
+	///
+	/// Returns `None` when neither feerate is known. The feerate is only persisted by LDK 0.3+,
+	/// so its absence means the splice was last written by an older version (negotiated there, or
+	/// round-tripped 0.3 -> 0.2 -> 0.3), in which case the pending splice cannot be RBF'd.
+	fn min_rbf_feerate(&self) -> Option<FeeRate> {
+		self.last_funding_feerate_sat_per_1000_weight
+			.or_else(|| {
+				self.funding_negotiation.as_ref().map(|n| n.funding_feerate_sat_per_1000_weight())
+			})
+			.map(Self::min_rbf_feerate_above)
+	}
+
+	/// After several RBF attempts, checks that the feerate is high enough to confirm. Returns
+	/// `true` if the feerate is sufficient or the threshold hasn't been reached.
+	///
+	/// The spec requires: "MUST set a high enough feerate to ensure quick confirmation."
+	fn is_rbf_feerate_sufficient<F: FeeEstimator>(
+		&self, feerate_sat_per_kw: u32, fee_estimator: &LowerBoundedFeeEstimator<F>,
+	) -> bool {
+		const MAX_LOW_FEERATE_RBF_ATTEMPTS: usize = 10;
+		if self.negotiated_candidates.len() <= MAX_LOW_FEERATE_RBF_ATTEMPTS {
+			return true;
+		}
+		let min_feerate =
+			fee_estimator.bounded_sat_per_1000_weight(ConfirmationTarget::NonAnchorChannelFee);
+		feerate_sat_per_kw >= min_feerate
+	}
+
+	/// All stored contributions: those of the negotiated candidates followed by the in-flight
+	/// negotiation round's, if any.
+	fn contributions(&self) -> impl Iterator<Item = &FundingContribution> + '_ {
+		self.negotiated_candidates
+			.iter()
+			.filter_map(|candidate| candidate.contribution.as_ref())
+			.chain(self.negotiation_contribution.as_ref())
+	}
+
+	fn contributed_inputs(&self) -> impl Iterator<Item = bitcoin::OutPoint> + '_ {
+		self.contributions().flat_map(|c| c.contributed_inputs())
+	}
+
+	fn contributed_outputs(&self) -> impl Iterator<Item = &bitcoin::Script> + '_ {
+		self.contributions().flat_map(|c| c.contributed_outputs())
+	}
+
+	fn prior_contributed_inputs(&self) -> impl Iterator<Item = bitcoin::OutPoint> + '_ {
+		self.negotiated_candidates
+			.iter()
+			.filter_map(|candidate| candidate.contribution.as_ref())
+			.flat_map(|c| c.contributed_inputs())
+	}
+
+	fn prior_contributed_outputs(&self) -> impl Iterator<Item = &bitcoin::Script> + '_ {
+		self.negotiated_candidates
+			.iter()
+			.filter_map(|candidate| candidate.contribution.as_ref())
+			.flat_map(|c| c.contributed_outputs())
+	}
+
+	/// Our most recent contribution across rounds, including any round still under negotiation.
+	fn latest_contribution(&self) -> Option<&FundingContribution> {
+		self.negotiation_contribution.as_ref().or_else(|| {
+			self.negotiated_candidates.last().and_then(|candidate| candidate.contribution.as_ref())
+		})
+	}
+
+	fn to_details<SP: SignerProvider>(
+		&self, context: &ChannelContext<SP>, best_block_height: u32,
+	) -> SpliceDetails {
+		let mut candidates: Vec<SpliceCandidateDetails> = self
+			.negotiated_candidates
+			.iter()
+			.map(|candidate| SpliceCandidateDetails {
+				contribution: candidate.contribution.clone(),
+				status: SpliceCandidateStatus::Negotiated {
+					txid: candidate
+						.funding
+						.get_funding_txid()
+						.expect("negotiated candidates should have a funding txid"),
+					new_channel_value_satoshis: candidate.funding.get_value_satoshis(),
+				},
+			})
+			.collect();
+
+		// The round currently under negotiation, if any, follows the negotiated candidates.
+		if let Some(funding_negotiation) = self.funding_negotiation.as_ref() {
+			let is_initiator = funding_negotiation.is_initiator();
+			let funding_feerate_sat_per_1000_weight =
+				funding_negotiation.funding_feerate_sat_per_1000_weight();
+			let status = match funding_negotiation {
+				FundingNegotiation::AwaitingAck { .. } => SpliceCandidateStatus::AwaitingAck {
+					is_initiator,
+					funding_feerate_sat_per_1000_weight,
+				},
+				FundingNegotiation::ConstructingTransaction { funding, .. } => {
+					SpliceCandidateStatus::ConstructingTransaction {
+						is_initiator,
+						funding_feerate_sat_per_1000_weight,
+						new_channel_value_satoshis: funding.get_value_satoshis(),
+					}
+				},
+				FundingNegotiation::AwaitingSignatures { funding, .. } => {
+					SpliceCandidateStatus::AwaitingSignatures {
+						is_initiator,
+						funding_feerate_sat_per_1000_weight,
+						new_channel_value_satoshis: funding.get_value_satoshis(),
+						txid: funding
+							.get_funding_txid()
+							.expect("a splice awaiting signatures should have a funding txid"),
+					}
+				},
+			};
+			candidates.push(SpliceCandidateDetails {
+				contribution: self.negotiation_contribution.clone(),
+				status,
+			});
+		}
+		// At most one candidate can confirm, as they all double-spend the same input. A zero-conf
+		// splice is locked (we send `splice_locked`) before it has any confirmations, so also report
+		// a candidate we have locked even at zero confirmations.
+		let confirmed_candidate = self.negotiated_candidates.iter().find_map(|candidate| {
+			let confirmations = candidate.funding.get_funding_tx_confirmations(best_block_height);
+			let txid = candidate
+				.funding
+				.get_funding_txid()
+				.expect("negotiated candidates should have a funding txid");
+			// The `splice_locked` we sent always refers to the confirmed candidate, as it is
+			// cleared if that candidate is ever unconfirmed by a reorg.
+			let splice_locked_sent = self.sent_funding_txid == Some(txid);
+			if confirmations == 0 && !splice_locked_sent {
+				return None;
+			}
+			Some(ConfirmedSpliceCandidate {
+				txid,
+				confirmations,
+				confirmations_required: context
+					.minimum_depth(&candidate.funding)
+					.expect("set for a ready channel"),
+				splice_locked_sent,
+			})
+		});
+		SpliceDetails {
+			candidates,
+			confirmed_candidate,
+			received_splice_locked_txid: self.received_funding_txid,
+		}
+	}
+
 	fn check_get_splice_locked<SP: SignerProvider>(
 		&mut self, context: &ChannelContext<SP>, confirmed_funding_index: usize, height: u32,
 	) -> Option<msgs::SpliceLocked> {
 		debug_assert!(confirmed_funding_index < self.negotiated_candidates.len());
 
-		let funding = &self.negotiated_candidates[confirmed_funding_index];
+		let funding = &self.negotiated_candidates[confirmed_funding_index].funding;
 		if !context.check_funding_meets_minimum_depth(funding, height) {
 			return None;
 		}
@@ -2952,54 +3504,26 @@ impl PendingFunding {
 }
 
 #[derive(Debug)]
-pub(crate) struct SpliceInstructions {
-	adjusted_funding_contribution: SignedAmount,
-	our_funding_inputs: Vec<FundingTxInput>,
-	our_funding_outputs: Vec<TxOut>,
-	change_script: Option<ScriptBuf>,
-	funding_feerate_per_kw: u32,
-	locktime: u32,
-}
-
-impl SpliceInstructions {
-	fn into_contributed_inputs_and_outputs(self) -> (Vec<bitcoin::OutPoint>, Vec<TxOut>) {
-		(
-			self.our_funding_inputs.into_iter().map(|input| input.utxo.outpoint).collect(),
-			self.our_funding_outputs,
-		)
-	}
-}
-
-impl_writeable_tlv_based!(SpliceInstructions, {
-	(1, adjusted_funding_contribution, required),
-	(3, our_funding_inputs, required_vec),
-	(5, our_funding_outputs, required_vec),
-	(7, change_script, option),
-	(9, funding_feerate_per_kw, required),
-	(11, locktime, required),
-});
-
-#[derive(Debug)]
 pub(crate) enum QuiescentAction {
-	Splice(SpliceInstructions),
-	#[cfg(any(test, fuzzing))]
+	Splice {
+		contribution: FundingContribution,
+		locktime: LockTime,
+	},
+	#[cfg(any(test, fuzzing, feature = "_test_utils"))]
 	DoNothing,
+}
+
+pub(super) enum QuiescentError {
+	DoNothing,
+	DiscardFunding { inputs: Vec<bitcoin::OutPoint>, outputs: Vec<bitcoin::ScriptBuf> },
+	FailSplice(SpliceFundingFailed, NegotiationFailureReason),
 }
 
 pub(crate) enum StfuResponse {
 	Stfu(msgs::Stfu),
 	SpliceInit(msgs::SpliceInit),
+	TxInitRbf(msgs::TxInitRbf),
 }
-
-#[cfg(any(test, fuzzing))]
-impl_writeable_tlv_based_enum_upgradable!(QuiescentAction,
-	(0, DoNothing) => {},
-	{1, Splice} => (),
-);
-#[cfg(not(any(test, fuzzing)))]
-impl_writeable_tlv_based_enum_upgradable!(QuiescentAction,,
-	{1, Splice} => (),
-);
 
 /// Wrapper around a [`Transaction`] useful for caching the result of [`Transaction::compute_txid`].
 struct ConfirmedTransaction<'a> {
@@ -3026,7 +3550,6 @@ impl<'a> From<&'a Transaction> for ConfirmedTransaction<'a> {
 }
 
 /// Contains everything about the channel including state, and various flags.
-#[cfg_attr(test, derive(Debug))]
 pub(super) struct ChannelContext<SP: SignerProvider> {
 	config: LegacyChannelConfig,
 
@@ -3062,7 +3585,7 @@ pub(super) struct ChannelContext<SP: SignerProvider> {
 
 	latest_monitor_update_id: u64,
 
-	holder_signer: ChannelSignerType<SP>,
+	holder_signer: SP::EcdsaSigner,
 	shutdown_scriptpubkey: Option<ShutdownScript>,
 	destination_script: ScriptBuf,
 
@@ -3186,6 +3709,9 @@ pub(super) struct ChannelContext<SP: SignerProvider> {
 	/// We use this to close if funding is never broadcasted.
 	pub(super) channel_creation_height: u32,
 
+	#[cfg(any(test, feature = "_test_utils"))]
+	pub(crate) counterparty_dust_limit_satoshis: u64,
+	#[cfg(not(any(test, feature = "_test_utils")))]
 	counterparty_dust_limit_satoshis: u64,
 
 	#[cfg(any(test, feature = "_test_utils"))]
@@ -3248,6 +3774,12 @@ pub(super) struct ChannelContext<SP: SignerProvider> {
 	///
 	/// See-also <https://github.com/lightningnetwork/lnd/issues/4006>
 	pub workaround_lnd_bug_4006: Option<msgs::ChannelReady>,
+
+	/// The `my_current_funding_locked` txid included in our `channel_reestablish` for the current
+	/// reconnect, if any. We track this as we cannot tell what was included after we've already
+	/// sent it, as it's possible it was unconfirmed at the time we sent it, but confirmed shortly
+	/// after.
+	funding_locked_txid_sent_in_reestablish: Option<Txid>,
 
 	/// An option set when we wish to track how many ticks have elapsed while waiting for a response
 	/// from our counterparty after entering specific states. If the peer has yet to respond after
@@ -3315,6 +3847,13 @@ pub(super) struct ChannelContext<SP: SignerProvider> {
 	pub interactive_tx_signing_session: Option<InteractiveTxSigningSession>,
 }
 
+#[cfg(test)]
+impl<SP: SignerProvider> fmt::Debug for ChannelContext<SP> {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.debug_struct("ChannelContext").finish()
+	}
+}
+
 /// A channel struct implementing this trait can receive an initial counterparty commitment
 /// transaction signature.
 trait InitialRemoteCommitmentReceiver<SP: SignerProvider> {
@@ -3354,7 +3893,7 @@ trait InitialRemoteCommitmentReceiver<SP: SignerProvider> {
 	#[rustfmt::skip]
 	fn initial_commitment_signed<L: Logger>(
 		&mut self, channel_id: ChannelId, counterparty_signature: Signature, holder_commitment_point: &mut HolderCommitmentPoint,
-		best_block: BestBlock, signer_provider: &SP, logger: &L,
+		best_block: BlockLocator, signer_provider: &SP, logger: &L,
 	) -> Result<(ChannelMonitor<SP::EcdsaSigner>, CommitmentTransaction), ChannelError> {
 		let initial_commitment_tx = match self.check_counterparty_commitment_signature(&counterparty_signature, holder_commitment_point, logger) {
 			Ok(res) => res,
@@ -3390,7 +3929,7 @@ trait InitialRemoteCommitmentReceiver<SP: SignerProvider> {
 			&self.funding().counterparty_funding_pubkey()
 		);
 
-		if context.holder_signer.as_ref().validate_holder_commitment(&holder_commitment_tx, Vec::new()).is_err() {
+		if context.holder_signer.validate_holder_commitment(&holder_commitment_tx, Vec::new()).is_err() {
 			return Err(ChannelError::close("Failed to validate our commitment".to_owned()));
 		}
 
@@ -3531,184 +4070,277 @@ impl<SP: SignerProvider> InitialRemoteCommitmentReceiver<SP> for FundedChannel<S
 }
 
 impl<SP: SignerProvider> ChannelContext<SP> {
-	#[rustfmt::skip]
 	fn new_for_inbound_channel<'a, ES: EntropySource, F: FeeEstimator, L: Logger>(
-		fee_estimator: &'a LowerBoundedFeeEstimator<F>,
-		entropy_source: &'a ES,
-		signer_provider: &'a SP,
-		counterparty_node_id: PublicKey,
-		their_features: &'a InitFeatures,
-		user_id: u128,
-		config: &'a UserConfig,
-		current_chain_height: u32,
-		logger: &'a L,
-		is_0conf: bool,
-		our_funding_satoshis: u64,
-		counterparty_pubkeys: ChannelPublicKeys,
-		channel_type: ChannelTypeFeatures,
-		holder_selected_channel_reserve_satoshis: u64,
-		msg_channel_reserve_satoshis: u64,
-		msg_push_msat: u64,
-		open_channel_fields: msgs::CommonOpenChannelFields,
+		fee_estimator: &'a LowerBoundedFeeEstimator<F>, entropy_source: &'a ES,
+		signer_provider: &'a SP, counterparty_node_id: PublicKey, their_features: &'a InitFeatures,
+		user_id: u128, config: &'a UserConfig, current_chain_height: u32, logger: &'a L,
+		trusted_channel_features: Option<TrustedChannelFeatures>, our_funding_satoshis: u64,
+		counterparty_pubkeys: ChannelPublicKeys, channel_type: ChannelTypeFeatures,
+		holder_selected_channel_reserve_satoshis: u64, msg_channel_reserve_satoshis: u64,
+		msg_push_msat: u64, open_channel_fields: msgs::CommonOpenChannelFields,
 	) -> Result<(FundingScope, ChannelContext<SP>), ChannelError> {
-		let logger = WithContext::from(logger, Some(counterparty_node_id), Some(open_channel_fields.temporary_channel_id), None);
-		let announce_for_forwarding = if (open_channel_fields.channel_flags & 1) == 1 { true } else { false };
+		let logger = WithContext::from(
+			logger,
+			Some(counterparty_node_id),
+			Some(open_channel_fields.temporary_channel_id),
+			None,
+		);
+		let announce_for_forwarding =
+			if (open_channel_fields.channel_flags & 1) == 1 { true } else { false };
 
-		let channel_value_satoshis = our_funding_satoshis.saturating_add(open_channel_fields.funding_satoshis);
+		let channel_value_satoshis =
+			our_funding_satoshis.saturating_add(open_channel_fields.funding_satoshis);
+		if channel_value_satoshis < MIN_CHANNEL_VALUE_SATOSHIS {
+			return Err(ChannelError::close(format!(
+				"Channel value must be at least 1000 satoshis. It was {channel_value_satoshis}",
+			)));
+		}
 
 		let channel_keys_id = signer_provider.generate_channel_keys_id(true, user_id);
 		let holder_signer = signer_provider.derive_channel_signer(channel_keys_id);
 
 		if config.channel_handshake_config.our_to_self_delay < BREAKDOWN_TIMEOUT {
-			return Err(ChannelError::close(format!("Configured with an unreasonable our_to_self_delay ({}) putting user funds at risks. It must be greater than {}", config.channel_handshake_config.our_to_self_delay, BREAKDOWN_TIMEOUT)));
+			return Err(ChannelError::close(format!(
+				"Configured with an unreasonable our_to_self_delay ({}) putting user funds at risks. It must be greater than {BREAKDOWN_TIMEOUT}",
+				config.channel_handshake_config.our_to_self_delay
+			)));
 		}
 
-		// Check sanity of message fields:
-		if channel_value_satoshis > config.channel_handshake_limits.max_funding_satoshis {
-			return Err(ChannelError::close(format!(
-				"Per our config, funding must be at most {}. It was {}. Peer contribution: {}. Our contribution: {}",
-				config.channel_handshake_limits.max_funding_satoshis, channel_value_satoshis,
-				open_channel_fields.funding_satoshis, our_funding_satoshis)));
-		}
 		if channel_value_satoshis >= TOTAL_BITCOIN_SUPPLY_SATOSHIS {
-			return Err(ChannelError::close(format!("Funding must be smaller than the total bitcoin supply. It was {}", channel_value_satoshis)));
+			return Err(ChannelError::close(format!(
+				"Funding must be smaller than the total bitcoin supply. It was {channel_value_satoshis}"
+			)));
+		}
+		if !channel_type.supports_anchors_zero_fee_htlc_tx()
+			&& !channel_type.supports_anchor_zero_fee_commitments()
+			&& holder_selected_channel_reserve_satoshis == 0
+		{
+			return Err(ChannelError::close(
+				"0-reserve is not allowed on legacy channels".to_owned(),
+			));
 		}
 		if msg_channel_reserve_satoshis > channel_value_satoshis {
-			return Err(ChannelError::close(format!("Bogus channel_reserve_satoshis ({}). Must be no greater than channel_value_satoshis: {}", msg_channel_reserve_satoshis, channel_value_satoshis)));
+			return Err(ChannelError::close(format!(
+				"Bogus channel_reserve_satoshis ({msg_channel_reserve_satoshis}). Must be no greater than channel_value_satoshis: {channel_value_satoshis}"
+			)));
 		}
-		let full_channel_value_msat = (channel_value_satoshis - msg_channel_reserve_satoshis) * 1000;
+		let full_channel_value_msat =
+			(channel_value_satoshis - msg_channel_reserve_satoshis) * 1000;
 		if msg_push_msat > full_channel_value_msat {
-			return Err(ChannelError::close(format!("push_msat {} was larger than channel amount minus reserve ({})", msg_push_msat, full_channel_value_msat)));
+			return Err(ChannelError::close(format!(
+				"push_msat {msg_push_msat} was larger than channel amount minus reserve ({full_channel_value_msat})"
+			)));
 		}
 		if open_channel_fields.dust_limit_satoshis > channel_value_satoshis {
-			return Err(ChannelError::close(format!("dust_limit_satoshis {} was larger than channel_value_satoshis {}. Peer never wants payout outputs?", open_channel_fields.dust_limit_satoshis, channel_value_satoshis)));
+			return Err(ChannelError::close(format!(
+				"dust_limit_satoshis {} was larger than channel_value_satoshis {channel_value_satoshis}. Peer never wants payout outputs?",
+				open_channel_fields.dust_limit_satoshis
+			)));
 		}
 		if open_channel_fields.htlc_minimum_msat >= full_channel_value_msat {
-			return Err(ChannelError::close(format!("Minimum htlc value ({}) was larger than full channel value ({})", open_channel_fields.htlc_minimum_msat, full_channel_value_msat)));
+			return Err(ChannelError::close(format!(
+				"Minimum htlc value ({}) was larger than full channel value ({full_channel_value_msat})",
+				open_channel_fields.htlc_minimum_msat
+			)));
 		}
-		FundedChannel::<SP>::check_remote_fee(&channel_type, fee_estimator, open_channel_fields.commitment_feerate_sat_per_1000_weight, None, &&logger)?;
+		FundedChannel::<SP>::check_remote_fee(
+			&channel_type,
+			fee_estimator,
+			open_channel_fields.commitment_feerate_sat_per_1000_weight,
+			None,
+			&&logger,
+		)?;
 
-		let max_counterparty_selected_contest_delay = u16::min(config.channel_handshake_limits.their_to_self_delay, MAX_LOCAL_BREAKDOWN_TIMEOUT);
+		let max_counterparty_selected_contest_delay = u16::min(
+			config.channel_handshake_limits.their_to_self_delay,
+			MAX_LOCAL_BREAKDOWN_TIMEOUT,
+		);
 		if open_channel_fields.to_self_delay > max_counterparty_selected_contest_delay {
-			return Err(ChannelError::close(format!("They wanted our payments to be delayed by a needlessly long period. Upper limit: {}. Actual: {}", max_counterparty_selected_contest_delay, open_channel_fields.to_self_delay)));
+			return Err(ChannelError::close(format!(
+				"They wanted our payments to be delayed by a needlessly long period. Upper limit: {max_counterparty_selected_contest_delay}. Actual: {}",
+				open_channel_fields.to_self_delay
+			)));
 		}
 		if open_channel_fields.max_accepted_htlcs < 1 {
-			return Err(ChannelError::close("0 max_accepted_htlcs makes for a useless channel".to_owned()));
+			return Err(ChannelError::close(
+				"0 max_accepted_htlcs makes for a useless channel".to_owned(),
+			));
 		}
 		if open_channel_fields.max_accepted_htlcs > max_htlcs(&channel_type) {
-			return Err(ChannelError::close(format!("max_accepted_htlcs was {}. It must not be larger than {}", open_channel_fields.max_accepted_htlcs, max_htlcs(&channel_type))));
+			return Err(ChannelError::close(format!(
+				"max_accepted_htlcs was {}. It must not be larger than {}",
+				open_channel_fields.max_accepted_htlcs,
+				max_htlcs(&channel_type)
+			)));
 		}
 
 		// Now check against optional parameters as set by config...
 		if channel_value_satoshis < config.channel_handshake_limits.min_funding_satoshis {
-			return Err(ChannelError::close(format!("Funding satoshis ({}) is less than the user specified limit ({})", channel_value_satoshis, config.channel_handshake_limits.min_funding_satoshis)));
+			return Err(ChannelError::close(format!(
+				"Funding satoshis ({channel_value_satoshis}) is less than the user specified limit ({})",
+				config.channel_handshake_limits.min_funding_satoshis
+			)));
 		}
-		if open_channel_fields.htlc_minimum_msat > config.channel_handshake_limits.max_htlc_minimum_msat {
-			return Err(ChannelError::close(format!("htlc_minimum_msat ({}) is higher than the user specified limit ({})", open_channel_fields.htlc_minimum_msat, config.channel_handshake_limits.max_htlc_minimum_msat)));
+		if open_channel_fields.htlc_minimum_msat
+			> config.channel_handshake_limits.max_htlc_minimum_msat
+		{
+			return Err(ChannelError::close(format!(
+				"htlc_minimum_msat ({}) is higher than the user specified limit ({})",
+				open_channel_fields.htlc_minimum_msat,
+				config.channel_handshake_limits.max_htlc_minimum_msat
+			)));
 		}
-		if open_channel_fields.max_htlc_value_in_flight_msat < config.channel_handshake_limits.min_max_htlc_value_in_flight_msat {
-			return Err(ChannelError::close(format!("max_htlc_value_in_flight_msat ({}) is less than the user specified limit ({})", open_channel_fields.max_htlc_value_in_flight_msat, config.channel_handshake_limits.min_max_htlc_value_in_flight_msat)));
+		if open_channel_fields.max_htlc_value_in_flight_msat
+			< config.channel_handshake_limits.min_max_htlc_value_in_flight_msat
+		{
+			return Err(ChannelError::close(format!(
+				"max_htlc_value_in_flight_msat ({}) is less than the user specified limit ({})",
+				open_channel_fields.max_htlc_value_in_flight_msat,
+				config.channel_handshake_limits.min_max_htlc_value_in_flight_msat
+			)));
 		}
-		if msg_channel_reserve_satoshis > config.channel_handshake_limits.max_channel_reserve_satoshis {
-			return Err(ChannelError::close(format!("channel_reserve_satoshis ({}) is higher than the user specified limit ({})", msg_channel_reserve_satoshis, config.channel_handshake_limits.max_channel_reserve_satoshis)));
+		if msg_channel_reserve_satoshis
+			> config.channel_handshake_limits.max_channel_reserve_satoshis
+		{
+			return Err(ChannelError::close(format!(
+				"channel_reserve_satoshis ({msg_channel_reserve_satoshis}) is higher than the user specified limit ({})",
+				config.channel_handshake_limits.max_channel_reserve_satoshis
+			)));
 		}
-		if open_channel_fields.max_accepted_htlcs < config.channel_handshake_limits.min_max_accepted_htlcs {
-			return Err(ChannelError::close(format!("max_accepted_htlcs ({}) is less than the user specified limit ({})", open_channel_fields.max_accepted_htlcs, config.channel_handshake_limits.min_max_accepted_htlcs)));
+		if open_channel_fields.max_accepted_htlcs
+			< config.channel_handshake_limits.min_max_accepted_htlcs
+		{
+			return Err(ChannelError::close(format!(
+				"max_accepted_htlcs ({}) is less than the user specified limit ({})",
+				open_channel_fields.max_accepted_htlcs,
+				config.channel_handshake_limits.min_max_accepted_htlcs
+			)));
 		}
 		if open_channel_fields.dust_limit_satoshis < MIN_CHAN_DUST_LIMIT_SATOSHIS {
-			return Err(ChannelError::close(format!("dust_limit_satoshis ({}) is less than the implementation limit ({})", open_channel_fields.dust_limit_satoshis, MIN_CHAN_DUST_LIMIT_SATOSHIS)));
+			return Err(ChannelError::close(format!(
+				"dust_limit_satoshis ({}) is less than the implementation limit ({MIN_CHAN_DUST_LIMIT_SATOSHIS})",
+				open_channel_fields.dust_limit_satoshis
+			)));
 		}
-		if open_channel_fields.dust_limit_satoshis >  MAX_CHAN_DUST_LIMIT_SATOSHIS {
-			return Err(ChannelError::close(format!("dust_limit_satoshis ({}) is greater than the implementation limit ({})", open_channel_fields.dust_limit_satoshis, MAX_CHAN_DUST_LIMIT_SATOSHIS)));
+
+		let max_chan_dust_limit_satoshis = if channel_type.supports_anchors_zero_fee_htlc_tx()
+			|| channel_type.supports_anchor_zero_fee_commitments()
+		{
+			MAX_CHAN_DUST_LIMIT_SATOSHIS
+		} else {
+			MAX_LEGACY_CHAN_DUST_LIMIT_SATOSHIS
+		};
+		if open_channel_fields.dust_limit_satoshis > max_chan_dust_limit_satoshis {
+			return Err(ChannelError::close(format!(
+				"dust_limit_satoshis ({}) is greater than the implementation limit ({max_chan_dust_limit_satoshis})",
+				open_channel_fields.dust_limit_satoshis
+			)));
 		}
 
 		// Convert things into internal flags and prep our state:
 
 		if config.channel_handshake_limits.force_announced_channel_preference {
 			if config.channel_handshake_config.announce_for_forwarding != announce_for_forwarding {
-				return Err(ChannelError::close("Peer tried to open channel but their announcement preference is different from ours".to_owned()));
+				return Err(ChannelError::close(String::from(
+					"Peer tried to open channel but their announcement preference is different from ours"
+				)));
 			}
 		}
 
-		if holder_selected_channel_reserve_satoshis < MIN_CHAN_DUST_LIMIT_SATOSHIS {
+		if holder_selected_channel_reserve_satoshis < MIN_CHAN_DUST_LIMIT_SATOSHIS
+			&& holder_selected_channel_reserve_satoshis != 0
+		{
 			// Protocol level safety check in place, although it should never happen because
-			// of `MIN_THEIR_CHAN_RESERVE_SATOSHIS`
-			return Err(ChannelError::close(format!("Suitable channel reserve not found. remote_channel_reserve was ({}). dust_limit_satoshis is ({}).", holder_selected_channel_reserve_satoshis, MIN_CHAN_DUST_LIMIT_SATOSHIS)));
+			// of `MIN_THEIR_CHAN_RESERVE_SATOSHIS` and `MIN_CHANNEL_VALUE_SATOSHIS`
+			return Err(ChannelError::close(format!(
+				"Suitable channel reserve not found. remote_channel_reserve was ({holder_selected_channel_reserve_satoshis}). dust_limit_satoshis is ({MIN_CHAN_DUST_LIMIT_SATOSHIS})."
+			)));
 		}
 		if holder_selected_channel_reserve_satoshis * 1000 >= full_channel_value_msat {
-			return Err(ChannelError::close(format!("Suitable channel reserve not found. remote_channel_reserve was ({})msats. Channel value is ({} - {})msats.", holder_selected_channel_reserve_satoshis * 1000, full_channel_value_msat, msg_push_msat)));
+			return Err(ChannelError::close(format!(
+				"Suitable channel reserve not found. remote_channel_reserve was ({})msats. Channel value is ({full_channel_value_msat} - {msg_push_msat})msats.",
+				holder_selected_channel_reserve_satoshis * 1000
+			)));
 		}
 		if msg_channel_reserve_satoshis < MIN_CHAN_DUST_LIMIT_SATOSHIS {
-			log_debug!(logger, "channel_reserve_satoshis ({}) is smaller than our dust limit ({}). We can broadcast stale states without any risk, implying this channel is very insecure for our counterparty.",
-				msg_channel_reserve_satoshis, MIN_CHAN_DUST_LIMIT_SATOSHIS);
+			log_debug!(
+				logger,
+				"channel_reserve_satoshis ({msg_channel_reserve_satoshis}) is smaller than our dust limit ({MIN_CHAN_DUST_LIMIT_SATOSHIS}). We can broadcast \
+				stale states without any risk, implying this channel is very insecure for our counterparty.");
 		}
-		if holder_selected_channel_reserve_satoshis < open_channel_fields.dust_limit_satoshis {
-			return Err(ChannelError::close(format!("Dust limit ({}) too high for the channel reserve we require the remote to keep ({})", open_channel_fields.dust_limit_satoshis, holder_selected_channel_reserve_satoshis)));
+		if holder_selected_channel_reserve_satoshis < open_channel_fields.dust_limit_satoshis
+			&& holder_selected_channel_reserve_satoshis != 0
+		{
+			return Err(ChannelError::close(format!(
+				"Dust limit ({}) too high for the channel reserve we require the remote to keep ({holder_selected_channel_reserve_satoshis})",
+				open_channel_fields.dust_limit_satoshis
+			)));
 		}
 
 		// v1 channel opens set `our_funding_satoshis` to 0, and v2 channel opens set `msg_push_msat` to 0.
 		debug_assert!(our_funding_satoshis == 0 || msg_push_msat == 0);
 		let value_to_self_msat = our_funding_satoshis * 1000 + msg_push_msat;
 
-		// check if the funder's amount for the initial commitment tx is sufficient
-		// for full fee payment plus a few HTLCs to ensure the channel will be useful.
-		let funders_amount_msat = open_channel_fields.funding_satoshis * 1000 - msg_push_msat;
-		let commit_tx_fee_sat = SpecTxBuilder {}.commit_tx_fee_sat(open_channel_fields.commitment_feerate_sat_per_1000_weight, MIN_AFFORDABLE_HTLC_COUNT, &channel_type);
-		// Subtract any non-HTLC outputs from the remote balance
-		let (_, remote_balance_before_fee_msat) = SpecTxBuilder {}.subtract_non_htlc_outputs(false, value_to_self_msat, funders_amount_msat, &channel_type);
-		if remote_balance_before_fee_msat / 1000 < commit_tx_fee_sat {
-			return Err(ChannelError::close(format!("Funding amount ({} sats) can't even pay fee for initial commitment transaction fee of {} sats.", funders_amount_msat / 1000, commit_tx_fee_sat)));
-		}
-
-		let to_remote_satoshis = remote_balance_before_fee_msat / 1000 - commit_tx_fee_sat;
-		// While it's reasonable for us to not meet the channel reserve initially (if they don't
-		// want to push much to us), our counterparty should always have more than our reserve.
-		if to_remote_satoshis < holder_selected_channel_reserve_satoshis {
-			return Err(ChannelError::close("Insufficient funding amount for initial reserve".to_owned()));
-		}
-
-		let counterparty_shutdown_scriptpubkey = if their_features.supports_upfront_shutdown_script() {
-			match &open_channel_fields.shutdown_scriptpubkey {
-				&Some(ref script) => {
-					// Peer is signaling upfront_shutdown and has opt-out with a 0-length script. We don't enforce anything
-					if script.len() == 0 {
-						None
-					} else {
-						if !script::is_bolt2_compliant(&script, their_features) {
-							return Err(ChannelError::close(format!("Peer is signaling upfront_shutdown but has provided an unacceptable scriptpubkey format: {}", script)))
+		let counterparty_shutdown_scriptpubkey =
+			if their_features.supports_upfront_shutdown_script() {
+				match &open_channel_fields.shutdown_scriptpubkey {
+					&Some(ref script) => {
+						// Peer is signaling upfront_shutdown and has opt-out with a 0-length script. We don't enforce anything
+						if script.len() == 0 {
+							None
+						} else {
+							if !script::is_bolt2_compliant(&script, their_features) {
+								return Err(ChannelError::close(format!(
+								"Peer is signaling upfront_shutdown but has provided an unacceptable scriptpubkey format: {script}"
+							)));
+							}
+							Some(script.clone())
 						}
-						Some(script.clone())
-					}
-				},
-				// Peer is signaling upfront shutdown but don't opt-out with correct mechanism (a.k.a 0-length script). Peer looks buggy, we fail the channel
-				&None => {
-					return Err(ChannelError::close("Peer is signaling upfront_shutdown but we don't get any script. Use 0-length script to opt-out".to_owned()));
+					},
+					// Peer is signaling upfront shutdown but don't opt-out with correct mechanism (a.k.a 0-length script). Peer looks buggy, we fail the channel
+					&None => {
+						return Err(ChannelError::close(String::from(
+						"Peer is signaling upfront_shutdown but we don't get any script. Use 0-length script to opt-out"
+					)));
+					},
 				}
-			}
-		} else { None };
+			} else {
+				None
+			};
 
-		let shutdown_scriptpubkey = if config.channel_handshake_config.commit_upfront_shutdown_pubkey {
-			match signer_provider.get_shutdown_scriptpubkey() {
-				Ok(scriptpubkey) => Some(scriptpubkey),
-				Err(_) => return Err(ChannelError::close("Failed to get upfront shutdown scriptpubkey".to_owned())),
-			}
-		} else { None };
+		let shutdown_scriptpubkey =
+			if config.channel_handshake_config.commit_upfront_shutdown_pubkey {
+				match signer_provider.get_shutdown_scriptpubkey() {
+					Ok(scriptpubkey) => Some(scriptpubkey),
+					Err(_) => {
+						return Err(ChannelError::close(
+							"Failed to get upfront shutdown scriptpubkey".to_owned(),
+						))
+					},
+				}
+			} else {
+				None
+			};
 
 		if let Some(shutdown_scriptpubkey) = &shutdown_scriptpubkey {
 			if !shutdown_scriptpubkey.is_compatible(&their_features) {
-				return Err(ChannelError::close(format!("Provided a scriptpubkey format not accepted by peer: {}", shutdown_scriptpubkey)));
+				return Err(ChannelError::close(format!(
+					"Provided a scriptpubkey format not accepted by peer: {shutdown_scriptpubkey}"
+				)));
 			}
 		}
 
 		let destination_script = match signer_provider.get_destination_script(channel_keys_id) {
 			Ok(script) => script,
-			Err(_) => return Err(ChannelError::close("Failed to get destination script".to_owned())),
+			Err(_) => {
+				return Err(ChannelError::close("Failed to get destination script".to_owned()))
+			},
 		};
 
 		let mut secp_ctx = Secp256k1::new();
 		secp_ctx.seeded_randomize(&entropy_source.get_secure_random_bytes());
 
-		let minimum_depth = if is_0conf {
+		let minimum_depth = if trusted_channel_features.is_some_and(|f| f.is_0conf()) {
 			Some(0)
 		} else {
 			Some(cmp::max(config.channel_handshake_config.minimum_depth, 1))
@@ -3724,9 +4356,15 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 			holder_selected_channel_reserve_satoshis,
 
 			#[cfg(debug_assertions)]
-			holder_max_commitment_tx_output: Mutex::new((value_to_self_msat, (channel_value_satoshis * 1000 - msg_push_msat).saturating_sub(value_to_self_msat))),
+			holder_prev_commitment_tx_balance: Mutex::new((
+				value_to_self_msat,
+				(channel_value_satoshis * 1000 - msg_push_msat).saturating_sub(value_to_self_msat),
+			)),
 			#[cfg(debug_assertions)]
-			counterparty_max_commitment_tx_output: Mutex::new((value_to_self_msat, (channel_value_satoshis * 1000 - msg_push_msat).saturating_sub(value_to_self_msat))),
+			counterparty_prev_commitment_tx_balance: Mutex::new((
+				value_to_self_msat,
+				(channel_value_satoshis * 1000 - msg_push_msat).saturating_sub(value_to_self_msat),
+			)),
 
 			#[cfg(any(test, fuzzing))]
 			next_local_fee: Mutex::new(PredictedNextFee::default()),
@@ -3758,7 +4396,9 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 			config: LegacyChannelConfig {
 				options: config.channel_config.clone(),
 				announce_for_forwarding,
-				commit_upfront_shutdown_pubkey: config.channel_handshake_config.commit_upfront_shutdown_pubkey,
+				commit_upfront_shutdown_pubkey: config
+					.channel_handshake_config
+					.commit_upfront_shutdown_pubkey,
 			},
 
 			prev_config: None,
@@ -3768,14 +4408,14 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 			temporary_channel_id: Some(open_channel_fields.temporary_channel_id),
 			channel_id: open_channel_fields.temporary_channel_id,
 			channel_state: ChannelState::NegotiatingFunding(
-				NegotiatingFundingFlags::OUR_INIT_SENT | NegotiatingFundingFlags::THEIR_INIT_SENT
+				NegotiatingFundingFlags::OUR_INIT_SENT | NegotiatingFundingFlags::THEIR_INIT_SENT,
 			),
 			announcement_sigs_state: AnnouncementSigsState::NotSent,
 			secp_ctx,
 
 			latest_monitor_update_id: 0,
 
-			holder_signer: ChannelSignerType::Ecdsa(holder_signer),
+			holder_signer,
 			shutdown_scriptpubkey,
 			destination_script,
 
@@ -3820,19 +4460,36 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 			feerate_per_kw: open_channel_fields.commitment_feerate_sat_per_1000_weight,
 			counterparty_dust_limit_satoshis: open_channel_fields.dust_limit_satoshis,
 			holder_dust_limit_satoshis: MIN_CHAN_DUST_LIMIT_SATOSHIS,
-			counterparty_max_htlc_value_in_flight_msat: cmp::min(open_channel_fields.max_htlc_value_in_flight_msat, channel_value_satoshis * 1000),
-			holder_max_htlc_value_in_flight_msat: get_holder_max_htlc_value_in_flight_msat(channel_value_satoshis, &config.channel_handshake_config),
+			counterparty_max_htlc_value_in_flight_msat: cmp::min(
+				open_channel_fields.max_htlc_value_in_flight_msat,
+				channel_value_satoshis * 1000,
+			),
+			holder_max_htlc_value_in_flight_msat: get_holder_max_htlc_value_in_flight_msat(
+				channel_value_satoshis,
+				announce_for_forwarding,
+				&config.channel_handshake_config,
+			),
 			counterparty_htlc_minimum_msat: open_channel_fields.htlc_minimum_msat,
-			holder_htlc_minimum_msat: if config.channel_handshake_config.our_htlc_minimum_msat == 0 { 1 } else { config.channel_handshake_config.our_htlc_minimum_msat },
+			holder_htlc_minimum_msat: if config.channel_handshake_config.our_htlc_minimum_msat == 0
+			{
+				1
+			} else {
+				config.channel_handshake_config.our_htlc_minimum_msat
+			},
 			counterparty_max_accepted_htlcs: open_channel_fields.max_accepted_htlcs,
-			holder_max_accepted_htlcs: cmp::min(config.channel_handshake_config.our_max_accepted_htlcs, max_htlcs(&channel_type)),
+			holder_max_accepted_htlcs: cmp::min(
+				config.channel_handshake_config.our_max_accepted_htlcs,
+				max_htlcs(&channel_type),
+			),
 			minimum_depth,
 
 			counterparty_forwarding_info: None,
 
 			is_batch_funding: None,
 
-			counterparty_next_commitment_point: Some(open_channel_fields.first_per_commitment_point),
+			counterparty_next_commitment_point: Some(
+				open_channel_fields.first_per_commitment_point,
+			),
 			counterparty_current_commitment_point: None,
 			counterparty_node_id,
 
@@ -3846,6 +4503,7 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 			announcement_sigs: None,
 
 			workaround_lnd_bug_4006: None,
+			funding_locked_txid_sent_in_reestablish: None,
 			sent_message_awaiting_response: None,
 
 			latest_inbound_scid_alias: None,
@@ -3867,91 +4525,146 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 			interactive_tx_signing_session: None,
 		};
 
+		// check if the funder's amount for the initial commitment tx is sufficient
+		// for full fee payment plus a few HTLCs to ensure the channel will be useful.
+		let funders_amount_msat =
+			funding.get_value_satoshis() * 1000 - funding.get_value_to_self_msat();
+		let htlc_candidate = None;
+		let include_counterparty_unknown_htlcs = false;
+		let addl_nondust_htlc_count = MIN_AFFORDABLE_HTLC_COUNT;
+		let dust_exposure_limiting_feerate = channel_context
+			.get_dust_exposure_limiting_feerate(&fee_estimator, funding.get_channel_type());
+		let (remote_stats, _remote_htlcs) = channel_context
+			.get_next_remote_commitment_stats(
+				&funding,
+				htlc_candidate,
+				include_counterparty_unknown_htlcs,
+				addl_nondust_htlc_count,
+				channel_context.feerate_per_kw,
+				false,
+				dust_exposure_limiting_feerate,
+			)
+			.map_err(|()| {
+				ChannelError::close(format!(
+					"Funding amount ({} sats) can't even pay fee for initial commitment transaction.",
+					funders_amount_msat / 1000
+				))
+			})?;
+
+		// While it's reasonable for us to not meet the channel reserve initially (if they don't
+		// want to push much to us), our counterparty should always have more than our reserve.
+		if remote_stats.commitment_stats.counterparty_balance_msat / 1000
+			< funding.holder_selected_channel_reserve_satoshis
+		{
+			return Err(ChannelError::close(
+				"Insufficient funding amount for initial reserve".to_owned(),
+			));
+		}
+
 		Ok((funding, channel_context))
 	}
 
-	#[rustfmt::skip]
 	fn new_for_outbound_channel<'a, ES: EntropySource, F: FeeEstimator, L: Logger>(
-		fee_estimator: &'a LowerBoundedFeeEstimator<F>,
-		entropy_source: &'a ES,
-		signer_provider: &'a SP,
-		counterparty_node_id: PublicKey,
-		their_features: &'a InitFeatures,
-		funding_satoshis: u64,
-		push_msat: u64,
-		user_id: u128,
-		config: &'a UserConfig,
-		current_chain_height: u32,
-		outbound_scid_alias: u64,
+		fee_estimator: &'a LowerBoundedFeeEstimator<F>, entropy_source: &'a ES,
+		signer_provider: &'a SP, counterparty_node_id: PublicKey, their_features: &'a InitFeatures,
+		funding_satoshis: u64, push_msat: u64, user_id: u128, config: &'a UserConfig,
+		current_chain_height: u32, outbound_scid_alias: u64,
 		temporary_channel_id_fn: Option<impl Fn(&ChannelPublicKeys) -> ChannelId>,
-		holder_selected_channel_reserve_satoshis: u64,
-		channel_keys_id: [u8; 32],
-		holder_signer: SP::EcdsaSigner,
-		_logger: L,
+		holder_selected_channel_reserve_satoshis: u64, channel_keys_id: [u8; 32],
+		holder_signer: SP::EcdsaSigner, _logger: L,
 	) -> Result<(FundingScope, ChannelContext<SP>), APIError> {
 		// This will be updated with the counterparty contribution if this is a dual-funded channel
 		let channel_value_satoshis = funding_satoshis;
 
 		let holder_selected_contest_delay = config.channel_handshake_config.our_to_self_delay;
 
-		if !their_features.supports_wumbo() && channel_value_satoshis > MAX_FUNDING_SATOSHIS_NO_WUMBO {
-			return Err(APIError::APIMisuseError{err: format!("funding_value must not exceed {}, it was {}", MAX_FUNDING_SATOSHIS_NO_WUMBO, channel_value_satoshis)});
+		if !their_features.supports_wumbo()
+			&& channel_value_satoshis > MAX_FUNDING_SATOSHIS_NO_WUMBO
+		{
+			return Err(APIError::APIMisuseError {
+				err: format!(
+					"funding_value must not exceed {MAX_FUNDING_SATOSHIS_NO_WUMBO}, it was {channel_value_satoshis}"
+				),
+			});
 		}
 		if channel_value_satoshis >= TOTAL_BITCOIN_SUPPLY_SATOSHIS {
-			return Err(APIError::APIMisuseError{err: format!("funding_value must be smaller than the total bitcoin supply, it was {}", channel_value_satoshis)});
+			return Err(APIError::APIMisuseError {
+				err: format!(
+					"funding_value must be smaller than the total bitcoin supply, it was {channel_value_satoshis}"
+				),
+			});
 		}
 		let channel_value_msat = channel_value_satoshis * 1000;
 		if push_msat > channel_value_msat {
-			return Err(APIError::APIMisuseError { err: format!("Push value ({}) was larger than channel_value ({})", push_msat, channel_value_msat) });
+			return Err(APIError::APIMisuseError {
+				err: format!(
+					"Push value ({push_msat}) was larger than channel_value ({channel_value_msat})"
+				),
+			});
 		}
 		if holder_selected_contest_delay < BREAKDOWN_TIMEOUT {
-			return Err(APIError::APIMisuseError {err: format!("Configured with an unreasonable our_to_self_delay ({}) putting user funds at risks", holder_selected_contest_delay)});
+			return Err(APIError::APIMisuseError {
+				err: format!(
+				"Configured with an unreasonable our_to_self_delay ({holder_selected_contest_delay}) putting user funds at risks"
+			),
+			});
 		}
 
 		let channel_type = get_initial_channel_type(&config, their_features);
+		if !channel_type.supports_anchors_zero_fee_htlc_tx()
+			&& !channel_type.supports_anchor_zero_fee_commitments()
+			&& holder_selected_channel_reserve_satoshis == 0
+		{
+			return Err(APIError::APIMisuseError {
+				err: "0-reserve is not allowed on legacy channels".to_owned(),
+			});
+		}
 		debug_assert!(!channel_type.supports_any_optional_bits());
-		debug_assert!(!channel_type.requires_unknown_bits_from(&channelmanager::provided_channel_type_features(&config)));
+		debug_assert!(!channel_type
+			.requires_unknown_bits_from(&channelmanager::provided_channel_type_features(&config)));
 
-		let commitment_feerate = selected_commitment_sat_per_1000_weight(
-			&fee_estimator, &channel_type,
-		);
+		let commitment_feerate =
+			selected_commitment_sat_per_1000_weight(&fee_estimator, &channel_type);
 
 		let value_to_self_msat = channel_value_satoshis * 1000 - push_msat;
-		let commit_tx_fee_sat = SpecTxBuilder {}.commit_tx_fee_sat(commitment_feerate, MIN_AFFORDABLE_HTLC_COUNT, &channel_type);
-		// Subtract any non-HTLC outputs from the local balance
-		let (local_balance_before_fee_msat, _) = SpecTxBuilder {}.subtract_non_htlc_outputs(
-			true,
-			value_to_self_msat,
-			push_msat,
-			&channel_type,
-		);
-		if local_balance_before_fee_msat / 1000 < commit_tx_fee_sat {
-			return Err(APIError::APIMisuseError{ err: format!("Funding amount ({}) can't even pay fee for initial commitment transaction fee of {}.", value_to_self_msat / 1000, commit_tx_fee_sat) });
-		}
 
 		let mut secp_ctx = Secp256k1::new();
 		secp_ctx.seeded_randomize(&entropy_source.get_secure_random_bytes());
 
-		let shutdown_scriptpubkey = if config.channel_handshake_config.commit_upfront_shutdown_pubkey {
-			match signer_provider.get_shutdown_scriptpubkey() {
-				Ok(scriptpubkey) => Some(scriptpubkey),
-				Err(_) => return Err(APIError::ChannelUnavailable { err: "Failed to get shutdown scriptpubkey".to_owned()}),
-			}
-		} else { None };
+		let shutdown_scriptpubkey =
+			if config.channel_handshake_config.commit_upfront_shutdown_pubkey {
+				match signer_provider.get_shutdown_scriptpubkey() {
+					Ok(scriptpubkey) => Some(scriptpubkey),
+					Err(_) => {
+						return Err(APIError::ChannelUnavailable {
+							err: "Failed to get shutdown scriptpubkey".to_owned(),
+						})
+					},
+				}
+			} else {
+				None
+			};
 
 		if let Some(shutdown_scriptpubkey) = &shutdown_scriptpubkey {
 			if !shutdown_scriptpubkey.is_compatible(&their_features) {
-				return Err(APIError::IncompatibleShutdownScript { script: shutdown_scriptpubkey.clone() });
+				return Err(APIError::IncompatibleShutdownScript {
+					script: shutdown_scriptpubkey.clone(),
+				});
 			}
 		}
 
 		let destination_script = match signer_provider.get_destination_script(channel_keys_id) {
 			Ok(script) => script,
-			Err(_) => return Err(APIError::ChannelUnavailable { err: "Failed to get destination script".to_owned()}),
+			Err(_) => {
+				return Err(APIError::ChannelUnavailable {
+					err: "Failed to get destination script".to_owned(),
+				})
+			},
 		};
 
 		let pubkeys = holder_signer.pubkeys(&secp_ctx);
-		let temporary_channel_id = temporary_channel_id_fn.map(|f| f(&pubkeys))
+		let temporary_channel_id = temporary_channel_id_fn
+			.map(|f| f(&pubkeys))
 			.unwrap_or_else(|| ChannelId::temporary_from_entropy_source(entropy_source));
 
 		let funding = FundingScope {
@@ -3962,9 +4675,15 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 			// We'll add our counterparty's `funding_satoshis` to these max commitment output assertions
 			// when we receive `accept_channel2`.
 			#[cfg(debug_assertions)]
-			holder_max_commitment_tx_output: Mutex::new((channel_value_satoshis * 1000 - push_msat, push_msat)),
+			holder_prev_commitment_tx_balance: Mutex::new((
+				channel_value_satoshis * 1000 - push_msat,
+				push_msat,
+			)),
 			#[cfg(debug_assertions)]
-			counterparty_max_commitment_tx_output: Mutex::new((channel_value_satoshis * 1000 - push_msat, push_msat)),
+			counterparty_prev_commitment_tx_balance: Mutex::new((
+				channel_value_satoshis * 1000 - push_msat,
+				push_msat,
+			)),
 
 			#[cfg(any(test, fuzzing))]
 			next_local_fee: Mutex::new(PredictedNextFee::default()),
@@ -3994,7 +4713,9 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 			config: LegacyChannelConfig {
 				options: config.channel_config.clone(),
 				announce_for_forwarding: config.channel_handshake_config.announce_for_forwarding,
-				commit_upfront_shutdown_pubkey: config.channel_handshake_config.commit_upfront_shutdown_pubkey,
+				commit_upfront_shutdown_pubkey: config
+					.channel_handshake_config
+					.commit_upfront_shutdown_pubkey,
 			},
 
 			prev_config: None,
@@ -4009,7 +4730,7 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 
 			latest_monitor_update_id: 0,
 
-			holder_signer: ChannelSignerType::Ecdsa(holder_signer),
+			holder_signer,
 			shutdown_scriptpubkey,
 			destination_script,
 
@@ -4057,11 +4778,23 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 			counterparty_max_htlc_value_in_flight_msat: 0,
 			// We'll adjust this to include our counterparty's `funding_satoshis` when we
 			// receive `accept_channel2`.
-			holder_max_htlc_value_in_flight_msat: get_holder_max_htlc_value_in_flight_msat(channel_value_satoshis, &config.channel_handshake_config),
+			holder_max_htlc_value_in_flight_msat: get_holder_max_htlc_value_in_flight_msat(
+				channel_value_satoshis,
+				config.channel_handshake_config.announce_for_forwarding,
+				&config.channel_handshake_config,
+			),
 			counterparty_htlc_minimum_msat: 0,
-			holder_htlc_minimum_msat: if config.channel_handshake_config.our_htlc_minimum_msat == 0 { 1 } else { config.channel_handshake_config.our_htlc_minimum_msat },
+			holder_htlc_minimum_msat: if config.channel_handshake_config.our_htlc_minimum_msat == 0
+			{
+				1
+			} else {
+				config.channel_handshake_config.our_htlc_minimum_msat
+			},
 			counterparty_max_accepted_htlcs: 0,
-			holder_max_accepted_htlcs: cmp::min(config.channel_handshake_config.our_max_accepted_htlcs, max_htlcs(&channel_type)),
+			holder_max_accepted_htlcs: cmp::min(
+				config.channel_handshake_config.our_max_accepted_htlcs,
+				max_htlcs(&channel_type),
+			),
 			minimum_depth: None, // Filled in in accept_channel
 
 			counterparty_forwarding_info: None,
@@ -4082,6 +4815,7 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 			announcement_sigs: None,
 
 			workaround_lnd_bug_4006: None,
+			funding_locked_txid_sent_in_reestablish: None,
 			sent_message_awaiting_response: None,
 
 			latest_inbound_scid_alias: None,
@@ -4100,6 +4834,28 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 
 			interactive_tx_signing_session: None,
 		};
+
+		let htlc_candidate = None;
+		let include_counterparty_unknown_htlcs = false;
+		let addl_nondust_htlc_count = MIN_AFFORDABLE_HTLC_COUNT;
+		let dust_exposure_limiting_feerate = channel_context
+			.get_dust_exposure_limiting_feerate(&fee_estimator, funding.get_channel_type());
+		let _local_stats = channel_context
+			.get_next_local_commitment_stats(
+				&funding,
+				htlc_candidate,
+				include_counterparty_unknown_htlcs,
+				addl_nondust_htlc_count,
+				channel_context.feerate_per_kw,
+				false,
+				dust_exposure_limiting_feerate,
+			)
+			.map_err(|()| APIError::APIMisuseError {
+				err: format!(
+					"Funding amount ({}) can't even pay fee for initial commitment transaction.",
+					funding.get_value_to_self_msat() / 1000
+				),
+			})?;
 
 		Ok((funding, channel_context))
 	}
@@ -4311,7 +5067,7 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 
 	/// Returns the holder signer for this channel.
 	#[cfg(any(test, feature = "_test_utils"))]
-	pub fn get_mut_signer(&mut self) -> &mut ChannelSignerType<SP> {
+	pub fn get_mut_signer(&mut self) -> &mut SP::EcdsaSigner {
 		return &mut self.holder_signer;
 	}
 
@@ -4325,103 +5081,194 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 
 	/// Performs checks against necessary constraints after receiving either an `accept_channel` or
 	/// `accept_channel2` message.
-	#[rustfmt::skip]
 	pub fn do_accept_channel_checks(
 		&mut self, funding: &mut FundingScope, default_limits: &ChannelHandshakeLimits,
 		their_features: &InitFeatures, common_fields: &msgs::CommonAcceptChannelFields,
 		channel_reserve_satoshis: u64,
 	) -> Result<(), ChannelError> {
-		let peer_limits = if let Some(ref limits) = self.inbound_handshake_limits_override { limits } else { default_limits };
+		let peer_limits = if let Some(ref limits) = self.inbound_handshake_limits_override {
+			limits
+		} else {
+			default_limits
+		};
 
 		// Check sanity of message fields:
 		if !funding.is_outbound() {
-			return Err(ChannelError::close("Got an accept_channel message from an inbound peer".to_owned()));
+			return Err(ChannelError::close(
+				"Got an accept_channel message from an inbound peer".to_owned(),
+			));
 		}
-		if !matches!(self.channel_state, ChannelState::NegotiatingFunding(flags) if flags == NegotiatingFundingFlags::OUR_INIT_SENT) {
-			return Err(ChannelError::close("Got an accept_channel message at a strange time".to_owned()));
+		if !matches!(self.channel_state, ChannelState::NegotiatingFunding(flags)
+			if flags == NegotiatingFundingFlags::OUR_INIT_SENT)
+		{
+			return Err(ChannelError::close(
+				"Got an accept_channel message at a strange time".to_owned(),
+			));
 		}
 
-		let channel_type = common_fields.channel_type.as_ref()
-			.ok_or_else(|| ChannelError::close("option_channel_type assumed to be supported".to_owned()))?;
+		let channel_type = common_fields.channel_type.as_ref().ok_or_else(|| {
+			ChannelError::close("option_channel_type assumed to be supported".to_owned())
+		})?;
 		if channel_type != funding.get_channel_type() {
-			return Err(ChannelError::close("Channel Type in accept_channel didn't match the one sent in open_channel.".to_owned()));
+			return Err(ChannelError::close(String::from(
+				"Channel Type in accept_channel didn't match the one sent in open_channel.",
+			)));
 		}
 
 		if common_fields.dust_limit_satoshis > 21000000 * 100000000 {
-			return Err(ChannelError::close(format!("Peer never wants payout outputs? dust_limit_satoshis was {}", common_fields.dust_limit_satoshis)));
+			return Err(ChannelError::close(format!(
+				"Peer never wants payout outputs? dust_limit_satoshis was {}",
+				common_fields.dust_limit_satoshis
+			)));
 		}
 		if channel_reserve_satoshis > funding.get_value_satoshis() {
-			return Err(ChannelError::close(format!("Bogus channel_reserve_satoshis ({}). Must not be greater than ({})", channel_reserve_satoshis, funding.get_value_satoshis())));
+			return Err(ChannelError::close(format!(
+				"Bogus channel_reserve_satoshis ({channel_reserve_satoshis}). Must not be greater than ({})",
+				funding.get_value_satoshis()
+			)));
 		}
-		if common_fields.dust_limit_satoshis > funding.holder_selected_channel_reserve_satoshis {
-			return Err(ChannelError::close(format!("Dust limit ({}) is bigger than our channel reserve ({})", common_fields.dust_limit_satoshis, funding.holder_selected_channel_reserve_satoshis)));
+		if common_fields.dust_limit_satoshis > funding.holder_selected_channel_reserve_satoshis
+			&& funding.holder_selected_channel_reserve_satoshis != 0
+		{
+			return Err(ChannelError::close(format!(
+				"Dust limit ({}) is bigger than our channel reserve ({})",
+				common_fields.dust_limit_satoshis, funding.holder_selected_channel_reserve_satoshis
+			)));
 		}
-		if channel_reserve_satoshis > funding.get_value_satoshis() - funding.holder_selected_channel_reserve_satoshis {
-			return Err(ChannelError::close(format!("Bogus channel_reserve_satoshis ({}). Must not be greater than channel value minus our reserve ({})",
-				channel_reserve_satoshis, funding.get_value_satoshis() - funding.holder_selected_channel_reserve_satoshis)));
+		if channel_reserve_satoshis
+			> funding.get_value_satoshis() - funding.holder_selected_channel_reserve_satoshis
+		{
+			return Err(ChannelError::close(format!(
+				"Bogus channel_reserve_satoshis ({channel_reserve_satoshis}). Must not be greater than channel value minus our reserve ({})",
+				funding.get_value_satoshis() - funding.holder_selected_channel_reserve_satoshis
+			)));
 		}
-		let full_channel_value_msat = (funding.get_value_satoshis() - channel_reserve_satoshis) * 1000;
+		let full_channel_value_msat =
+			(funding.get_value_satoshis() - channel_reserve_satoshis) * 1000;
 		if common_fields.htlc_minimum_msat >= full_channel_value_msat {
-			return Err(ChannelError::close(format!("Minimum htlc value ({}) is full channel value ({})", common_fields.htlc_minimum_msat, full_channel_value_msat)));
+			return Err(ChannelError::close(format!(
+				"Minimum htlc value ({}) is full channel value ({full_channel_value_msat})",
+				common_fields.htlc_minimum_msat
+			)));
 		}
-		let max_delay_acceptable = u16::min(peer_limits.their_to_self_delay, MAX_LOCAL_BREAKDOWN_TIMEOUT);
+		let max_delay_acceptable =
+			u16::min(peer_limits.their_to_self_delay, MAX_LOCAL_BREAKDOWN_TIMEOUT);
 		if common_fields.to_self_delay > max_delay_acceptable {
-			return Err(ChannelError::close(format!("They wanted our payments to be delayed by a needlessly long period. Upper limit: {}. Actual: {}", max_delay_acceptable, common_fields.to_self_delay)));
+			return Err(ChannelError::close(format!(
+				"They wanted our payments to be delayed by a needlessly long period. Upper limit: {max_delay_acceptable}. Actual: {}",
+				common_fields.to_self_delay
+			)));
 		}
 		if common_fields.max_accepted_htlcs < 1 {
-			return Err(ChannelError::close("0 max_accepted_htlcs makes for a useless channel".to_owned()));
+			return Err(ChannelError::close(
+				"0 max_accepted_htlcs makes for a useless channel".to_owned(),
+			));
 		}
 
 		let channel_type = funding.get_channel_type();
+		if !channel_type.supports_anchors_zero_fee_htlc_tx()
+			&& !channel_type.supports_anchor_zero_fee_commitments()
+			&& funding.holder_selected_channel_reserve_satoshis == 0
+		{
+			return Err(ChannelError::close(
+				"0-reserve is not allowed on legacy channels".to_owned(),
+			));
+		}
 		if common_fields.max_accepted_htlcs > max_htlcs(channel_type) {
-			return Err(ChannelError::close(format!("max_accepted_htlcs was {}. It must not be larger than {}", common_fields.max_accepted_htlcs, max_htlcs(channel_type))));
+			return Err(ChannelError::close(format!(
+				"max_accepted_htlcs was {}. It must not be larger than {}",
+				common_fields.max_accepted_htlcs,
+				max_htlcs(channel_type)
+			)));
 		}
 
 		// Now check against optional parameters as set by config...
 		if common_fields.htlc_minimum_msat > peer_limits.max_htlc_minimum_msat {
-			return Err(ChannelError::close(format!("htlc_minimum_msat ({}) is higher than the user specified limit ({})", common_fields.htlc_minimum_msat, peer_limits.max_htlc_minimum_msat)));
+			return Err(ChannelError::close(format!(
+				"htlc_minimum_msat ({}) is higher than the user specified limit ({})",
+				common_fields.htlc_minimum_msat, peer_limits.max_htlc_minimum_msat
+			)));
 		}
-		if common_fields.max_htlc_value_in_flight_msat < peer_limits.min_max_htlc_value_in_flight_msat {
-			return Err(ChannelError::close(format!("max_htlc_value_in_flight_msat ({}) is less than the user specified limit ({})", common_fields.max_htlc_value_in_flight_msat, peer_limits.min_max_htlc_value_in_flight_msat)));
+		if common_fields.max_htlc_value_in_flight_msat
+			< peer_limits.min_max_htlc_value_in_flight_msat
+		{
+			return Err(ChannelError::close(format!(
+				"max_htlc_value_in_flight_msat ({}) is less than the user specified limit ({})",
+				common_fields.max_htlc_value_in_flight_msat,
+				peer_limits.min_max_htlc_value_in_flight_msat
+			)));
 		}
 		if channel_reserve_satoshis > peer_limits.max_channel_reserve_satoshis {
-			return Err(ChannelError::close(format!("channel_reserve_satoshis ({}) is higher than the user specified limit ({})", channel_reserve_satoshis, peer_limits.max_channel_reserve_satoshis)));
+			return Err(ChannelError::close(format!(
+				"channel_reserve_satoshis ({channel_reserve_satoshis}) is higher than the user specified limit ({})",
+				peer_limits.max_channel_reserve_satoshis
+			)));
 		}
 		if common_fields.max_accepted_htlcs < peer_limits.min_max_accepted_htlcs {
-			return Err(ChannelError::close(format!("max_accepted_htlcs ({}) is less than the user specified limit ({})", common_fields.max_accepted_htlcs, peer_limits.min_max_accepted_htlcs)));
+			return Err(ChannelError::close(format!(
+				"max_accepted_htlcs ({}) is less than the user specified limit ({})",
+				common_fields.max_accepted_htlcs, peer_limits.min_max_accepted_htlcs
+			)));
 		}
 		if common_fields.dust_limit_satoshis < MIN_CHAN_DUST_LIMIT_SATOSHIS {
-			return Err(ChannelError::close(format!("dust_limit_satoshis ({}) is less than the implementation limit ({})", common_fields.dust_limit_satoshis, MIN_CHAN_DUST_LIMIT_SATOSHIS)));
+			return Err(ChannelError::close(format!(
+				"dust_limit_satoshis ({}) is less than the implementation limit ({MIN_CHAN_DUST_LIMIT_SATOSHIS})",
+				common_fields.dust_limit_satoshis
+			)));
 		}
-		if common_fields.dust_limit_satoshis > MAX_CHAN_DUST_LIMIT_SATOSHIS {
-			return Err(ChannelError::close(format!("dust_limit_satoshis ({}) is greater than the implementation limit ({})", common_fields.dust_limit_satoshis, MAX_CHAN_DUST_LIMIT_SATOSHIS)));
+
+		let max_chan_dust_limit_satoshis = if channel_type.supports_anchors_zero_fee_htlc_tx()
+			|| channel_type.supports_anchor_zero_fee_commitments()
+		{
+			MAX_CHAN_DUST_LIMIT_SATOSHIS
+		} else {
+			MAX_LEGACY_CHAN_DUST_LIMIT_SATOSHIS
+		};
+		if common_fields.dust_limit_satoshis > max_chan_dust_limit_satoshis {
+			return Err(ChannelError::close(format!(
+				"dust_limit_satoshis ({}) is greater than the implementation limit ({max_chan_dust_limit_satoshis})",
+				common_fields.dust_limit_satoshis
+			)));
 		}
 		if common_fields.minimum_depth > peer_limits.max_minimum_depth {
-			return Err(ChannelError::close(format!("We consider the minimum depth to be unreasonably large. Expected minimum: ({}). Actual: ({})", peer_limits.max_minimum_depth, common_fields.minimum_depth)));
+			return Err(ChannelError::close(format!(
+				"We consider the minimum depth to be unreasonably large. Expected minimum: ({}). Actual: ({})",
+				peer_limits.max_minimum_depth, common_fields.minimum_depth
+			)));
 		}
 
-		let counterparty_shutdown_scriptpubkey = if their_features.supports_upfront_shutdown_script() {
-			match &common_fields.shutdown_scriptpubkey {
-				&Some(ref script) => {
-					// Peer is signaling upfront_shutdown and has opt-out with a 0-length script. We don't enforce anything
-					if script.len() == 0 {
-						None
-					} else {
-						if !script::is_bolt2_compliant(&script, their_features) {
-							return Err(ChannelError::close(format!("Peer is signaling upfront_shutdown but has provided an unacceptable scriptpubkey format: {}", script)));
+		let counterparty_shutdown_scriptpubkey =
+			if their_features.supports_upfront_shutdown_script() {
+				match &common_fields.shutdown_scriptpubkey {
+					&Some(ref script) => {
+						// Peer is signaling upfront_shutdown and has opt-out with a 0-length script. We don't enforce anything
+						if script.len() == 0 {
+							None
+						} else {
+							if !script::is_bolt2_compliant(&script, their_features) {
+								return Err(ChannelError::close(format!(
+								"Peer is signaling upfront_shutdown but has provided an unacceptable scriptpubkey format: {script}"
+							)));
+							}
+							Some(script.clone())
 						}
-						Some(script.clone())
-					}
-				},
-				// Peer is signaling upfront shutdown but don't opt-out with correct mechanism (a.k.a 0-length script). Peer looks buggy, we fail the channel
-				&None => {
-					return Err(ChannelError::close("Peer is signaling upfront_shutdown but we don't get any script. Use 0-length script to opt-out".to_owned()));
+					},
+					// Peer is signaling upfront shutdown but don't opt-out with correct mechanism (a.k.a 0-length script). Peer looks buggy, we fail the channel
+					&None => {
+						return Err(ChannelError::close(String::from(
+						"Peer is signaling upfront_shutdown but we don't get any script. Use 0-length script to opt-out"
+					)));
+					},
 				}
-			}
-		} else { None };
+			} else {
+				None
+			};
 
 		self.counterparty_dust_limit_satoshis = common_fields.dust_limit_satoshis;
-		self.counterparty_max_htlc_value_in_flight_msat = cmp::min(common_fields.max_htlc_value_in_flight_msat, funding.get_value_satoshis() * 1000);
+		self.counterparty_max_htlc_value_in_flight_msat = cmp::min(
+			common_fields.max_htlc_value_in_flight_msat,
+			funding.get_value_satoshis() * 1000,
+		);
 		funding.counterparty_selected_channel_reserve_satoshis = Some(channel_reserve_satoshis);
 		self.counterparty_htlc_minimum_msat = common_fields.htlc_minimum_msat;
 		self.counterparty_max_accepted_htlcs = common_fields.max_accepted_htlcs;
@@ -4436,20 +5283,23 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 			funding_pubkey: common_fields.funding_pubkey,
 			revocation_basepoint: RevocationBasepoint::from(common_fields.revocation_basepoint),
 			payment_point: common_fields.payment_basepoint,
-			delayed_payment_basepoint: DelayedPaymentBasepoint::from(common_fields.delayed_payment_basepoint),
-			htlc_basepoint: HtlcBasepoint::from(common_fields.htlc_basepoint)
+			delayed_payment_basepoint: DelayedPaymentBasepoint::from(
+				common_fields.delayed_payment_basepoint,
+			),
+			htlc_basepoint: HtlcBasepoint::from(common_fields.htlc_basepoint),
 		};
 
-		funding.channel_transaction_parameters.counterparty_parameters = Some(CounterpartyChannelTransactionParameters {
-			selected_contest_delay: common_fields.to_self_delay,
-			pubkeys: counterparty_pubkeys,
-		});
+		funding.channel_transaction_parameters.counterparty_parameters =
+			Some(CounterpartyChannelTransactionParameters {
+				selected_contest_delay: common_fields.to_self_delay,
+				pubkeys: counterparty_pubkeys,
+			});
 
 		self.counterparty_next_commitment_point = Some(common_fields.first_per_commitment_point);
 		self.counterparty_shutdown_scriptpubkey = counterparty_shutdown_scriptpubkey;
 
 		self.channel_state = ChannelState::NegotiatingFunding(
-			NegotiatingFundingFlags::OUR_INIT_SENT | NegotiatingFundingFlags::THEIR_INIT_SENT
+			NegotiatingFundingFlags::OUR_INIT_SENT | NegotiatingFundingFlags::THEIR_INIT_SENT,
 		);
 		self.inbound_handshake_limits_override = None; // We're done enforcing limits on our peer's handshake now.
 
@@ -4636,7 +5486,7 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 			ChannelState::FundingNegotiated(_) => self
 				.interactive_tx_signing_session
 				.as_ref()
-				.map(|signing_session| signing_session.holder_tx_signatures().is_some())
+				.map(|signing_session| signing_session.has_holder_witnesses())
 				.unwrap_or(false),
 			ChannelState::AwaitingChannelReady(flags) => !flags.is_waiting_for_batch(),
 			_ => true,
@@ -4777,11 +5627,27 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 			.saturating_add(inbound_claimed_htlc_msat)
 	}
 
+	fn get_channel_constraints(&self, funding: &FundingScope) -> ChannelConstraints {
+		ChannelConstraints {
+			holder_dust_limit_satoshis: self.holder_dust_limit_satoshis,
+			counterparty_selected_channel_reserve_satoshis: funding
+				.counterparty_selected_channel_reserve_satoshis
+				.unwrap_or(0),
+			counterparty_dust_limit_satoshis: self.counterparty_dust_limit_satoshis,
+			holder_selected_channel_reserve_satoshis: funding
+				.holder_selected_channel_reserve_satoshis,
+			counterparty_htlc_minimum_msat: self.counterparty_htlc_minimum_msat,
+			counterparty_max_accepted_htlcs: self.counterparty_max_accepted_htlcs as u64,
+			counterparty_max_htlc_value_in_flight_msat: self
+				.counterparty_max_htlc_value_in_flight_msat,
+		}
+	}
+
 	fn get_next_local_commitment_stats(
 		&self, funding: &FundingScope, htlc_candidate: Option<HTLCAmountDirection>,
 		include_counterparty_unknown_htlcs: bool, addl_nondust_htlc_count: usize,
-		feerate_per_kw: u32, dust_exposure_limiting_feerate: Option<u32>,
-	) -> Result<NextCommitmentStats, ()> {
+		feerate_per_kw: u32, assume_fee_spike: bool, dust_exposure_limiting_feerate: Option<u32>,
+	) -> Result<(ChannelStats, Vec<HTLCAmountDirection>), ()> {
 		let next_commitment_htlcs = self.get_next_commitment_htlcs(
 			true,
 			htlc_candidate,
@@ -4789,7 +5655,12 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 		);
 		let next_value_to_self_msat = self.get_next_commitment_value_to_self_msat(true, funding);
 
-		let ret = SpecTxBuilder {}.get_next_commitment_stats(
+		let max_dust_htlc_exposure_msat =
+			self.get_max_dust_htlc_exposure_msat(dust_exposure_limiting_feerate);
+
+		let channel_constraints = self.get_channel_constraints(funding);
+
+		let local_stats = SpecTxBuilder {}.get_channel_stats(
 			true,
 			funding.is_outbound(),
 			funding.get_value_satoshis(),
@@ -4797,8 +5668,10 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 			&next_commitment_htlcs,
 			addl_nondust_htlc_count,
 			feerate_per_kw,
+			assume_fee_spike,
 			dust_exposure_limiting_feerate,
-			self.holder_dust_limit_satoshis,
+			max_dust_htlc_exposure_msat,
+			channel_constraints,
 			funding.get_channel_type(),
 		)?;
 
@@ -4807,12 +5680,12 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 			if addl_nondust_htlc_count == 0 {
 				*funding.next_local_fee.lock().unwrap() = PredictedNextFee {
 					predicted_feerate: feerate_per_kw,
-					predicted_nondust_htlc_count: ret.nondust_htlc_count,
-					predicted_fee_sat: ret.commit_tx_fee_sat,
+					predicted_nondust_htlc_count: local_stats.commitment_stats.nondust_htlc_count,
+					predicted_fee_sat: local_stats.commitment_stats.commit_tx_fee_sat,
 				};
 			} else {
 				let predicted_stats = SpecTxBuilder {}
-					.get_next_commitment_stats(
+					.get_channel_stats(
 						true,
 						funding.is_outbound(),
 						funding.get_value_satoshis(),
@@ -4820,11 +5693,14 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 						&next_commitment_htlcs,
 						0,
 						feerate_per_kw,
+						false,
 						dust_exposure_limiting_feerate,
-						self.holder_dust_limit_satoshis,
+						max_dust_htlc_exposure_msat,
+						channel_constraints,
 						funding.get_channel_type(),
 					)
-					.expect("Balance after HTLCs and anchors exhausted on local commitment");
+					.expect("Balance exhausted on local commitment")
+					.commitment_stats;
 				*funding.next_local_fee.lock().unwrap() = PredictedNextFee {
 					predicted_feerate: feerate_per_kw,
 					predicted_nondust_htlc_count: predicted_stats.nondust_htlc_count,
@@ -4833,14 +5709,14 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 			}
 		}
 
-		Ok(ret)
+		Ok((local_stats, next_commitment_htlcs))
 	}
 
 	fn get_next_remote_commitment_stats(
 		&self, funding: &FundingScope, htlc_candidate: Option<HTLCAmountDirection>,
 		include_counterparty_unknown_htlcs: bool, addl_nondust_htlc_count: usize,
-		feerate_per_kw: u32, dust_exposure_limiting_feerate: Option<u32>,
-	) -> Result<NextCommitmentStats, ()> {
+		feerate_per_kw: u32, assume_fee_spike: bool, dust_exposure_limiting_feerate: Option<u32>,
+	) -> Result<(ChannelStats, Vec<HTLCAmountDirection>), ()> {
 		let next_commitment_htlcs = self.get_next_commitment_htlcs(
 			false,
 			htlc_candidate,
@@ -4848,7 +5724,12 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 		);
 		let next_value_to_self_msat = self.get_next_commitment_value_to_self_msat(false, funding);
 
-		let ret = SpecTxBuilder {}.get_next_commitment_stats(
+		let max_dust_htlc_exposure_msat =
+			self.get_max_dust_htlc_exposure_msat(dust_exposure_limiting_feerate);
+
+		let channel_constraints = self.get_channel_constraints(funding);
+
+		let remote_stats = SpecTxBuilder {}.get_channel_stats(
 			false,
 			funding.is_outbound(),
 			funding.get_value_satoshis(),
@@ -4856,8 +5737,10 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 			&next_commitment_htlcs,
 			addl_nondust_htlc_count,
 			feerate_per_kw,
+			assume_fee_spike,
 			dust_exposure_limiting_feerate,
-			self.counterparty_dust_limit_satoshis,
+			max_dust_htlc_exposure_msat,
+			channel_constraints,
 			funding.get_channel_type(),
 		)?;
 
@@ -4866,12 +5749,12 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 			if addl_nondust_htlc_count == 0 {
 				*funding.next_remote_fee.lock().unwrap() = PredictedNextFee {
 					predicted_feerate: feerate_per_kw,
-					predicted_nondust_htlc_count: ret.nondust_htlc_count,
-					predicted_fee_sat: ret.commit_tx_fee_sat,
+					predicted_nondust_htlc_count: remote_stats.commitment_stats.nondust_htlc_count,
+					predicted_fee_sat: remote_stats.commitment_stats.commit_tx_fee_sat,
 				};
 			} else {
 				let predicted_stats = SpecTxBuilder {}
-					.get_next_commitment_stats(
+					.get_channel_stats(
 						false,
 						funding.is_outbound(),
 						funding.get_value_satoshis(),
@@ -4879,11 +5762,14 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 						&next_commitment_htlcs,
 						0,
 						feerate_per_kw,
+						false,
 						dust_exposure_limiting_feerate,
-						self.counterparty_dust_limit_satoshis,
+						max_dust_htlc_exposure_msat,
+						channel_constraints,
 						funding.get_channel_type(),
 					)
-					.expect("Balance after HTLCs and anchors exhausted on remote commitment");
+					.expect("Balance exhausted on remote commitment")
+					.commitment_stats;
 				*funding.next_remote_fee.lock().unwrap() = PredictedNextFee {
 					predicted_feerate: feerate_per_kw,
 					predicted_nondust_htlc_count: predicted_stats.nondust_htlc_count,
@@ -4892,7 +5778,7 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 			}
 		}
 
-		Ok(ret)
+		Ok((remote_stats, next_commitment_htlcs))
 	}
 
 	fn validate_update_add_htlc<F: FeeEstimator>(
@@ -4912,30 +5798,33 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 		let include_counterparty_unknown_htlcs = false;
 		// Don't include the extra fee spike buffer HTLC in calculations
 		let fee_spike_buffer_htlc = 0;
-		let next_remote_commitment_stats = self
+		let (remote_stats, remote_htlcs) = self
 			.get_next_remote_commitment_stats(
 				funding,
 				Some(HTLCAmountDirection { outbound: false, amount_msat: msg.amount_msat }),
 				include_counterparty_unknown_htlcs,
 				fee_spike_buffer_htlc,
 				self.feerate_per_kw,
+				false,
 				dust_exposure_limiting_feerate,
 			)
 			.map_err(|()| {
 				ChannelError::close(String::from("Remote HTLC add would overdraw remaining funds"))
 			})?;
 
-		if next_remote_commitment_stats.inbound_htlcs_count
-			> self.holder_max_accepted_htlcs as usize
-		{
+		let inbound_htlcs_count = remote_htlcs.iter().filter(|htlc| !htlc.outbound).count();
+		let inbound_htlcs_value_msat: u64 = remote_htlcs
+			.iter()
+			.filter_map(|htlc| (!htlc.outbound).then_some(htlc.amount_msat))
+			.sum();
+
+		if inbound_htlcs_count > self.holder_max_accepted_htlcs as usize {
 			return Err(ChannelError::close(format!(
 				"Remote tried to push more than our max accepted HTLCs ({})",
 				self.holder_max_accepted_htlcs,
 			)));
 		}
-		if next_remote_commitment_stats.inbound_htlcs_value_msat
-			> self.holder_max_htlc_value_in_flight_msat
-		{
+		if inbound_htlcs_value_msat > self.holder_max_htlc_value_in_flight_msat {
 			return Err(ChannelError::close(format!(
 				"Remote HTLC add would put them over our max HTLC value ({})",
 				self.holder_max_htlc_value_in_flight_msat,
@@ -4957,55 +5846,30 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 		// violate the reserve value if we do not do this (as we forget inbound HTLCs from the
 		// Channel state once they will not be present in the next received commitment
 		// transaction).
+		if remote_stats.commitment_stats.counterparty_balance_msat
+			< funding.holder_selected_channel_reserve_satoshis * 1000
 		{
-			let remote_commit_tx_fee_msat = if funding.is_outbound() {
-				0
-			} else {
-				next_remote_commitment_stats.commit_tx_fee_sat * 1000
-			};
-			if next_remote_commitment_stats.counterparty_balance_before_fee_msat
-				< remote_commit_tx_fee_msat
-			{
-				return Err(ChannelError::close(
-					"Remote HTLC add would not leave enough to pay for fees".to_owned(),
-				));
-			};
-			if next_remote_commitment_stats
-				.counterparty_balance_before_fee_msat
-				.saturating_sub(remote_commit_tx_fee_msat)
-				< funding.holder_selected_channel_reserve_satoshis * 1000
-			{
-				return Err(ChannelError::close(
-					"Remote HTLC add would put them under remote reserve value".to_owned(),
-				));
-			}
+			return Err(ChannelError::close(
+				"Remote HTLC add would put them under remote reserve value".to_owned(),
+			));
 		}
 
-		if funding.is_outbound() {
-			let next_local_commitment_stats = self
-				.get_next_local_commitment_stats(
-					funding,
-					Some(HTLCAmountDirection { outbound: false, amount_msat: msg.amount_msat }),
-					include_counterparty_unknown_htlcs,
-					fee_spike_buffer_htlc,
-					self.feerate_per_kw,
-					dust_exposure_limiting_feerate,
-				)
-				.map_err(|()| {
-					ChannelError::close(String::from(
-						"Balance after HTLCs and anchors exhausted on local commitment",
-					))
-				})?;
-			// Check that they won't violate our local required channel reserve by adding this HTLC.
-			if next_local_commitment_stats.holder_balance_before_fee_msat
-				< funding.counterparty_selected_channel_reserve_satoshis.unwrap() * 1000
-					+ next_local_commitment_stats.commit_tx_fee_sat * 1000
-			{
-				return Err(ChannelError::close(
-					"Cannot accept HTLC that would put our balance under counterparty-announced channel reserve value".to_owned()
-				));
-			}
-		}
+		// Here we check two things 1) that our local commitment still has at least 1 output
+		// (particularly relevant in 0-reserve channels), and 2) that the counterparty can
+		// still afford the fee on our commitment if they are the funder.
+		let (_local_stats, _local_htlcs) = self
+			.get_next_local_commitment_stats(
+				funding,
+				Some(HTLCAmountDirection { outbound: false, amount_msat: msg.amount_msat }),
+				include_counterparty_unknown_htlcs,
+				fee_spike_buffer_htlc,
+				self.feerate_per_kw,
+				false,
+				dust_exposure_limiting_feerate,
+			)
+			.map_err(|()| {
+				ChannelError::close(String::from("Balance exhausted on local commitment"))
+			})?;
 
 		Ok(())
 	}
@@ -5020,64 +5884,59 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 		// Do not include outbound update_add_htlc's in the holding cell, or those which haven't yet been ACK'ed
 		// by the counterparty (ie. LocalAnnounced HTLCs)
 		let include_counterparty_unknown_htlcs = false;
-		let next_local_commitment_stats = self
+		let (local_stats, _local_htlcs) = self
 			.get_next_local_commitment_stats(
 				funding,
 				None,
 				include_counterparty_unknown_htlcs,
 				0,
 				new_feerate_per_kw,
+				false,
 				dust_exposure_limiting_feerate,
 			)
 			.map_err(|()| {
-				ChannelError::close(String::from(
-					"Balance after HTLCs and anchors exhausted on local commitment",
-				))
+				ChannelError::close(String::from("Funding remote cannot afford proposed new fee"))
 			})?;
 
-		next_local_commitment_stats
-			.get_holder_counterparty_balances_incl_fee_msat()
-			.and_then(|(_, counterparty_balance_incl_fee_msat)| {
-				counterparty_balance_incl_fee_msat
-					.checked_sub(funding.holder_selected_channel_reserve_satoshis * 1000)
-					.ok_or(())
-			})
-			.map_err(|()| {
-				ChannelError::close("Funding remote cannot afford proposed new fee".to_owned())
-			})?;
+		local_stats
+			.commitment_stats
+			.counterparty_balance_msat
+			.checked_sub(funding.holder_selected_channel_reserve_satoshis * 1000)
+			.ok_or(ChannelError::close(
+				"Funding remote cannot afford proposed new fee".to_owned(),
+			))?;
 
-		let next_remote_commitment_stats = self
+		let (remote_stats, _remote_htlcs) = self
 			.get_next_remote_commitment_stats(
 				funding,
 				None,
 				include_counterparty_unknown_htlcs,
 				0,
 				new_feerate_per_kw,
+				false,
 				dust_exposure_limiting_feerate,
 			)
 			.map_err(|()| {
-				ChannelError::close(String::from(
-					"Balance after HTLCs and anchors exhausted on remote commitment",
-				))
+				ChannelError::close(String::from("Balance exhausted on remote commitment"))
 			})?;
 
 		let max_dust_htlc_exposure_msat =
 			self.get_max_dust_htlc_exposure_msat(dust_exposure_limiting_feerate);
-		if next_local_commitment_stats.dust_exposure_msat > max_dust_htlc_exposure_msat {
+		if local_stats.commitment_stats.dust_exposure_msat > max_dust_htlc_exposure_msat {
 			return Err(ChannelError::close(
 				format!(
 					"Peer sent update_fee with a feerate ({}) which may over-expose us to dust-in-flight on our own transactions (totaling {} msat)",
 					new_feerate_per_kw,
-					next_local_commitment_stats.dust_exposure_msat,
+					local_stats.commitment_stats.dust_exposure_msat,
 				)
 			));
 		}
-		if next_remote_commitment_stats.dust_exposure_msat > max_dust_htlc_exposure_msat {
+		if remote_stats.commitment_stats.dust_exposure_msat > max_dust_htlc_exposure_msat {
 			return Err(ChannelError::close(
 				format!(
 					"Peer sent update_fee with a feerate ({}) which may over-expose us to dust-in-flight on our counterparty's transactions (totaling {} msat)",
 					new_feerate_per_kw,
-					next_remote_commitment_stats.dust_exposure_msat,
+					remote_stats.commitment_stats.dust_exposure_msat,
 				)
 			));
 		}
@@ -5105,6 +5964,12 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 		let commitment_txid = {
 			let trusted_tx = commitment_data.tx.trust();
 			let bitcoin_tx = trusted_tx.built_transaction();
+			if bitcoin_tx.transaction.output.is_empty() {
+				return Err(ChannelError::close(
+					"Commitment tx from peer has 0 outputs".to_owned(),
+				));
+			}
+
 			let sighash = bitcoin_tx.get_sighash_all(&funding_script, funding.get_value_satoshis());
 
 			log_trace!(logger, "Checking commitment tx signature {} by key {} against tx {} (sighash {}) with redeemscript {} in channel {}",
@@ -5203,7 +6068,6 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 		);
 
 		self.holder_signer
-			.as_ref()
 			.validate_holder_commitment(
 				&holder_commitment_tx,
 				commitment_data.outbound_htlc_preimages,
@@ -5223,27 +6087,28 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 		// Include outbound update_add_htlc's in the holding cell, and those which haven't yet been ACK'ed by
 		// the counterparty (ie. LocalAnnounced HTLCs)
 		let include_counterparty_unknown_htlcs = true;
-		let next_remote_commitment_stats = if let Ok(stats) = self.get_next_remote_commitment_stats(
-			funding,
-			None,
-			include_counterparty_unknown_htlcs,
-			CONCURRENT_INBOUND_HTLC_FEE_BUFFER as usize,
-			feerate_per_kw,
-			dust_exposure_limiting_feerate,
-		) {
+		let (remote_stats, _remote_htlcs) = if let Ok(stats) = self
+			.get_next_remote_commitment_stats(
+				funding,
+				None,
+				include_counterparty_unknown_htlcs,
+				CONCURRENT_INBOUND_HTLC_FEE_BUFFER as usize,
+				feerate_per_kw,
+				false,
+				dust_exposure_limiting_feerate,
+			) {
 			stats
 		} else {
 			log_debug!(
 				logger,
-				"Cannot afford to send new feerate due to balance after HTLCs and anchors exhausted on remote commitment",
+				"Cannot afford to send new feerate due to balance exhausted on remote commitment",
 			);
 			return false;
 		};
 		// Note that `stats.commit_tx_fee_sat` accounts for any HTLCs that transition from non-dust to dust
 		// under a higher feerate (in the case where HTLC-transactions pay endogenous fees).
-		if next_remote_commitment_stats.holder_balance_before_fee_msat
-			< next_remote_commitment_stats.commit_tx_fee_sat * 1000
-				+ funding.counterparty_selected_channel_reserve_satoshis.unwrap() * 1000
+		if remote_stats.commitment_stats.holder_balance_msat
+			< funding.counterparty_selected_channel_reserve_satoshis.unwrap() * 1000
 		{
 			//TODO: auto-close after a number of failures?
 			log_debug!(logger, "Cannot afford to send new feerate at {}", feerate_per_kw);
@@ -5254,7 +6119,7 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 		// `feerate_per_kw`.
 		let max_dust_htlc_exposure_msat =
 			self.get_max_dust_htlc_exposure_msat(dust_exposure_limiting_feerate);
-		if next_remote_commitment_stats.dust_exposure_msat > max_dust_htlc_exposure_msat {
+		if remote_stats.commitment_stats.dust_exposure_msat > max_dust_htlc_exposure_msat {
 			log_debug!(
 				logger,
 				"Cannot afford to send new feerate at {} without infringing max dust htlc exposure",
@@ -5263,23 +6128,24 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 			return false;
 		}
 
-		let next_local_commitment_stats = if let Ok(stats) = self.get_next_local_commitment_stats(
+		let (local_stats, _local_htlcs) = if let Ok(stats) = self.get_next_local_commitment_stats(
 			funding,
 			None,
 			include_counterparty_unknown_htlcs,
 			CONCURRENT_INBOUND_HTLC_FEE_BUFFER as usize,
 			feerate_per_kw,
+			false,
 			dust_exposure_limiting_feerate,
 		) {
 			stats
 		} else {
 			log_debug!(
 				logger,
-				"Cannot afford to send new feerate due to balance after HTLCs and anchors exhausted on local commitment",
+				"Cannot afford to send new feerate due to balance exhausted on local commitment",
 			);
 			return false;
 		};
-		if next_local_commitment_stats.dust_exposure_msat > max_dust_htlc_exposure_msat {
+		if local_stats.commitment_stats.dust_exposure_msat > max_dust_htlc_exposure_msat {
 			log_debug!(
 				logger,
 				"Cannot afford to send new feerate at {} without infringing max dust htlc exposure",
@@ -5309,69 +6175,86 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 			cmp::max(self.feerate_per_kw, self.pending_update_fee.map(|(fee, _)| fee).unwrap_or(0));
 		// A `None` `HTLCCandidate` is used as in this case because we're already accounting for
 		// the incoming HTLC as it has been fully committed by both sides.
-		let next_local_commitment_stats = self
+		let (local_stats, _local_htlcs) = self
 			.get_next_local_commitment_stats(
 				funding,
 				None,
 				include_counterparty_unknown_htlcs,
 				fee_spike_buffer_htlc,
 				feerate,
+				false,
 				dust_exposure_limiting_feerate,
 			)
 			.map_err(|()| {
-				log_trace!(logger, "Attempting to fail HTLC due to balance after HTLCs and anchors exhausted on local commitment");
+				log_trace!(
+					logger,
+					"Attempting to fail HTLC due to balance exhausted on local commitment"
+				);
 				LocalHTLCFailureReason::ChannelBalanceOverdrawn
 			})?;
-		let next_remote_commitment_stats = self
+		let (remote_stats, _remote_htlcs) = self
 			.get_next_remote_commitment_stats(
 				funding,
 				None,
 				include_counterparty_unknown_htlcs,
 				fee_spike_buffer_htlc,
 				feerate,
+				false,
 				dust_exposure_limiting_feerate,
 			)
 			.map_err(|()| {
-				log_trace!(logger, "Attempting to fail HTLC due to balance after HTLCs and anchors exhausted on remote commitment");
+				log_trace!(
+					logger,
+					"Attempting to fail HTLC due to balance exhausted on remote commitment"
+				);
 				LocalHTLCFailureReason::ChannelBalanceOverdrawn
 			})?;
 
 		let max_dust_htlc_exposure_msat =
 			self.get_max_dust_htlc_exposure_msat(dust_exposure_limiting_feerate);
-		if next_remote_commitment_stats.dust_exposure_msat > max_dust_htlc_exposure_msat {
+		if remote_stats.commitment_stats.dust_exposure_msat > max_dust_htlc_exposure_msat {
 			// Note that the total dust exposure includes both the dust HTLCs and the excess mining fees of
 			// the counterparty commitment transaction
 			log_info!(
 				logger,
 				"Cannot accept value that would put our total dust exposure at {} over the limit {} on counterparty commitment tx",
-			        next_remote_commitment_stats.dust_exposure_msat,
+			        remote_stats.commitment_stats.dust_exposure_msat,
 				max_dust_htlc_exposure_msat,
 			);
 			return Err(LocalHTLCFailureReason::DustLimitCounterparty);
 		}
-		if next_local_commitment_stats.dust_exposure_msat > max_dust_htlc_exposure_msat {
+		if local_stats.commitment_stats.dust_exposure_msat > max_dust_htlc_exposure_msat {
 			log_info!(
 				logger,
 				"Cannot accept value that would put our exposure to dust HTLCs at {} over the limit {} on holder commitment tx",
-				next_local_commitment_stats.dust_exposure_msat,
+				local_stats.commitment_stats.dust_exposure_msat,
 				max_dust_htlc_exposure_msat,
 			);
 			return Err(LocalHTLCFailureReason::DustLimitHolder);
 		}
 
 		if !funding.is_outbound() {
-			let mut remote_fee_incl_fee_spike_buffer_htlc_msat =
-				next_remote_commitment_stats.commit_tx_fee_sat * 1000;
 			// Note that with anchor outputs we are no longer as sensitive to fee spikes, so we don't need
 			// to account for them.
-			if !funding.get_channel_type().supports_anchors_zero_fee_htlc_tx() {
-				remote_fee_incl_fee_spike_buffer_htlc_msat *=
-					FEE_SPIKE_BUFFER_FEE_INCREASE_MULTIPLE;
-			}
-			if next_remote_commitment_stats
-				.counterparty_balance_before_fee_msat
-				.saturating_sub(funding.holder_selected_channel_reserve_satoshis * 1000)
-				< remote_fee_incl_fee_spike_buffer_htlc_msat
+			let (remote_stats, _remote_htlcs) = self
+				.get_next_remote_commitment_stats(
+					funding,
+					None,
+					include_counterparty_unknown_htlcs,
+					fee_spike_buffer_htlc,
+					feerate,
+					true,
+					dust_exposure_limiting_feerate,
+				)
+				.map_err(|()| {
+					log_trace!(
+						logger,
+						"Attempting to fail HTLC due to balance exhausted on remote commitment"
+					);
+					LocalHTLCFailureReason::FeeSpikeBuffer
+				})?;
+			if remote_stats.commitment_stats.counterparty_balance_msat
+				< funding.holder_selected_channel_reserve_satoshis * 1000
 			{
 				log_info!(
 					logger,
@@ -5490,7 +6373,7 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 
 		let value_to_self_msat = (funding.value_to_self_msat + value_to_self_claimed_msat).checked_sub(value_to_remote_claimed_msat).unwrap();
 
-		let (tx, stats) = SpecTxBuilder {}.build_commitment_transaction(
+		let (tx, _stats) = SpecTxBuilder {}.build_commitment_transaction(
 			local,
 			commitment_number,
 			per_commitment_point,
@@ -5506,24 +6389,38 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 		{
 			let PredictedNextFee { predicted_feerate, predicted_nondust_htlc_count, predicted_fee_sat } = if local { *funding.next_local_fee.lock().unwrap() } else { *funding.next_remote_fee.lock().unwrap() };
 			if predicted_feerate == tx.negotiated_feerate_per_kw() && predicted_nondust_htlc_count == tx.nondust_htlcs().len() {
-				assert_eq!(predicted_fee_sat, stats.commit_tx_fee_sat);
+				assert_eq!(predicted_fee_sat, _stats.commit_tx_fee_sat);
 			}
 		}
 		#[cfg(debug_assertions)]
 		{
 			// Make sure that the to_self/to_remote is always either past the appropriate
 			// channel_reserve *or* it is making progress towards it.
-			let mut broadcaster_max_commitment_tx_output = if generated_by_local {
-				funding.holder_max_commitment_tx_output.lock().unwrap()
+			let mut broadcaster_prev_commitment_balance = if generated_by_local {
+				funding.holder_prev_commitment_tx_balance.lock().unwrap()
 			} else {
-				funding.counterparty_max_commitment_tx_output.lock().unwrap()
+				funding.counterparty_prev_commitment_tx_balance.lock().unwrap()
 			};
-			debug_assert!(broadcaster_max_commitment_tx_output.0 <= stats.local_balance_before_fee_msat || stats.local_balance_before_fee_msat / 1000 >= funding.counterparty_selected_channel_reserve_satoshis.unwrap());
-			broadcaster_max_commitment_tx_output.0 = cmp::max(broadcaster_max_commitment_tx_output.0, stats.local_balance_before_fee_msat);
-			debug_assert!(broadcaster_max_commitment_tx_output.1 <= stats.remote_balance_before_fee_msat || stats.remote_balance_before_fee_msat / 1000 >= funding.holder_selected_channel_reserve_satoshis);
-			broadcaster_max_commitment_tx_output.1 = cmp::max(broadcaster_max_commitment_tx_output.1, stats.remote_balance_before_fee_msat);
-		}
 
+			// This assumes that once our balance rises above the counterparty selected
+			// reserve, it never drops below again. But we allow our counterparty to
+			// push us under our reserve when we are the funder and they add a HTLC, as
+			// this is really their problem. Hence, we only run this assert in tests.
+			#[cfg(test)]
+			if _stats.local_balance_before_fee_msat / 1000 < funding.counterparty_selected_channel_reserve_satoshis.unwrap() {
+				// If the local balance is below the reserve on this new commitment, it MUST be
+				// greater than or equal to the one on the previous commitment.
+				debug_assert!(broadcaster_prev_commitment_balance.0 <= _stats.local_balance_before_fee_msat);
+			}
+			broadcaster_prev_commitment_balance.0 = _stats.local_balance_before_fee_msat;
+
+			if _stats.remote_balance_before_fee_msat / 1000 < funding.holder_selected_channel_reserve_satoshis {
+				// If the remote balance is below the reserve on this new commitment, it MUST be
+				// greater than or equal to the one on the previous commitment.
+				debug_assert!(broadcaster_prev_commitment_balance.1 <= _stats.remote_balance_before_fee_msat);
+			}
+			broadcaster_prev_commitment_balance.1 = _stats.remote_balance_before_fee_msat;
+		}
 
 		// This populates the HTLC-source table with the indices from the HTLCs in the commitment
 		// transaction.
@@ -5592,111 +6489,6 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 		self.counterparty_forwarding_info.clone()
 	}
 
-	/// Returns a HTLCStats about pending htlcs
-	#[rustfmt::skip]
-	fn get_pending_htlc_stats(
-		&self, funding: &FundingScope, outbound_feerate_update: Option<u32>,
-		dust_exposure_limiting_feerate: Option<u32>,
-	) -> HTLCStats {
-		let context = self;
-
-		let dust_buffer_feerate = self.get_dust_buffer_feerate(outbound_feerate_update);
-		let (htlc_success_tx_fee_sat, htlc_timeout_tx_fee_sat) = second_stage_tx_fees_sat(
-			funding.get_channel_type(), dust_buffer_feerate,
-		);
-
-		let mut on_holder_tx_dust_exposure_msat = 0;
-		let mut on_counterparty_tx_dust_exposure_msat = 0;
-
-		let mut on_counterparty_tx_offered_nondust_htlcs = 0;
-		let mut on_counterparty_tx_accepted_nondust_htlcs = 0;
-
-		let mut pending_inbound_htlcs_value_msat = 0;
-
-		{
-			let counterparty_dust_limit_timeout_sat = htlc_timeout_tx_fee_sat + context.counterparty_dust_limit_satoshis;
-			let holder_dust_limit_success_sat = htlc_success_tx_fee_sat + context.holder_dust_limit_satoshis;
-			for htlc in context.pending_inbound_htlcs.iter() {
-				pending_inbound_htlcs_value_msat += htlc.amount_msat;
-				if htlc.amount_msat / 1000 < counterparty_dust_limit_timeout_sat {
-					on_counterparty_tx_dust_exposure_msat += htlc.amount_msat;
-				} else {
-					on_counterparty_tx_offered_nondust_htlcs += 1;
-				}
-				if htlc.amount_msat / 1000 < holder_dust_limit_success_sat {
-					on_holder_tx_dust_exposure_msat += htlc.amount_msat;
-				}
-			}
-		}
-
-		let mut pending_outbound_htlcs_value_msat = 0;
-		let mut pending_outbound_htlcs = self.pending_outbound_htlcs.len();
-		{
-			let counterparty_dust_limit_success_sat = htlc_success_tx_fee_sat + context.counterparty_dust_limit_satoshis;
-			let holder_dust_limit_timeout_sat = htlc_timeout_tx_fee_sat + context.holder_dust_limit_satoshis;
-			for htlc in context.pending_outbound_htlcs.iter() {
-				pending_outbound_htlcs_value_msat += htlc.amount_msat;
-				if htlc.amount_msat / 1000 < counterparty_dust_limit_success_sat {
-					on_counterparty_tx_dust_exposure_msat += htlc.amount_msat;
-				} else {
-					on_counterparty_tx_accepted_nondust_htlcs += 1;
-				}
-				if htlc.amount_msat / 1000 < holder_dust_limit_timeout_sat {
-					on_holder_tx_dust_exposure_msat += htlc.amount_msat;
-				}
-			}
-
-			for update in context.holding_cell_htlc_updates.iter() {
-				if let &HTLCUpdateAwaitingACK::AddHTLC { ref amount_msat, .. } = update {
-					pending_outbound_htlcs += 1;
-					pending_outbound_htlcs_value_msat += amount_msat;
-					if *amount_msat / 1000 < counterparty_dust_limit_success_sat {
-						on_counterparty_tx_dust_exposure_msat += amount_msat;
-					} else {
-						on_counterparty_tx_accepted_nondust_htlcs += 1;
-					}
-					if *amount_msat / 1000 < holder_dust_limit_timeout_sat {
-						on_holder_tx_dust_exposure_msat += amount_msat;
-					}
-				}
-			}
-		}
-
-		// Include any mining "excess" fees in the dust calculation
-		let excess_feerate_opt = outbound_feerate_update
-			.or(self.pending_update_fee.map(|(fee, _)| fee))
-			.unwrap_or(self.feerate_per_kw)
-			.checked_sub(dust_exposure_limiting_feerate.unwrap_or(0));
-
-		// Dust exposure is only decoupled from feerate for zero fee commitment channels.
-		let is_zero_fee_comm = funding.get_channel_type().supports_anchor_zero_fee_commitments();
-		debug_assert_eq!(is_zero_fee_comm, dust_exposure_limiting_feerate.is_none());
-		if is_zero_fee_comm {
-			debug_assert_eq!(excess_feerate_opt, Some(0));
-		}
-
-		let extra_nondust_htlc_on_counterparty_tx_dust_exposure_msat = excess_feerate_opt.map(|excess_feerate| {
-			let extra_htlc_commit_tx_fee_sat = SpecTxBuilder {}.commit_tx_fee_sat(excess_feerate, on_counterparty_tx_accepted_nondust_htlcs + 1 + on_counterparty_tx_offered_nondust_htlcs, funding.get_channel_type());
-			let extra_htlc_htlc_tx_fees_sat = chan_utils::htlc_tx_fees_sat(excess_feerate, on_counterparty_tx_accepted_nondust_htlcs + 1, on_counterparty_tx_offered_nondust_htlcs, funding.get_channel_type());
-
-			let commit_tx_fee_sat = SpecTxBuilder {}.commit_tx_fee_sat(excess_feerate, on_counterparty_tx_accepted_nondust_htlcs + on_counterparty_tx_offered_nondust_htlcs, funding.get_channel_type());
-			let htlc_tx_fees_sat = chan_utils::htlc_tx_fees_sat(excess_feerate, on_counterparty_tx_accepted_nondust_htlcs, on_counterparty_tx_offered_nondust_htlcs, funding.get_channel_type());
-
-			let extra_htlc_dust_exposure = on_counterparty_tx_dust_exposure_msat + (extra_htlc_commit_tx_fee_sat + extra_htlc_htlc_tx_fees_sat) * 1000;
-			on_counterparty_tx_dust_exposure_msat += (commit_tx_fee_sat + htlc_tx_fees_sat) * 1000;
-			extra_htlc_dust_exposure
-		});
-
-		HTLCStats {
-			pending_outbound_htlcs,
-			pending_inbound_htlcs_value_msat,
-			pending_outbound_htlcs_value_msat,
-			on_counterparty_tx_dust_exposure_msat,
-			extra_nondust_htlc_on_counterparty_tx_dust_exposure_msat,
-			on_holder_tx_dust_exposure_msat,
-		}
-	}
-
 	/// Returns information on all pending inbound HTLCs.
 	#[rustfmt::skip]
 	pub fn get_pending_inbound_htlc_details(&self, funding: &FundingScope) -> Vec<InboundHTLCDetails> {
@@ -5751,7 +6543,6 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 	#[rustfmt::skip]
 	pub fn get_pending_outbound_htlc_details(&self, funding: &FundingScope) -> Vec<OutboundHTLCDetails> {
 		let mut outbound_details = Vec::new();
-
 		let dust_buffer_feerate = self.get_dust_buffer_feerate(None);
 		let (_, htlc_timeout_tx_fee_sat) = second_stage_tx_fees_sat(
 			funding.get_channel_type(), dust_buffer_feerate,
@@ -5766,6 +6557,7 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 				skimmed_fee_msat: htlc.skimmed_fee_msat,
 				state: Some((&htlc.state).into()),
 				is_dust: htlc.amount_msat / 1000 < holder_dust_limit_timeout_sat,
+				source: Some(htlc.source.to_outbound()),
 			});
 		}
 		for holding_cell_update in self.holding_cell_htlc_updates.iter() {
@@ -5774,6 +6566,7 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 				cltv_expiry,
 				payment_hash,
 				skimmed_fee_msat,
+				ref source,
 				..
 			} = *holding_cell_update {
 				outbound_details.push(OutboundHTLCDetails{
@@ -5784,321 +6577,62 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 					skimmed_fee_msat: skimmed_fee_msat,
 					state: Some(OutboundHTLCStateDetails::AwaitingRemoteRevokeToAdd),
 					is_dust: amount_msat / 1000 < holder_dust_limit_timeout_sat,
+					source: Some(source.to_outbound()),
 				});
 			}
 		}
 		outbound_details
 	}
 
-	#[rustfmt::skip]
 	fn get_available_balances_for_scope<F: FeeEstimator>(
 		&self, funding: &FundingScope, fee_estimator: &LowerBoundedFeeEstimator<F>,
-	) -> AvailableBalances {
-		let context = &self;
-		// Note that we have to handle overflow due to the case mentioned in the docs in general
-		// here.
+	) -> Result<AvailableBalances, ()> {
+		let htlc_candidate = None;
+		let include_counterparty_unknown_htlcs = true;
+		let addl_nondust_htlc_count = 0;
+		let dust_exposure_limiting_feerate =
+			self.get_dust_exposure_limiting_feerate(&fee_estimator, funding.get_channel_type());
 
-		let dust_exposure_limiting_feerate = self.get_dust_exposure_limiting_feerate(
-			&fee_estimator, funding.get_channel_type(),
-		);
-		let htlc_stats = context.get_pending_htlc_stats(funding, None, dust_exposure_limiting_feerate);
+		let balances = self
+			.get_next_remote_commitment_stats(
+				funding,
+				htlc_candidate,
+				include_counterparty_unknown_htlcs,
+				addl_nondust_htlc_count,
+				self.feerate_per_kw,
+				false,
+				dust_exposure_limiting_feerate,
+			)
+			.map(|(remote_stats, _)| remote_stats.available_balances)?;
 
-		// Subtract any non-HTLC outputs from the local and remote balances
-		let (local_balance_before_fee_msat, remote_balance_before_fee_msat) = SpecTxBuilder {}.subtract_non_htlc_outputs(
-			funding.is_outbound(),
-			funding.value_to_self_msat.saturating_sub(htlc_stats.pending_outbound_htlcs_value_msat),
-			(funding.get_value_satoshis() * 1000).checked_sub(funding.value_to_self_msat).unwrap().saturating_sub(htlc_stats.pending_inbound_htlcs_value_msat),
-			funding.get_channel_type(),
-		);
-
-		let outbound_capacity_msat = local_balance_before_fee_msat
-				.saturating_sub(
-					funding.counterparty_selected_channel_reserve_satoshis.unwrap_or(0) * 1000);
-
-		let mut available_capacity_msat = outbound_capacity_msat;
-		let (real_htlc_success_tx_fee_sat, real_htlc_timeout_tx_fee_sat) = second_stage_tx_fees_sat(
-				funding.get_channel_type(), context.feerate_per_kw,
-		);
-
-		if funding.is_outbound() {
-			// We should mind channel commit tx fee when computing how much of the available capacity
-			// can be used in the next htlc. Mirrors the logic in send_htlc.
-			//
-			// The fee depends on whether the amount we will be sending is above dust or not,
-			// and the answer will in turn change the amount itself — making it a circular
-			// dependency.
-			// This complicates the computation around dust-values, up to the one-htlc-value.
-			let fee_spike_buffer_htlc = if funding.get_channel_type().supports_anchor_zero_fee_commitments() {
-				None
-			} else {
-				Some(())
-			};
-
-			let real_dust_limit_timeout_sat = real_htlc_timeout_tx_fee_sat + context.holder_dust_limit_satoshis;
-			let htlc_above_dust = HTLCCandidate::new(real_dust_limit_timeout_sat * 1000, HTLCInitiator::LocalOffered);
-			let mut max_reserved_commit_tx_fee_msat = context.next_local_commit_tx_fee_msat(&funding, htlc_above_dust, fee_spike_buffer_htlc);
-			let htlc_dust = HTLCCandidate::new(real_dust_limit_timeout_sat * 1000 - 1, HTLCInitiator::LocalOffered);
-			let mut min_reserved_commit_tx_fee_msat = context.next_local_commit_tx_fee_msat(&funding, htlc_dust, fee_spike_buffer_htlc);
-
-			if !funding.get_channel_type().supports_anchors_zero_fee_htlc_tx() {
-				max_reserved_commit_tx_fee_msat *= FEE_SPIKE_BUFFER_FEE_INCREASE_MULTIPLE;
-				min_reserved_commit_tx_fee_msat *= FEE_SPIKE_BUFFER_FEE_INCREASE_MULTIPLE;
-			}
-
-			// We will first subtract the fee as if we were above-dust. Then, if the resulting
-			// value ends up being below dust, we have this fee available again. In that case,
-			// match the value to right-below-dust.
-			let mut capacity_minus_commitment_fee_msat: i64 = available_capacity_msat as i64 -
-				max_reserved_commit_tx_fee_msat as i64;
-			if capacity_minus_commitment_fee_msat < (real_dust_limit_timeout_sat as i64) * 1000 {
-				let one_htlc_difference_msat = max_reserved_commit_tx_fee_msat - min_reserved_commit_tx_fee_msat;
-				debug_assert!(one_htlc_difference_msat != 0);
-				capacity_minus_commitment_fee_msat += one_htlc_difference_msat as i64;
-				capacity_minus_commitment_fee_msat = cmp::min(real_dust_limit_timeout_sat as i64 * 1000 - 1, capacity_minus_commitment_fee_msat);
-				available_capacity_msat = cmp::max(0, cmp::min(capacity_minus_commitment_fee_msat, available_capacity_msat as i64)) as u64;
-			} else {
-				available_capacity_msat = capacity_minus_commitment_fee_msat as u64;
-			}
-		} else {
-			// If the channel is inbound (i.e. counterparty pays the fee), we need to make sure
-			// sending a new HTLC won't reduce their balance below our reserve threshold.
-			let real_dust_limit_success_sat = real_htlc_success_tx_fee_sat + context.counterparty_dust_limit_satoshis;
-			let htlc_above_dust = HTLCCandidate::new(real_dust_limit_success_sat * 1000, HTLCInitiator::LocalOffered);
-			let max_reserved_commit_tx_fee_msat = context.next_remote_commit_tx_fee_msat(funding, Some(htlc_above_dust), None);
-
-			let holder_selected_chan_reserve_msat = funding.holder_selected_channel_reserve_satoshis * 1000;
-			if remote_balance_before_fee_msat < max_reserved_commit_tx_fee_msat + holder_selected_chan_reserve_msat {
-				// If another HTLC's fee would reduce the remote's balance below the reserve limit
-				// we've selected for them, we can only send dust HTLCs.
-				available_capacity_msat = cmp::min(available_capacity_msat, real_dust_limit_success_sat * 1000 - 1);
-			}
+		#[cfg(debug_assertions)]
+		if balances.next_outbound_htlc_limit_msat >= balances.next_outbound_htlc_minimum_msat
+			&& balances.next_outbound_htlc_limit_msat != 0
+		{
+			let (remote_stats, _remote_htlcs) = self
+				.get_next_remote_commitment_stats(
+					funding,
+					Some(HTLCAmountDirection {
+						outbound: true,
+						// Note that this likely creates a non-dust HTLC, we could add a check for the
+						// biggest dust HTLC to make sure we still have a broadcastable commitment in
+						// that case.
+						amount_msat: balances.next_outbound_htlc_limit_msat,
+					}),
+					include_counterparty_unknown_htlcs,
+					addl_nondust_htlc_count,
+					self.feerate_per_kw,
+					false,
+					dust_exposure_limiting_feerate,
+				)
+				.unwrap();
+			assert!(
+				remote_stats.commitment_stats.holder_balance_msat
+					>= funding.counterparty_selected_channel_reserve_satoshis.unwrap_or(0) * 1000
+			);
 		}
 
-		let mut next_outbound_htlc_minimum_msat = context.counterparty_htlc_minimum_msat;
-
-		// If we get close to our maximum dust exposure, we end up in a situation where we can send
-		// between zero and the remaining dust exposure limit remaining OR above the dust limit.
-		// Because we cannot express this as a simple min/max, we prefer to tell the user they can
-		// send above the dust limit (as the router can always overpay to meet the dust limit).
-		let mut remaining_msat_below_dust_exposure_limit = None;
-		let mut dust_exposure_dust_limit_msat = 0;
-		let max_dust_htlc_exposure_msat = context.get_max_dust_htlc_exposure_msat(dust_exposure_limiting_feerate);
-
-		let dust_buffer_feerate = self.get_dust_buffer_feerate(None);
-		let (buffer_htlc_success_tx_fee_sat, buffer_htlc_timeout_tx_fee_sat) = second_stage_tx_fees_sat(
-			funding.get_channel_type(), dust_buffer_feerate,
-		);
-		let buffer_dust_limit_success_sat = buffer_htlc_success_tx_fee_sat + context.counterparty_dust_limit_satoshis;
-		let buffer_dust_limit_timeout_sat = buffer_htlc_timeout_tx_fee_sat + context.holder_dust_limit_satoshis;
-
-		if let Some(extra_htlc_dust_exposure) = htlc_stats.extra_nondust_htlc_on_counterparty_tx_dust_exposure_msat {
-			if extra_htlc_dust_exposure > max_dust_htlc_exposure_msat {
-				// If adding an extra HTLC would put us over the dust limit in total fees, we cannot
-				// send any non-dust HTLCs.
-				available_capacity_msat = cmp::min(available_capacity_msat, buffer_dust_limit_success_sat * 1000);
-			}
-		}
-
-		if htlc_stats.on_counterparty_tx_dust_exposure_msat.saturating_add(buffer_dust_limit_success_sat * 1000) > max_dust_htlc_exposure_msat.saturating_add(1) {
-			// Note that we don't use the `counterparty_tx_dust_exposure` (with
-			// `htlc_dust_exposure_msat`) here as it only applies to non-dust HTLCs.
-			remaining_msat_below_dust_exposure_limit =
-				Some(max_dust_htlc_exposure_msat.saturating_sub(htlc_stats.on_counterparty_tx_dust_exposure_msat));
-			dust_exposure_dust_limit_msat = cmp::max(dust_exposure_dust_limit_msat, buffer_dust_limit_success_sat * 1000);
-		}
-
-		if htlc_stats.on_holder_tx_dust_exposure_msat as i64 + buffer_dust_limit_timeout_sat as i64 * 1000 - 1 > max_dust_htlc_exposure_msat.try_into().unwrap_or(i64::max_value()) {
-			remaining_msat_below_dust_exposure_limit = Some(cmp::min(
-				remaining_msat_below_dust_exposure_limit.unwrap_or(u64::max_value()),
-				max_dust_htlc_exposure_msat.saturating_sub(htlc_stats.on_holder_tx_dust_exposure_msat)));
-			dust_exposure_dust_limit_msat = cmp::max(dust_exposure_dust_limit_msat, buffer_dust_limit_timeout_sat * 1000);
-		}
-
-		if let Some(remaining_limit_msat) = remaining_msat_below_dust_exposure_limit {
-			if available_capacity_msat < dust_exposure_dust_limit_msat {
-				available_capacity_msat = cmp::min(available_capacity_msat, remaining_limit_msat);
-			} else {
-				next_outbound_htlc_minimum_msat = cmp::max(next_outbound_htlc_minimum_msat, dust_exposure_dust_limit_msat);
-			}
-		}
-
-		available_capacity_msat = cmp::min(available_capacity_msat,
-			context.counterparty_max_htlc_value_in_flight_msat - htlc_stats.pending_outbound_htlcs_value_msat);
-
-		if htlc_stats.pending_outbound_htlcs + 1 > context.counterparty_max_accepted_htlcs as usize {
-			available_capacity_msat = 0;
-		}
-
-		#[allow(deprecated)] // TODO: Remove once balance_msat is removed.
-		AvailableBalances {
-			inbound_capacity_msat: remote_balance_before_fee_msat.saturating_sub(funding.holder_selected_channel_reserve_satoshis * 1000),
-			outbound_capacity_msat,
-			next_outbound_htlc_limit_msat: available_capacity_msat,
-			next_outbound_htlc_minimum_msat,
-		}
-	}
-
-	/// Get the commitment tx fee for the local's (i.e. our) next commitment transaction based on the
-	/// number of pending HTLCs that are on track to be in our next commitment tx.
-	///
-	/// Includes the `HTLCCandidate` given by `htlc` and an additional non-dust HTLC if
-	/// `fee_spike_buffer_htlc` is `Some`.
-	///
-	/// The first extra HTLC is useful for determining whether we can accept a further HTLC, the
-	/// second allows for creating a buffer to ensure a further HTLC can always be accepted/added.
-	///
-	/// Dust HTLCs are excluded.
-	#[rustfmt::skip]
-	fn next_local_commit_tx_fee_msat(
-		&self, funding: &FundingScope, htlc: HTLCCandidate, fee_spike_buffer_htlc: Option<()>,
-	) -> u64 {
-		let context = self;
-		assert!(funding.is_outbound());
-
-		if funding.get_channel_type().supports_anchor_zero_fee_commitments() {
-			debug_assert_eq!(context.feerate_per_kw, 0);
-			debug_assert!(fee_spike_buffer_htlc.is_none());
-			return 0;
-		}
-
-		let (htlc_success_tx_fee_sat, htlc_timeout_tx_fee_sat) = second_stage_tx_fees_sat(
-			funding.get_channel_type(), context.feerate_per_kw,
-		);
-		let real_dust_limit_success_sat = htlc_success_tx_fee_sat + context.holder_dust_limit_satoshis;
-		let real_dust_limit_timeout_sat = htlc_timeout_tx_fee_sat + context.holder_dust_limit_satoshis;
-
-		let mut addl_htlcs = 0;
-		if fee_spike_buffer_htlc.is_some() { addl_htlcs += 1; }
-		match htlc.origin {
-			HTLCInitiator::LocalOffered => {
-				if htlc.amount_msat / 1000 >= real_dust_limit_timeout_sat {
-					addl_htlcs += 1;
-				}
-			},
-			HTLCInitiator::RemoteOffered => {
-				if htlc.amount_msat / 1000 >= real_dust_limit_success_sat {
-					addl_htlcs += 1;
-				}
-			}
-		}
-
-		let mut included_htlcs = 0;
-		for ref htlc in context.pending_inbound_htlcs.iter() {
-			if htlc.amount_msat / 1000 < real_dust_limit_success_sat {
-				continue
-			}
-			// We include LocalRemoved HTLCs here because we may still need to broadcast a commitment
-			// transaction including this HTLC if it times out before they RAA.
-			included_htlcs += 1;
-		}
-
-		for ref htlc in context.pending_outbound_htlcs.iter() {
-			if htlc.amount_msat / 1000 < real_dust_limit_timeout_sat {
-				continue
-			}
-			match htlc.state {
-				OutboundHTLCState::LocalAnnounced {..} => included_htlcs += 1,
-				OutboundHTLCState::Committed => included_htlcs += 1,
-				OutboundHTLCState::RemoteRemoved {..} => included_htlcs += 1,
-				// We don't include AwaitingRemoteRevokeToRemove HTLCs because our next commitment
-				// transaction won't be generated until they send us their next RAA, which will mean
-				// dropping any HTLCs in this state.
-				_ => {},
-			}
-		}
-
-		for htlc in context.holding_cell_htlc_updates.iter() {
-			match htlc {
-				&HTLCUpdateAwaitingACK::AddHTLC { amount_msat, .. } => {
-					if amount_msat / 1000 < real_dust_limit_timeout_sat {
-						continue
-					}
-					included_htlcs += 1
-				},
-				_ => {}, // Don't include claims/fails that are awaiting ack, because once we get the
-				         // ack we're guaranteed to never include them in commitment txs anymore.
-			}
-		}
-
-		let num_htlcs = included_htlcs + addl_htlcs;
-		SpecTxBuilder {}.commit_tx_fee_sat(context.feerate_per_kw, num_htlcs, funding.get_channel_type()) * 1000
-	}
-
-	/// Get the commitment tx fee for the remote's next commitment transaction based on the number of
-	/// pending HTLCs that are on track to be in their next commitment tx
-	///
-	/// Optionally includes the `HTLCCandidate` given by `htlc` and an additional non-dust HTLC if
-	/// `fee_spike_buffer_htlc` is `Some`.
-	///
-	/// The first extra HTLC is useful for determining whether we can accept a further HTLC, the
-	/// second allows for creating a buffer to ensure a further HTLC can always be accepted/added.
-	///
-	/// Dust HTLCs are excluded.
-	#[rustfmt::skip]
-	fn next_remote_commit_tx_fee_msat(
-		&self, funding: &FundingScope, htlc: Option<HTLCCandidate>, fee_spike_buffer_htlc: Option<()>,
-	) -> u64 {
-		let context = self;
-		assert!(!funding.is_outbound());
-
-		if funding.get_channel_type().supports_anchor_zero_fee_commitments() {
-			debug_assert_eq!(context.feerate_per_kw, 0);
-			debug_assert!(fee_spike_buffer_htlc.is_none());
-			return 0
-		}
-
-		debug_assert!(htlc.is_some() || fee_spike_buffer_htlc.is_some(), "At least one of the options must be set");
-
-		let (htlc_success_tx_fee_sat, htlc_timeout_tx_fee_sat) = second_stage_tx_fees_sat(
-			funding.get_channel_type(), context.feerate_per_kw,
-		);
-		let real_dust_limit_success_sat = htlc_success_tx_fee_sat + context.counterparty_dust_limit_satoshis;
-		let real_dust_limit_timeout_sat = htlc_timeout_tx_fee_sat + context.counterparty_dust_limit_satoshis;
-
-		let mut addl_htlcs = 0;
-		if fee_spike_buffer_htlc.is_some() { addl_htlcs += 1; }
-		if let Some(htlc) = &htlc {
-			match htlc.origin {
-				HTLCInitiator::LocalOffered => {
-					if htlc.amount_msat / 1000 >= real_dust_limit_success_sat {
-						addl_htlcs += 1;
-					}
-				},
-				HTLCInitiator::RemoteOffered => {
-					if htlc.amount_msat / 1000 >= real_dust_limit_timeout_sat {
-						addl_htlcs += 1;
-					}
-				}
-			}
-		}
-
-		// When calculating the set of HTLCs which will be included in their next commitment_signed, all
-		// non-dust inbound HTLCs are included (as all states imply it will be included) and only
-		// committed outbound HTLCs, see below.
-		let mut included_htlcs = 0;
-		for ref htlc in context.pending_inbound_htlcs.iter() {
-			if htlc.amount_msat / 1000 < real_dust_limit_timeout_sat {
-				continue
-			}
-			included_htlcs += 1;
-		}
-
-		for ref htlc in context.pending_outbound_htlcs.iter() {
-			if htlc.amount_msat / 1000 < real_dust_limit_success_sat {
-				continue
-			}
-			// We only include outbound HTLCs if it will not be included in their next commitment_signed,
-			// i.e. if they've responded to us with an RAA after announcement.
-			match htlc.state {
-				OutboundHTLCState::Committed => included_htlcs += 1,
-				OutboundHTLCState::RemoteRemoved {..} => included_htlcs += 1,
-				OutboundHTLCState::LocalAnnounced { .. } => included_htlcs += 1,
-				_ => {},
-			}
-		}
-
-		let num_htlcs = included_htlcs + addl_htlcs;
-		SpecTxBuilder {}.commit_tx_fee_sat(context.feerate_per_kw, num_htlcs, funding.get_channel_type()) * 1000
+		Ok(balances)
 	}
 
 	#[rustfmt::skip]
@@ -6282,15 +6816,16 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 			&self.channel_id(), counterparty_initial_bitcoin_tx.txid, encode::serialize_hex(&counterparty_initial_bitcoin_tx.transaction));
 
 		// We sign "counterparty" commitment transaction, allowing them to broadcast the tx if they wish.
-		let signature = match &self.holder_signer {
-			// TODO (arik): move match into calling method for Taproot
-			ChannelSignerType::Ecdsa(ecdsa) => ecdsa.sign_counterparty_commitment(
-				channel_parameters, &counterparty_initial_commitment_tx, Vec::new(), Vec::new(), &self.secp_ctx
-			).ok(),
-			// TODO (taproot|arik)
-			#[cfg(taproot)]
-			_ => todo!()
-		};
+		let signature = self
+			.holder_signer
+			.sign_counterparty_commitment(
+				channel_parameters,
+				&counterparty_initial_commitment_tx,
+				Vec::new(),
+				Vec::new(),
+				&self.secp_ctx,
+			)
+			.ok();
 
 		if signature.is_some() && self.signer_pending_funding {
 			log_trace!(logger, "Counterparty commitment signature available for funding_signed message; clearing signer_pending_funding");
@@ -6303,25 +6838,21 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 		signature.map(|(signature, _)| msgs::FundingSigned {
 			channel_id: self.channel_id(),
 			signature,
-			#[cfg(taproot)]
-			partial_signature_with_nonce: None,
 		})
 	}
 
 	/// If we receive an error message when attempting to open a channel, it may only be a rejection
 	/// of the channel type we tried, not of our ability to open any channel at all. We can see if a
 	/// downgrade of channel features would be possible so that we can still open the channel.
-	#[rustfmt::skip]
 	pub(crate) fn maybe_downgrade_channel_features<F: FeeEstimator>(
 		&mut self, funding: &mut FundingScope, fee_estimator: &LowerBoundedFeeEstimator<F>,
 		user_config: &UserConfig, their_features: &InitFeatures,
 	) -> Result<(), ()> {
-		if !funding.is_outbound() ||
-			!matches!(
+		if !funding.is_outbound()
+			|| !matches!(
 				self.channel_state, ChannelState::NegotiatingFunding(flags)
 				if flags == NegotiatingFundingFlags::OUR_INIT_SENT
-			)
-		{
+			) {
 			return Err(());
 		}
 		if funding.get_channel_type() == &ChannelTypeFeatures::only_static_remote_key() {
@@ -6352,11 +6883,17 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 		}
 
 		let next_channel_type = get_initial_channel_type(user_config, &eligible_features);
+		if !next_channel_type.supports_anchors_zero_fee_htlc_tx()
+			&& !next_channel_type.supports_anchor_zero_fee_commitments()
+			&& funding.holder_selected_channel_reserve_satoshis == 0
+		{
+			// 0-reserve is not allowed on legacy channels
+			return Err(());
+		}
 
-		self.feerate_per_kw = selected_commitment_sat_per_1000_weight(
-			&fee_estimator, &next_channel_type,
-		);
-	 	funding.channel_transaction_parameters.channel_type_features = next_channel_type;
+		self.feerate_per_kw =
+			selected_commitment_sat_per_1000_weight(&fee_estimator, &next_channel_type);
+		funding.channel_transaction_parameters.channel_type_features = next_channel_type;
 
 		Ok(())
 	}
@@ -6398,24 +6935,16 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 			logger,
 		);
 		let counterparty_initial_commitment_tx = commitment_data.tx;
-		match self.holder_signer {
-			// TODO (taproot|arik): move match into calling method for Taproot
-			ChannelSignerType::Ecdsa(ref ecdsa) => {
-				let channel_parameters = &funding.channel_transaction_parameters;
-				ecdsa
-					.sign_counterparty_commitment(
-						channel_parameters,
-						&counterparty_initial_commitment_tx,
-						Vec::new(),
-						Vec::new(),
-						&self.secp_ctx,
-					)
-					.ok()
-			},
-			// TODO (taproot|arik)
-			#[cfg(taproot)]
-			_ => todo!(),
-		}
+		let channel_parameters = &funding.channel_transaction_parameters;
+		self.holder_signer
+			.sign_counterparty_commitment(
+				channel_parameters,
+				&counterparty_initial_commitment_tx,
+				Vec::new(),
+				Vec::new(),
+				&self.secp_ctx,
+			)
+			.ok()
 	}
 
 	fn get_initial_commitment_signed_v2<L: Logger>(
@@ -6434,8 +6963,6 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 				htlc_signatures,
 				signature,
 				funding_txid: funding.get_funding_txo().map(|funding_txo| funding_txo.txid),
-				#[cfg(taproot)]
-				partial_signature_with_nonce: None,
 			})
 		} else {
 			log_debug!(
@@ -6550,22 +7077,39 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 
 /// Returns the value to use for `holder_max_htlc_value_in_flight_msat` as a percentage of the
 /// `channel_value_satoshis` in msat, set through
-/// [`ChannelHandshakeConfig::max_inbound_htlc_value_in_flight_percent_of_channel`]
+/// [`ChannelHandshakeConfig::announced_channel_max_inbound_htlc_value_in_flight_percentage`]
+/// or [`ChannelHandshakeConfig::unannounced_channel_max_inbound_htlc_value_in_flight_percentage`]
+/// depending on the value of [`ChannelHandshakeConfig::announce_for_forwarding`].
 ///
 /// The effective percentage is lower bounded by 1% and upper bounded by 100%.
 ///
-/// [`ChannelHandshakeConfig::max_inbound_htlc_value_in_flight_percent_of_channel`]: crate::util::config::ChannelHandshakeConfig::max_inbound_htlc_value_in_flight_percent_of_channel
+/// [`ChannelHandshakeConfig::announced_channel_max_inbound_htlc_value_in_flight_percentage`]: crate::util::config::ChannelHandshakeConfig::announced_channel_max_inbound_htlc_value_in_flight_percentage
+/// [`ChannelHandshakeConfig::unannounced_channel_max_inbound_htlc_value_in_flight_percentage`]: crate::util::config::ChannelHandshakeConfig::unannounced_channel_max_inbound_htlc_value_in_flight_percentage
+/// [`ChannelHandshakeConfig::announce_for_forwarding`]: crate::util::config::ChannelHandshakeConfig::announce_for_forwarding
 fn get_holder_max_htlc_value_in_flight_msat(
-	channel_value_satoshis: u64, config: &ChannelHandshakeConfig,
+	channel_value_satoshis: u64, is_announced_channel: bool, config: &ChannelHandshakeConfig,
 ) -> u64 {
-	let configured_percent = if config.max_inbound_htlc_value_in_flight_percent_of_channel < 1 {
+	let config_setting = if is_announced_channel {
+		config.announced_channel_max_inbound_htlc_value_in_flight_percentage
+	} else {
+		config.unannounced_channel_max_inbound_htlc_value_in_flight_percentage
+	};
+	let configured_percent = if config_setting < 1 {
 		1
-	} else if config.max_inbound_htlc_value_in_flight_percent_of_channel > 100 {
+	} else if config_setting > 100 {
 		100
 	} else {
-		config.max_inbound_htlc_value_in_flight_percent_of_channel as u64
+		config_setting as u64
 	};
 	channel_value_satoshis * 10 * configured_percent
+}
+
+/// This is for legacy reasons, present for forward-compatibility.
+/// LDK versions older than 0.0.104 don't know how read/handle values other than the legacy
+/// percentage from storage. Hence, we use this function to not persist legacy values of
+/// `holder_max_htlc_value_in_flight_msat` for channels into storage.
+fn get_legacy_default_holder_max_htlc_value_in_flight_msat(channel_value_satoshis: u64) -> u64 {
+	channel_value_satoshis * 10 * MAX_IN_FLIGHT_PERCENT_LEGACY as u64
 }
 
 /// Returns a minimum channel reserve value the remote needs to maintain,
@@ -6575,15 +7119,34 @@ fn get_holder_max_htlc_value_in_flight_msat(
 /// Guaranteed to return a value no larger than channel_value_satoshis
 ///
 /// This is used both for outbound and inbound channels and has lower bound
-/// of `MIN_THEIR_CHAN_RESERVE_SATOSHIS`.
+/// of `MIN_THEIR_CHAN_RESERVE_SATOSHIS`, and the `dust_limit_satoshis` of
+/// the counterparty.
+///
+/// Returns `Err` if `channel_value_satoshis` is smaller than
+/// `MIN_THEIR_CHAN_RESERVE_SATOSHIS` or the `dust_limit_satoshis` of the
+/// counterparty.
 pub(crate) fn get_holder_selected_channel_reserve_satoshis(
-	channel_value_satoshis: u64, config: &UserConfig,
-) -> u64 {
-	let counterparty_chan_reserve_prop_mil =
-		config.channel_handshake_config.their_channel_reserve_proportional_millionths as u64;
+	channel_value_satoshis: u64, their_dust_limit_satoshis: u64, config: &UserConfig,
+	is_0reserve: bool,
+) -> Result<u64, ()> {
+	if channel_value_satoshis < MIN_THEIR_CHAN_RESERVE_SATOSHIS
+		|| channel_value_satoshis < their_dust_limit_satoshis
+	{
+		return Err(());
+	}
+	if is_0reserve {
+		return Ok(0);
+	}
+	// As described in the `ChannelHandshakeConfig` docs, we cap this value at 1_000_000.
+	let counterparty_chan_reserve_prop_mil = cmp::min(
+		config.channel_handshake_config.their_channel_reserve_proportional_millionths as u64,
+		1_000_000,
+	);
 	let calculated_reserve =
 		channel_value_satoshis.saturating_mul(counterparty_chan_reserve_prop_mil) / 1_000_000;
-	cmp::min(channel_value_satoshis, cmp::max(calculated_reserve, MIN_THEIR_CHAN_RESERVE_SATOSHIS))
+	let channel_reserve_satoshis = cmp::max(calculated_reserve, MIN_THEIR_CHAN_RESERVE_SATOSHIS);
+	let channel_reserve_satoshis = cmp::max(channel_reserve_satoshis, their_dust_limit_satoshis);
+	Ok(channel_reserve_satoshis)
 }
 
 /// This is for legacy reasons, present for forward-compatibility.
@@ -6600,138 +7163,24 @@ pub(crate) fn get_legacy_default_holder_selected_channel_reserve_satoshis(
 /// Returns a minimum channel reserve value each party needs to maintain, fixed in the spec to a
 /// default of 1% of the total channel value.
 ///
-/// Guaranteed to return a value no larger than channel_value_satoshis
+/// Guaranteed to return a value no larger than `channel_value_satoshis`
 ///
 /// This is used both for outbound and inbound channels and has lower bound
 /// of `dust_limit_satoshis`.
-fn get_v2_channel_reserve_satoshis(channel_value_satoshis: u64, dust_limit_satoshis: u64) -> u64 {
+///
+/// Returns `Err` if `channel_value_satoshis` is smaller than `dust_limit_satoshis`.
+pub(crate) fn get_v2_channel_reserve_satoshis(
+	channel_value_satoshis: u64, dust_limit_satoshis: u64, is_0reserve: bool,
+) -> Result<u64, ()> {
+	if channel_value_satoshis < dust_limit_satoshis {
+		return Err(());
+	}
+	if is_0reserve {
+		return Ok(0);
+	}
 	// Fixed at 1% of channel value by spec.
 	let (q, _) = channel_value_satoshis.overflowing_div(100);
-	cmp::min(channel_value_satoshis, cmp::max(q, dust_limit_satoshis))
-}
-
-fn check_splice_contribution_sufficient(
-	contribution: &SpliceContribution, is_initiator: bool, funding_feerate: FeeRate,
-) -> Result<SignedAmount, String> {
-	if contribution.inputs().is_empty() {
-		let estimated_fee = Amount::from_sat(estimate_v2_funding_transaction_fee(
-			contribution.inputs(),
-			contribution.outputs(),
-			is_initiator,
-			true, // is_splice
-			funding_feerate.to_sat_per_kwu() as u32,
-		));
-
-		let contribution_amount = contribution.net_value();
-		contribution_amount
-			.checked_sub(
-				estimated_fee.to_signed().expect("fees should never exceed Amount::MAX_MONEY"),
-			)
-			.ok_or(format!(
-				"{estimated_fee} splice-out amount plus {} fee estimate exceeds the total bitcoin supply",
-				contribution_amount.unsigned_abs(),
-			))
-	} else {
-		check_v2_funding_inputs_sufficient(
-			contribution.value_added(),
-			contribution.inputs(),
-			contribution.outputs(),
-			is_initiator,
-			true,
-			funding_feerate.to_sat_per_kwu() as u32,
-		)
-		.map(|_| contribution.net_value())
-	}
-}
-
-/// Estimate our part of the fee of the new funding transaction.
-#[allow(dead_code)] // TODO(dual_funding): TODO(splicing): Remove allow once used.
-#[rustfmt::skip]
-fn estimate_v2_funding_transaction_fee(
-	funding_inputs: &[FundingTxInput], outputs: &[TxOut], is_initiator: bool, is_splice: bool,
-	funding_feerate_sat_per_1000_weight: u32,
-) -> u64 {
-	let input_weight: u64 = funding_inputs
-		.iter()
-		.map(|input| BASE_INPUT_WEIGHT.saturating_add(input.utxo.satisfaction_weight))
-		.fold(0, |total_weight, input_weight| total_weight.saturating_add(input_weight));
-
-	let output_weight: u64 = outputs
-		.iter()
-		.map(|txout| txout.weight().to_wu())
-		.fold(0, |total_weight, output_weight| total_weight.saturating_add(output_weight));
-
-	let mut weight = input_weight.saturating_add(output_weight);
-
-	// The initiator pays for all common fields and the shared output in the funding transaction.
-	if is_initiator {
-		weight = weight
-			.saturating_add(TX_COMMON_FIELDS_WEIGHT)
-			// The weight of the funding output, a P2WSH output
-			// NOTE: The witness script hash given here is irrelevant as it's a fixed size and we just want
-			// to calculate the contributed weight, so we use an all-zero hash.
-			.saturating_add(get_output_weight(&ScriptBuf::new_p2wsh(
-				&WScriptHash::from_raw_hash(Hash::all_zeros())
-			)).to_wu());
-
-		// The splice initiator pays for the input spending the previous funding output.
-		if is_splice {
-			weight = weight
-				.saturating_add(BASE_INPUT_WEIGHT)
-				.saturating_add(EMPTY_SCRIPT_SIG_WEIGHT)
-				.saturating_add(FUNDING_TRANSACTION_WITNESS_WEIGHT);
-			#[cfg(feature = "grind_signatures")]
-			{
-				// Guarantees a low R signature
-				weight -= 1;
-			}
-		}
-	}
-
-	fee_for_weight(funding_feerate_sat_per_1000_weight, weight)
-}
-
-/// Verify that the provided inputs to the funding transaction are enough
-/// to cover the intended contribution amount *plus* the proportional fees.
-/// Fees are computed using `estimate_v2_funding_transaction_fee`, and contain
-/// the fees of the inputs, fees of the inputs weight, and for the initiator,
-/// the fees of the common fields as well as the output and extra input weights.
-/// Returns estimated (partial) fees as additional information
-#[rustfmt::skip]
-fn check_v2_funding_inputs_sufficient(
-	contributed_input_value: Amount, funding_inputs: &[FundingTxInput], outputs: &[TxOut],
-	is_initiator: bool, is_splice: bool, funding_feerate_sat_per_1000_weight: u32,
-) -> Result<Amount, String> {
-	let estimated_fee = Amount::from_sat(estimate_v2_funding_transaction_fee(
-		funding_inputs, outputs, is_initiator, is_splice, funding_feerate_sat_per_1000_weight,
-	));
-
-	let mut total_input_value = Amount::ZERO;
-	for FundingTxInput { utxo, .. } in funding_inputs.iter() {
-		total_input_value = total_input_value.checked_add(utxo.output.value)
-			.ok_or("Sum of input values is greater than the total bitcoin supply")?;
-	}
-
-	// If the inputs are enough to cover intended contribution amount, with fees even when
-	// there is a change output, we are fine.
-	// If the inputs are less, but enough to cover intended contribution amount, with
-	// (lower) fees with no change, we are also fine (change will not be generated).
-	// So it's enough to check considering the lower, no-change fees.
-	//
-	// Note: dust limit is not relevant in this check.
-	//
-	// TODO(splicing): refine check including the fact wether a change will be added or not.
-	// Can be done once dual funding preparation is included.
-
-	let minimal_input_amount_needed = contributed_input_value.checked_add(estimated_fee)
-		.ok_or(format!("{contributed_input_value} contribution plus {estimated_fee} fee estimate exceeds the total bitcoin supply"))?;
-	if total_input_value < minimal_input_amount_needed {
-		Err(format!(
-			"Total input amount {total_input_value} is lower than needed for splice-in contribution {contributed_input_value}, considering fees of {estimated_fee}. Need more inputs.",
-		))
-	} else {
-		Ok(estimated_fee)
-	}
+	Ok(cmp::max(q, dust_limit_satoshis))
 }
 
 /// Context for negotiating channels (dual-funded V2 open, splicing)
@@ -6752,23 +7201,19 @@ pub(super) struct FundingNegotiationContext {
 	pub shared_funding_input: Option<SharedOwnedInput>,
 	/// The funding inputs we will be contributing to the channel.
 	#[allow(dead_code)] // TODO(dual_funding): Remove once contribution to V2 channels is enabled.
-	pub our_funding_inputs: Vec<FundingTxInput>,
+	pub our_funding_inputs: Vec<ConfirmedUtxo>,
 	/// The funding outputs we will be contributing to the channel.
 	#[allow(dead_code)] // TODO(dual_funding): Remove once contribution to V2 channels is enabled.
 	pub our_funding_outputs: Vec<TxOut>,
-	/// The change output script. This will be used if needed or -- if not set -- generated using
-	/// `SignerProvider::get_destination_script`.
-	#[allow(dead_code)] // TODO(splicing): Remove once splicing is enabled.
-	pub change_script: Option<ScriptBuf>,
 }
 
 impl FundingNegotiationContext {
 	/// Prepare and start interactive transaction negotiation.
 	/// If error occurs, it is caused by our side, not the counterparty.
 	fn into_interactive_tx_constructor<SP: SignerProvider, ES: EntropySource>(
-		mut self, context: &ChannelContext<SP>, funding: &FundingScope, signer_provider: &SP,
-		entropy_source: &ES, holder_node_id: PublicKey,
-	) -> Result<InteractiveTxConstructor, NegotiationError> {
+		self, context: &ChannelContext<SP>, funding: &FundingScope, entropy_source: &ES,
+		holder_node_id: PublicKey,
+	) -> (InteractiveTxConstructor, Option<InteractiveTxMessageSend>) {
 		debug_assert_eq!(
 			self.shared_funding_input.is_some(),
 			funding.channel_transaction_parameters.splice_parent_funding_txid.is_some(),
@@ -6780,55 +7225,10 @@ impl FundingNegotiationContext {
 			debug_assert!(matches!(context.channel_state, ChannelState::NegotiatingFunding(_)));
 		}
 
-		// Note: For the error case when the inputs are insufficient, it will be handled after
-		// the `calculate_change_output_value` call below
-
 		let shared_funding_output = TxOut {
 			value: Amount::from_sat(funding.get_value_satoshis()),
 			script_pubkey: funding.get_funding_redeemscript().to_p2wsh(),
 		};
-
-		// Optionally add change output
-		let change_value_opt = if !self.our_funding_inputs.is_empty() {
-			match calculate_change_output_value(
-				&self,
-				self.shared_funding_input.is_some(),
-				&shared_funding_output.script_pubkey,
-				context.holder_dust_limit_satoshis,
-			) {
-				Ok(change_value_opt) => change_value_opt,
-				Err(reason) => {
-					return Err(self.into_negotiation_error(reason));
-				},
-			}
-		} else {
-			None
-		};
-
-		if let Some(change_value) = change_value_opt {
-			let change_script = if let Some(script) = self.change_script {
-				script
-			} else {
-				match signer_provider.get_destination_script(context.channel_keys_id) {
-					Ok(script) => script,
-					Err(_) => {
-						let reason = AbortReason::InternalError("Error getting change script");
-						return Err(self.into_negotiation_error(reason));
-					},
-				}
-			};
-			let mut change_output = TxOut { value: change_value, script_pubkey: change_script };
-			let change_output_weight = get_output_weight(&change_output.script_pubkey).to_wu();
-			let change_output_fee =
-				fee_for_weight(self.funding_feerate_sat_per_1000_weight, change_output_weight);
-			let change_value_decreased_with_fee =
-				change_value.to_sat().saturating_sub(change_output_fee);
-			// Check dust limit again
-			if change_value_decreased_with_fee > context.holder_dust_limit_satoshis {
-				change_output.value = Amount::from_sat(change_value_decreased_with_fee);
-				self.our_funding_outputs.push(change_output);
-			}
-		}
 
 		let constructor_args = InteractiveTxConstructorArgs {
 			entropy_source,
@@ -6836,7 +7236,6 @@ impl FundingNegotiationContext {
 			counterparty_node_id: context.counterparty_node_id,
 			channel_id: context.channel_id(),
 			feerate_sat_per_kw: self.funding_feerate_sat_per_1000_weight,
-			is_initiator: self.is_initiator,
 			funding_tx_locktime: self.funding_tx_locktime,
 			inputs_to_contribute: self.our_funding_inputs,
 			shared_funding_input: self.shared_funding_input,
@@ -6846,26 +7245,19 @@ impl FundingNegotiationContext {
 			),
 			outputs_to_contribute: self.our_funding_outputs,
 		};
-		InteractiveTxConstructor::new(constructor_args)
+		if self.is_initiator {
+			InteractiveTxConstructor::new_for_outbound(constructor_args)
+		} else {
+			(InteractiveTxConstructor::new_for_inbound(constructor_args), None)
+		}
 	}
 
-	fn into_negotiation_error(self, reason: AbortReason) -> NegotiationError {
-		let (contributed_inputs, contributed_outputs) = self.into_contributed_inputs_and_outputs();
-		NegotiationError { reason, contributed_inputs, contributed_outputs }
+	fn contributed_inputs(&self) -> impl Iterator<Item = bitcoin::OutPoint> + '_ {
+		self.our_funding_inputs.iter().map(|input| input.utxo.outpoint)
 	}
 
-	fn into_contributed_inputs_and_outputs(self) -> (Vec<bitcoin::OutPoint>, Vec<TxOut>) {
-		let contributed_inputs =
-			self.our_funding_inputs.into_iter().map(|input| input.utxo.outpoint).collect();
-		let contributed_outputs = self.our_funding_outputs;
-		(contributed_inputs, contributed_outputs)
-	}
-
-	fn to_contributed_inputs_and_outputs(&self) -> (Vec<bitcoin::OutPoint>, Vec<TxOut>) {
-		let contributed_inputs =
-			self.our_funding_inputs.iter().map(|input| input.utxo.outpoint).collect();
-		let contributed_outputs = self.our_funding_outputs.clone();
-		(contributed_inputs, contributed_outputs)
+	fn contributed_outputs(&self) -> impl Iterator<Item = &bitcoin::Script> + '_ {
+		self.our_funding_outputs.iter().map(|output| output.script_pubkey.as_script())
 	}
 }
 
@@ -6980,6 +7372,7 @@ pub(super) struct TxCompleteResult {
 }
 
 /// The result of signing a funding transaction negotiated using the interactive-tx protocol.
+#[derive(Default)]
 pub(super) struct FundingTxSigned {
 	/// The initial `commitment_signed` message to send to the counterparty, if necessary.
 	pub commitment_signed: Option<msgs::CommitmentSigned>,
@@ -7007,6 +7400,9 @@ pub struct SpliceFundingNegotiated {
 	/// The outpoint of the channel's splice funding transaction.
 	pub funding_txo: bitcoin::OutPoint,
 
+	/// Whether the holder contributed local inputs or outputs to the negotiated splice.
+	pub has_local_contribution: bool,
+
 	/// The features that this channel will operate with.
 	pub channel_type: ChannelTypeFeatures,
 
@@ -7016,57 +7412,54 @@ pub struct SpliceFundingNegotiated {
 
 /// Information about a splice funding negotiation that has failed.
 pub struct SpliceFundingFailed {
-	/// The outpoint of the channel's splice funding transaction, if one was created.
-	pub funding_txo: Option<bitcoin::OutPoint>,
+	/// UTXOs spent as inputs contributed to the splice transaction. Excludes inputs already
+	/// contributed in prior rounds, which may be included in `contribution`.
+	contributed_inputs: Vec<bitcoin::OutPoint>,
 
-	/// The features that this channel will operate with, if available.
-	pub channel_type: Option<ChannelTypeFeatures>,
+	/// Outputs contributed to the splice transaction. Excludes outputs already contributed
+	/// in prior rounds, which may be included in `contribution`.
+	contributed_outputs: Vec<ScriptBuf>,
 
-	/// UTXOs spent as inputs contributed to the splice transaction.
-	pub contributed_inputs: Vec<bitcoin::OutPoint>,
-
-	/// Outputs contributed to the splice transaction.
-	pub contributed_outputs: Vec<bitcoin::TxOut>,
+	/// The funding contribution from the failed round.
+	contribution: FundingContribution,
 }
 
-macro_rules! maybe_create_splice_funding_failed {
-	($funded_channel: expr, $pending_splice: expr, $get: ident, $contributed_inputs_and_outputs: ident) => {{
-		$pending_splice
-			.and_then(|pending_splice| pending_splice.funding_negotiation.$get())
-			.filter(|funding_negotiation| funding_negotiation.is_initiator())
-			.map(|funding_negotiation| {
-				let funding_txo = funding_negotiation
-					.as_funding()
-					.and_then(|funding| funding.get_funding_txo())
-					.map(|txo| txo.into_bitcoin_outpoint());
+impl SpliceFundingFailed {
+	/// Splits into the funding info for `DiscardFunding` (if there are inputs or outputs to
+	/// discard) and the contribution for `SpliceNegotiationFailed`.
+	pub(super) fn into_parts(self) -> (Option<FundingInfo>, FundingContribution) {
+		let funding_info =
+			if !self.contributed_inputs.is_empty() || !self.contributed_outputs.is_empty() {
+				Some(FundingInfo::Contribution {
+					inputs: self.contributed_inputs,
+					outputs: self.contributed_outputs,
+				})
+			} else {
+				None
+			};
+		(funding_info, self.contribution)
+	}
+}
 
-				let channel_type = funding_negotiation
-					.as_funding()
-					.map(|funding| funding.get_channel_type().clone());
-
-				let (contributed_inputs, contributed_outputs) = match funding_negotiation {
-					FundingNegotiation::AwaitingAck { context, .. } => {
-						context.$contributed_inputs_and_outputs()
-					},
-					FundingNegotiation::ConstructingTransaction {
-						interactive_tx_constructor,
-						..
-					} => interactive_tx_constructor.$contributed_inputs_and_outputs(),
-					FundingNegotiation::AwaitingSignatures { .. } => $funded_channel
-						.context
-						.interactive_tx_signing_session
-						.$get()
-						.expect("We have a pending splice awaiting signatures")
-						.$contributed_inputs_and_outputs(),
-				};
-
-				SpliceFundingFailed {
-					funding_txo,
-					channel_type,
-					contributed_inputs,
-					contributed_outputs,
-				}
-			})
+macro_rules! splice_funding_failed_for {
+	($self: expr, $contribution: expr, $contributed_inputs: ident, $contributed_outputs: ident) => {{
+		let contribution = $contribution;
+		let existing_inputs =
+			$self.pending_splice.as_ref().into_iter().flat_map(|ps| ps.$contributed_inputs());
+		let existing_outputs =
+			$self.pending_splice.as_ref().into_iter().flat_map(|ps| ps.$contributed_outputs());
+		let filtered =
+			contribution.clone().into_unique_contributions(existing_inputs, existing_outputs);
+		match filtered {
+			None => SpliceFundingFailed {
+				contributed_inputs: vec![],
+				contributed_outputs: vec![],
+				contribution,
+			},
+			Some((contributed_inputs, contributed_outputs)) => {
+				SpliceFundingFailed { contributed_inputs, contributed_outputs, contribution }
+			},
+		}
 	}};
 }
 
@@ -7093,29 +7486,31 @@ where
 		shutdown_result
 	}
 
+	/// Builds a [`SpliceFundingFailed`] from a contribution, filtering out inputs/outputs
+	/// that are still committed to a prior splice round.
+	fn splice_funding_failed_for(&self, contribution: FundingContribution) -> SpliceFundingFailed {
+		// The contribution was never stored in the pending splice state, so
+		// `contributed_inputs()` and `contributed_outputs()` return only prior rounds' entries
+		// for filtering.
+		splice_funding_failed_for!(self, contribution, contributed_inputs, contributed_outputs)
+	}
+
+	fn abandon_quiescent_action(&mut self) -> Option<SpliceFundingFailed> {
+		match self.quiescent_action.take()? {
+			QuiescentAction::Splice { contribution, .. } => {
+				Some(self.splice_funding_failed_for(contribution))
+			},
+			#[cfg(any(test, fuzzing, feature = "_test_utils"))]
+			QuiescentAction::DoNothing => None,
+		}
+	}
+
 	fn maybe_fail_splice_negotiation(&mut self) -> Option<SpliceFundingFailed> {
 		if matches!(self.context.channel_state, ChannelState::ChannelReady(_)) {
-			if self.should_reset_pending_splice_state(false) {
+			if self.should_reset_pending_splice_state(true) {
 				self.reset_pending_splice_state()
 			} else {
-				match self.quiescent_action.take() {
-					Some(QuiescentAction::Splice(instructions)) => {
-						self.context.channel_state.clear_awaiting_quiescence();
-						let (inputs, outputs) = instructions.into_contributed_inputs_and_outputs();
-						Some(SpliceFundingFailed {
-							funding_txo: None,
-							channel_type: None,
-							contributed_inputs: inputs,
-							contributed_outputs: outputs,
-						})
-					},
-					#[cfg(any(test, fuzzing))]
-					Some(quiescent_action) => {
-						self.quiescent_action = Some(quiescent_action);
-						None
-					},
-					None => None,
-				}
+				self.abandon_quiescent_action()
 			}
 		} else {
 			None
@@ -7139,12 +7534,15 @@ where
 			})
 	}
 
-	fn pending_funding(&self) -> &[FundingScope] {
-		if let Some(pending_splice) = &self.pending_splice {
-			pending_splice.negotiated_candidates.as_slice()
-		} else {
-			&[]
-		}
+	fn negotiated_candidates(&self) -> &[NegotiatedCandidate] {
+		self.pending_splice
+			.as_ref()
+			.map(|pending_splice| pending_splice.negotiated_candidates.as_slice())
+			.unwrap_or(&[])
+	}
+
+	fn pending_funding(&self) -> impl ExactSizeIterator<Item = &FundingScope> + '_ {
+		self.negotiated_candidates().iter().map(|candidate| &candidate.funding)
 	}
 
 	fn funding_and_pending_funding_iter_mut(&mut self) -> impl Iterator<Item = &mut FundingScope> {
@@ -7153,8 +7551,49 @@ where
 				.as_mut()
 				.map(|pending_splice| pending_splice.negotiated_candidates.as_mut_slice())
 				.unwrap_or(&mut [])
-				.iter_mut(),
+				.iter_mut()
+				.map(|candidate| &mut candidate.funding),
 		)
+	}
+
+	/// Returns details about any pending splice attempts for inclusion in
+	/// [`crate::ln::channel_state::ChannelDetails`].
+	pub fn pending_splice_details(&self, best_block_height: u32) -> Option<SpliceDetails> {
+		let mut details = self
+			.pending_splice
+			.as_ref()
+			.map(|pending_splice| pending_splice.to_details(&self.context, best_block_height));
+
+		// A contribution committed via `funding_contributed` sits in `quiescent_action` until
+		// quiescence is reached and it begins negotiating; surface it as the last candidate, in a
+		// `WaitingOn*` status describing what it is waiting on.
+		if let Some(contribution) = self.queued_funding_contribution() {
+			// It begins negotiating at the next quiescence if there is no pending candidate or it can
+			// replace one via RBF; otherwise it must wait for the pending candidate to lock.
+			let status = if self.pending_splice.is_none()
+				|| self.queued_contribution_can_rbf(contribution)
+			{
+				SpliceCandidateStatus::WaitingOnQuiescence
+			} else {
+				SpliceCandidateStatus::WaitingOnLock
+			};
+			let candidate =
+				SpliceCandidateDetails { contribution: Some(contribution.clone()), status };
+			match &mut details {
+				Some(details) => details.candidates.push(candidate),
+				// No `PendingFunding` yet (a first splice still awaiting quiescence), but the queued
+				// contribution is still worth surfacing.
+				None => {
+					details = Some(SpliceDetails {
+						candidates: vec![candidate],
+						confirmed_candidate: None,
+						received_splice_locked_txid: None,
+					});
+				},
+			}
+		}
+
+		details
 	}
 
 	fn has_pending_splice_awaiting_signatures(&self) -> bool {
@@ -7169,7 +7608,7 @@ where
 
 	/// Returns a boolean indicating whether we should reset the splice's
 	/// [`PendingFunding::funding_negotiation`].
-	fn should_reset_pending_splice_state(&self, counterparty_aborted: bool) -> bool {
+	fn should_reset_pending_splice_state(&self, allow_resumption: bool) -> bool {
 		self.pending_splice
 			.as_ref()
 			.map(|pending_splice| {
@@ -7181,7 +7620,11 @@ where
 							funding_negotiation,
 							FundingNegotiation::AwaitingSignatures { .. }
 						);
-						if counterparty_aborted {
+						if allow_resumption {
+							// If we want to resume the negotiation after reconnecting, we must be
+							// in [`FundingNegotiation::AwaitingSignatures`] to not reset our state.
+							!is_awaiting_signatures
+						} else {
 							!is_awaiting_signatures
 								|| !self
 									.context()
@@ -7189,8 +7632,6 @@ where
 									.as_ref()
 									.expect("We have a pending splice awaiting signatures")
 									.has_received_commitment_signed()
-						} else {
-							!is_awaiting_signatures
 						}
 					})
 					.unwrap_or_else(|| {
@@ -7204,45 +7645,86 @@ where
 	}
 
 	fn reset_pending_splice_state(&mut self) -> Option<SpliceFundingFailed> {
-		debug_assert!(self.should_reset_pending_splice_state(true));
+		debug_assert!(self.should_reset_pending_splice_state(false));
+
+		// Only clear the signing session if the current round is mid-signing. When an earlier
+		// round completed signing and a later RBF round is in AwaitingAck or
+		// ConstructingTransaction, the session belongs to the prior round and must be preserved.
+		let current_is_awaiting_signatures = self
+			.pending_splice
+			.as_ref()
+			.and_then(|ps| ps.funding_negotiation.as_ref())
+			.map(|fn_| matches!(fn_, FundingNegotiation::AwaitingSignatures { .. }))
+			.unwrap_or(false);
+		if current_is_awaiting_signatures {
+			debug_assert!(
+				self.context.interactive_tx_signing_session.is_none()
+					|| !self
+						.context
+						.interactive_tx_signing_session
+						.as_ref()
+						.expect("We have a pending splice awaiting signatures")
+						.has_received_commitment_signed()
+			);
+		}
+
+		// Take the funding negotiation and pop the current round's contribution, if any
+		// (acceptors may not have one).
+		let pending_splice = self
+			.pending_splice
+			.as_mut()
+			.expect("reset_pending_splice_state requires pending_splice");
 		debug_assert!(
-			self.context.interactive_tx_signing_session.is_none()
-				|| !self
-					.context
-					.interactive_tx_signing_session
-					.as_ref()
-					.expect("We have a pending splice awaiting signatures")
-					.has_received_commitment_signed()
+			pending_splice.funding_negotiation.is_some(),
+			"reset_pending_splice_state requires an active funding negotiation"
 		);
+		pending_splice.funding_negotiation.take();
+		let contribution = pending_splice.negotiation_contribution.take();
+		if let Some(ref contribution) = contribution {
+			debug_assert!(
+				pending_splice
+					.last_funding_feerate_sat_per_1000_weight
+					.map(|f| contribution.feerate() > FeeRate::from_sat_per_kwu(f as u64))
+					.unwrap_or(true),
+				"current round's feerate should be greater than the last negotiated feerate",
+			);
+		}
 
-		let splice_funding_failed = maybe_create_splice_funding_failed!(
-			self,
-			self.pending_splice.as_mut(),
-			take,
-			into_contributed_inputs_and_outputs
-		);
+		// With the in-flight contribution taken, `contributed_inputs()` /
+		// `contributed_outputs()` return only prior rounds' entries for filtering.
+		let splice_funding_failed = contribution.map(|contribution| {
+			splice_funding_failed_for!(self, contribution, contributed_inputs, contributed_outputs)
+		});
 
-		if self.pending_funding().is_empty() {
+		if self.negotiated_candidates().is_empty() {
 			self.pending_splice.take();
 		}
 
-		self.context.channel_state.clear_quiescent();
-		self.context.interactive_tx_signing_session.take();
+		self.exit_quiescence();
+		if current_is_awaiting_signatures {
+			self.context.interactive_tx_signing_session.take();
+		}
 
 		splice_funding_failed
 	}
 
 	pub(super) fn maybe_splice_funding_failed(&self) -> Option<SpliceFundingFailed> {
-		if !self.should_reset_pending_splice_state(false) {
+		if !self.should_reset_pending_splice_state(true) {
 			return None;
 		}
 
-		maybe_create_splice_funding_failed!(
+		let pending_splice = self.pending_splice.as_ref()?;
+		debug_assert!(
+			pending_splice.funding_negotiation.is_some(),
+			"maybe_splice_funding_failed requires an active funding negotiation"
+		);
+		let contribution = pending_splice.negotiation_contribution.clone()?;
+		Some(splice_funding_failed_for!(
 			self,
-			self.pending_splice.as_ref(),
-			as_ref,
-			to_contributed_inputs_and_outputs
-		)
+			contribution,
+			prior_contributed_inputs,
+			prior_contributed_outputs
+		))
 	}
 
 	#[rustfmt::skip]
@@ -7743,7 +8225,7 @@ where
 			.interactive_tx_signing_session
 			.as_ref()
 			.map(|signing_session| {
-				signing_session.holder_tx_signatures().is_some()
+				signing_session.has_holder_witnesses()
 					|| signing_session.has_received_tx_signatures()
 			})
 			.unwrap_or(false);
@@ -7762,7 +8244,7 @@ where
 	#[rustfmt::skip]
 	pub fn channel_ready<NS: NodeSigner, L: Logger>(
 		&mut self, msg: &msgs::ChannelReady, node_signer: &NS, chain_hash: ChainHash,
-		user_config: &UserConfig, best_block: &BestBlock, logger: &L
+		user_config: &UserConfig, best_block: &BlockLocator, logger: &L
 	) -> Result<Option<msgs::AnnouncementSignatures>, ChannelError> {
 		if self.context.channel_state.is_peer_disconnected() {
 			self.context.workaround_lnd_bug_4006 = Some(msg.clone());
@@ -7868,7 +8350,7 @@ where
 		}
 
 		core::iter::once(&self.funding)
-			.chain(self.pending_funding().iter())
+			.chain(self.pending_funding())
 			.try_for_each(|funding| self.context.validate_update_add_htlc(funding, msg, fee_estimator))?;
 
 		// Now update local state:
@@ -7885,10 +8367,36 @@ where
 		Ok(())
 	}
 
-	/// Useful for reconstructing the set of pending HTLCs when deserializing the `ChannelManager`.
-	pub(super) fn inbound_committed_unresolved_htlcs(
+	/// Returns true if any committed inbound HTLCs were received before we started serializing
+	/// inbound committed payment onions in `Channel` and cannot be used during `ChannelManager`
+	/// deserialization to reconstruct the set of pending HTLCs.
+	pub(super) fn has_legacy_inbound_htlcs(&self) -> bool {
+		self.context.pending_inbound_htlcs.iter().any(|htlc| {
+			matches!(
+				&htlc.state,
+				InboundHTLCState::Committed { update_add_htlc: InboundUpdateAdd::Legacy }
+			)
+		})
+	}
+
+	/// Returns committed inbound HTLCs whose onion has not yet been decoded and processed. Useful
+	/// for reconstructing the set of pending HTLCs when deserializing the `ChannelManager`.
+	pub(super) fn inbound_htlcs_pending_decode(
 		&self,
-	) -> Vec<(PaymentHash, InboundUpdateAdd)> {
+	) -> impl Iterator<Item = msgs::UpdateAddHTLC> + '_ {
+		self.context.pending_inbound_htlcs.iter().filter_map(|htlc| match &htlc.state {
+			InboundHTLCState::Committed {
+				update_add_htlc: InboundUpdateAdd::WithOnion { update_add_htlc },
+			} => Some(update_add_htlc.clone()),
+			_ => None,
+		})
+	}
+
+	/// Returns committed inbound HTLCs that have been forwarded but not yet fully resolved. Useful
+	/// when reconstructing the set of pending HTLCs when deserializing the `ChannelManager`.
+	pub(super) fn inbound_forwarded_htlcs(
+		&self,
+	) -> impl Iterator<Item = (PaymentHash, HTLCPreviousHopData, OutboundHop)> + '_ {
 		// We don't want to return an HTLC as needing processing if it already has a resolution that's
 		// pending in the holding cell.
 		let htlc_resolution_in_holding_cell = |id: u64| -> bool {
@@ -7902,19 +8410,46 @@ where
 			})
 		};
 
-		self.context
-			.pending_inbound_htlcs
-			.iter()
-			.filter_map(|htlc| match &htlc.state {
-				InboundHTLCState::Committed { update_add_htlc } => {
-					if htlc_resolution_in_holding_cell(htlc.htlc_id) {
-						return None;
-					}
-					Some((htlc.payment_hash, update_add_htlc.clone()))
-				},
-				_ => None,
-			})
-			.collect()
+		let prev_outbound_scid_alias = self.context.outbound_scid_alias();
+		let user_channel_id = self.context.get_user_id();
+		let channel_id = self.context.channel_id();
+		let outpoint = self.funding_outpoint();
+		let counterparty_node_id = self.context.get_counterparty_node_id();
+
+		self.context.pending_inbound_htlcs.iter().filter_map(move |htlc| match &htlc.state {
+			InboundHTLCState::Committed {
+				update_add_htlc:
+					InboundUpdateAdd::Forwarded {
+						incoming_packet_shared_secret,
+						phantom_shared_secret,
+						trampoline_shared_secret,
+						blinded_failure,
+						outbound_hop,
+					},
+			} => {
+				if htlc_resolution_in_holding_cell(htlc.htlc_id) {
+					return None;
+				}
+				// The reconstructed `HTLCPreviousHopData` is used to fail or claim the HTLC backwards
+				// post-restart, if it is missing in the outbound edge.
+				let prev_hop_data = HTLCPreviousHopData {
+					prev_outbound_scid_alias,
+					user_channel_id: Some(user_channel_id),
+					amount_msat: Some(htlc.amount_msat),
+					htlc_id: htlc.htlc_id,
+					incoming_packet_shared_secret: *incoming_packet_shared_secret,
+					phantom_shared_secret: *phantom_shared_secret,
+					trampoline_shared_secret: *trampoline_shared_secret,
+					blinded_failure: *blinded_failure,
+					channel_id,
+					outpoint,
+					counterparty_node_id: Some(counterparty_node_id),
+					cltv_expiry: Some(htlc.cltv_expiry),
+				};
+				Some((htlc.payment_hash, prev_hop_data, *outbound_hop))
+			},
+			_ => None,
+		})
 	}
 
 	/// Useful when reconstructing the set of pending HTLC forwards when deserializing the
@@ -7961,17 +8496,61 @@ where
 	/// This inbound HTLC was irrevocably forwarded to the outbound edge, so we no longer need to
 	/// persist its onion.
 	pub(super) fn prune_inbound_htlc_onion(
-		&mut self, htlc_id: u64, hop_data: HTLCPreviousHopData, outbound_amt_msat: u64,
+		&mut self, htlc_id: u64, prev_hop_data: &HTLCPreviousHopData,
+		outbound_hop_data: OutboundHop,
 	) {
 		for htlc in self.context.pending_inbound_htlcs.iter_mut() {
 			if htlc.htlc_id == htlc_id {
 				if let InboundHTLCState::Committed { ref mut update_add_htlc } = htlc.state {
-					*update_add_htlc = InboundUpdateAdd::Forwarded { hop_data, outbound_amt_msat };
+					*update_add_htlc = InboundUpdateAdd::Forwarded {
+						incoming_packet_shared_secret: prev_hop_data.incoming_packet_shared_secret,
+						phantom_shared_secret: prev_hop_data.phantom_shared_secret,
+						trampoline_shared_secret: prev_hop_data.trampoline_shared_secret,
+						blinded_failure: prev_hop_data.blinded_failure,
+						outbound_hop: outbound_hop_data,
+					};
 					return;
 				}
 			}
 		}
 		debug_assert!(false, "If we go to prune an inbound HTLC it should be present")
+	}
+
+	/// Clears the `hold_htlc` flag for a pending inbound HTLC, returning `true` if the HTLC was
+	/// successfully released. Useful when a [`ReleaseHeldHtlc`] onion message arrives before the
+	/// HTLC has been fully committed.
+	///
+	/// [`ReleaseHeldHtlc`]: crate::onion_message::async_payments::ReleaseHeldHtlc
+	pub(super) fn release_pending_inbound_held_htlc(&mut self, htlc_id: u64) -> bool {
+		for update_add in self.context.monitor_pending_update_adds.iter_mut() {
+			if update_add.htlc_id == htlc_id {
+				update_add.hold_htlc.take();
+				return true;
+			}
+		}
+		for htlc in self.context.pending_inbound_htlcs.iter_mut() {
+			if htlc.htlc_id != htlc_id {
+				continue;
+			}
+			match &mut htlc.state {
+				// Clearing `hold_htlc` here directly affects the copy that will be cloned into the decode
+				// pipeline when RAA promotes the HTLC.
+				InboundHTLCState::RemoteAnnounced(InboundHTLCResolution::Pending {
+					update_add_htlc,
+				})
+				| InboundHTLCState::AwaitingRemoteRevokeToAnnounce(
+					InboundHTLCResolution::Pending { update_add_htlc },
+				)
+				| InboundHTLCState::AwaitingAnnouncedRemoteRevoke(
+					InboundHTLCResolution::Pending { update_add_htlc },
+				) => {
+					update_add_htlc.hold_htlc.take();
+					return true;
+				},
+				_ => return false,
+			}
+		}
+		false
 	}
 
 	/// Useful for testing crash scenarios where the holding cell is not persisted.
@@ -8074,7 +8653,7 @@ where
 	}
 
 	pub fn initial_commitment_signed_v2<L: Logger>(
-		&mut self, msg: &msgs::CommitmentSigned, best_block: BestBlock, signer_provider: &SP,
+		&mut self, msg: &msgs::CommitmentSigned, best_block: BlockLocator, signer_provider: &SP,
 		logger: &L,
 	) -> Result<ChannelMonitor<SP::EcdsaSigner>, ChannelError> {
 		if let Some(signing_session) = self.context.interactive_tx_signing_session.as_ref() {
@@ -8201,6 +8780,12 @@ where
 			);
 		}
 
+		let funding_contribution = self
+			.pending_splice
+			.as_ref()
+			.and_then(|pending_splice| pending_splice.negotiation_contribution.as_ref())
+			.cloned();
+
 		log_info!(
 			logger,
 			"Received splice initial commitment_signed from peer with funding txid {}",
@@ -8214,6 +8799,7 @@ where
 				channel_parameters: pending_splice_funding.channel_transaction_parameters.clone(),
 				holder_commitment_tx,
 				counterparty_commitment_tx,
+				funding_contribution,
 			}],
 			channel_id: Some(self.context.channel_id()),
 		};
@@ -8260,10 +8846,19 @@ where
 	) -> Result<Option<ChannelMonitorUpdate>, ChannelError> {
 		self.commitment_signed_check_state()?;
 
-		if !self.pending_funding().is_empty() {
+		if !self.negotiated_candidates().is_empty() {
 			return Err(ChannelError::close(
 				"Got a single commitment_signed message when expecting a batch".to_owned(),
 			));
+		}
+		if let Some(funding_txid) = msg.funding_txid {
+			let locked_funding_txid =
+				self.funding.get_funding_txid().expect("funded channel must have known txid");
+			if funding_txid != locked_funding_txid {
+				return Err(ChannelError::Ignore(format!(
+					"Ignoring commitment_signed for stale funding txid {funding_txid}"
+				)));
+			}
 		}
 
 		let transaction_number = self.holder_commitment_point.next_transaction_number();
@@ -8328,7 +8923,7 @@ where
 		// pending splice transaction has confirmed since receiving the batch.
 		let mut commitment_txs = Vec::with_capacity(self.pending_funding().len() + 1);
 		let mut htlc_data = None;
-		for funding in core::iter::once(&self.funding).chain(self.pending_funding().iter()) {
+		for funding in core::iter::once(&self.funding).chain(self.pending_funding()) {
 			let funding_txid =
 				funding.get_funding_txid().expect("Funding txid must be known for pending scope");
 			let msg = messages.get(&funding_txid).ok_or_else(|| {
@@ -8820,21 +9415,15 @@ where
 			return Err(ChannelError::close("Received an unexpected revoke_and_ack".to_owned()));
 		}
 
-		match &self.context.holder_signer {
-			ChannelSignerType::Ecdsa(ecdsa) => {
-				ecdsa
-					.validate_counterparty_revocation(
-						self.context.counterparty_next_commitment_transaction_number + 1,
-						&secret,
-					)
-					.map_err(|_| {
-						ChannelError::close("Failed to validate revocation from peer".to_owned())
-					})?;
-			},
-			// TODO (taproot|arik)
-			#[cfg(taproot)]
-			_ => todo!(),
-		};
+		self.context
+			.holder_signer
+			.validate_counterparty_revocation(
+				self.context.counterparty_next_commitment_transaction_number + 1,
+				&secret,
+			)
+			.map_err(|_| {
+				ChannelError::close("Failed to validate revocation from peer".to_owned())
+			})?;
 
 		self.context
 			.commitment_secrets
@@ -9184,28 +9773,48 @@ where
 	}
 
 	fn on_tx_signatures_exchange<'a, L: Logger>(
-		&mut self, funding_tx: Transaction, best_block_height: u32,
-		logger: &WithChannelContext<'a, L>,
-	) -> (Option<SpliceFundingNegotiated>, Option<msgs::SpliceLocked>) {
-		debug_assert!(!self.context.channel_state.is_monitor_update_in_progress());
-		debug_assert!(!self.context.channel_state.is_awaiting_remote_revoke());
+		&mut self, funding_tx_signed: &mut FundingTxSigned, funding_tx: Transaction,
+		best_block_height: u32, logger: &WithChannelContext<'a, L>,
+	) {
+		debug_assert!(
+			!self.is_awaiting_monitor_update() || !self.context.monitor_pending_tx_signatures
+		);
+		debug_assert!(!self.context.is_waiting_on_peer_pending_channel_update());
 
 		if let Some(pending_splice) = self.pending_splice.as_mut() {
-			self.context.channel_state.clear_quiescent();
-			if let Some(FundingNegotiation::AwaitingSignatures { mut funding, .. }) =
-				pending_splice.funding_negotiation.take()
+			if let Some(FundingNegotiation::AwaitingSignatures {
+				mut funding,
+				funding_feerate_sat_per_1000_weight,
+				..
+			}) = pending_splice.funding_negotiation.take()
 			{
-				funding.funding_transaction = Some(funding_tx);
+				funding.funding_transaction = Some(funding_tx.clone());
+				pending_splice.last_funding_feerate_sat_per_1000_weight =
+					Some(funding_feerate_sat_per_1000_weight);
 
 				let funding_txo =
 					funding.get_funding_txo().expect("funding outpoint should be set");
 				let channel_type = funding.get_channel_type().clone();
 				let funding_redeem_script = funding.get_funding_redeemscript();
+				let has_local_contribution = self
+					.context
+					.interactive_tx_signing_session
+					.as_ref()
+					.map(|signing_session| signing_session.has_local_contribution())
+					.unwrap_or(false);
 
-				pending_splice.negotiated_candidates.push(funding);
+				let contribution = pending_splice.negotiation_contribution.take();
+				pending_splice
+					.negotiated_candidates
+					.push(NegotiatedCandidate { funding, contribution });
+				debug_assert!(
+					pending_splice.contributions_form_suffix(),
+					"a round following one we contributed to must carry our contribution",
+				);
 
 				let splice_negotiated = SpliceFundingNegotiated {
 					funding_txo: funding_txo.into_bitcoin_outpoint(),
+					has_local_contribution,
 					channel_type,
 					funding_redeem_script,
 				};
@@ -9225,16 +9834,42 @@ where
 					);
 				}
 
-				(Some(splice_negotiated), splice_locked)
+				let candidates = pending_splice
+					.negotiated_candidates
+					.iter()
+					.map(|candidate| {
+						let txid = candidate
+							.funding
+							.get_funding_txid()
+							.expect("negotiated candidates should have a funding txid");
+						FundingCandidate {
+							txid,
+							channels: vec![ChannelFunding {
+								counterparty_node_id: self.context.counterparty_node_id,
+								channel_id: self.context.channel_id,
+								purpose: FundingPurpose::Splice,
+								contribution: candidate.contribution.clone(),
+							}],
+						}
+					})
+					.collect();
+				let tx_type = TransactionType::InteractiveFunding { candidates };
+				funding_tx_signed.funding_tx = Some((funding_tx, tx_type));
+				funding_tx_signed.splice_negotiated = Some(splice_negotiated);
+				funding_tx_signed.splice_locked = splice_locked;
 			} else {
 				debug_assert!(false);
-				(None, None)
 			}
+
+			self.exit_quiescence();
 		} else {
-			self.funding.funding_transaction = Some(funding_tx);
+			self.funding.funding_transaction = Some(funding_tx.clone());
 			self.context.channel_state =
 				ChannelState::AwaitingChannelReady(AwaitingChannelReadyFlags::new());
-			(None, None)
+			let tx_type = TransactionType::Funding {
+				channels: vec![(self.context.counterparty_node_id, self.context.channel_id)],
+			};
+			funding_tx_signed.funding_tx = Some((funding_tx, tx_type));
 		}
 	}
 
@@ -9283,6 +9918,8 @@ where
 			}
 		}
 
+		let awaiting_holder_shared_input_signature =
+			signing_session.awaiting_holder_shared_input_signature();
 		let (holder_tx_signatures, funding_tx) =
 			signing_session.received_tx_signatures(msg).map_err(|msg| ChannelError::Warn(msg))?;
 
@@ -9293,34 +9930,46 @@ where
 			msg.tx_hash
 		);
 
-		let (splice_negotiated, splice_locked) = if let Some(funding_tx) = funding_tx.clone() {
-			self.on_tx_signatures_exchange(funding_tx, best_block_height, &logger)
-		} else {
-			(None, None)
-		};
-
-		let funding_tx = funding_tx.map(|tx| {
-			let tx_type = if splice_negotiated.is_some() {
-				TransactionType::Splice {
-					counterparty_node_id: self.context.counterparty_node_id,
-					channel_id: self.context.channel_id,
-				}
-			} else {
-				TransactionType::Funding {
-					channels: vec![(self.context.counterparty_node_id, self.context.channel_id)],
-				}
-			};
-			(tx, tx_type)
-		});
-
-		Ok(FundingTxSigned {
+		let mut funding_tx_signed = FundingTxSigned {
 			commitment_signed: None,
 			counterparty_initial_commitment_signed_result: None,
-			tx_signatures: holder_tx_signatures,
-			funding_tx,
-			splice_negotiated,
-			splice_locked,
-		})
+			tx_signatures: None,
+			funding_tx: None,
+			splice_negotiated: None,
+			splice_locked: None,
+		};
+		if self.is_awaiting_monitor_update() && self.context.monitor_pending_tx_signatures {
+			// Although the user may have already provided our `tx_signatures`, we must not send
+			// them if we're waiting for the monitor to durably persist the counterparty's signature
+			// for our initial commitment post-splice.
+			debug_assert!(holder_tx_signatures.is_some());
+			log_debug!(
+				logger,
+				"Waiting for async monitor update to complete prior to releasing our tx_signatures"
+			);
+			return Ok(funding_tx_signed);
+		}
+
+		funding_tx_signed.tx_signatures = holder_tx_signatures;
+		if let Some(funding_tx) = funding_tx {
+			self.on_tx_signatures_exchange(
+				&mut funding_tx_signed,
+				funding_tx,
+				best_block_height,
+				&logger,
+			);
+		} else if awaiting_holder_shared_input_signature {
+			log_debug!(
+				logger,
+				"Waiting for funding transaction shared input signature before finalizing negotiation"
+			);
+		} else {
+			debug_assert!(
+				false,
+				"Signed funding transaction should be available upon tx_signatures exchange"
+			);
+		}
+		Ok(funding_tx_signed)
 	}
 
 	/// Queues up an outbound update fee by placing it in the holding cell. You should call
@@ -9360,7 +10009,7 @@ where
 		debug_assert!(!self.funding.get_channel_type().supports_anchor_zero_fee_commitments());
 
 		let can_send_update_fee = core::iter::once(&self.funding)
-			.chain(self.pending_funding().iter())
+			.chain(self.pending_funding())
 			.all(|funding| self.context.can_send_update_fee(funding, feerate_per_kw, fee_estimator, logger));
 		if !can_send_update_fee {
 			return None;
@@ -9501,8 +10150,8 @@ where
 	/// successfully and we should restore normal operation. Returns messages which should be sent
 	/// to the remote side.
 	#[rustfmt::skip]
-	pub fn monitor_updating_restored<L: Logger, NS: NodeSigner, CBP>(
-		&mut self, logger: &L, node_signer: &NS, chain_hash: ChainHash,
+	pub fn monitor_updating_restored<'a, L: Logger, NS: NodeSigner, CBP>(
+		&mut self, logger: &WithChannelContext<'a, L>, node_signer: &NS, chain_hash: ChainHash,
 		user_config: &UserConfig, best_block_height: u32, path_for_release_htlc: CBP
 	) -> MonitorRestoreUpdates
 	where
@@ -9511,28 +10160,47 @@ where
 		assert!(self.context.channel_state.is_monitor_update_in_progress());
 		self.context.channel_state.clear_monitor_update_in_progress();
 		assert_eq!(self.blocked_monitor_updates_pending(), 0);
+		// Some cases below may not strictly require ChannelManager persistence, but we err on
+		// the conservative side to avoid missing state changes.
+		let mut requires_channel_manager_persistence = false;
 
+		// We want to clear that the monitor update for our `tx_signatures` has completed, but
+		// we may still need to hold back the message until it's ready to be sent.
 		let mut tx_signatures = self
 			.context
 			.monitor_pending_tx_signatures
 			.then(|| ())
 			.and_then(|_| self.context.interactive_tx_signing_session.as_ref())
-			.and_then(|signing_session| signing_session.holder_tx_signatures().clone());
+			.and_then(|signing_session| signing_session.holder_tx_signatures());
+		self.context.monitor_pending_tx_signatures = false;
+
+		let mut funding_tx_signed = None;
 		if tx_signatures.is_some() {
-			// We want to clear that the monitor update for our `tx_signatures` has completed, but
-			// we may still need to hold back the message until it's ready to be sent.
-			self.context.monitor_pending_tx_signatures = false;
-
-			if self.context.signer_pending_funding {
-				tx_signatures.take();
-			}
-
 			let signing_session = self.context.interactive_tx_signing_session.as_ref()
 				.expect("We have a tx_signatures message so we must have a valid signing session");
-			if !signing_session.holder_sends_tx_signatures_first()
-				&& !signing_session.has_received_tx_signatures()
-			{
+			if self.context.signer_pending_funding {
 				tx_signatures.take();
+			} else {
+				debug_assert!(tx_signatures.is_some());
+				funding_tx_signed = Some(FundingTxSigned {
+					commitment_signed: None,
+					counterparty_initial_commitment_signed_result: None,
+					tx_signatures,
+					funding_tx: None,
+					splice_negotiated: None,
+					splice_locked: None,
+				});
+				requires_channel_manager_persistence = true;
+				if let Some(funding_tx) = signing_session.signed_tx() {
+					self.on_tx_signatures_exchange(
+						funding_tx_signed.as_mut().unwrap(),
+						funding_tx,
+						best_block_height,
+						logger,
+					);
+				} else if signing_session.has_received_tx_signatures() {
+					debug_assert!(false, "Signed funding transaction should be available upon tx_signatures exchange");
+				}
 			}
 		}
 
@@ -9547,7 +10215,8 @@ where
 			{
 				// Broadcast only if not yet confirmed
 				if self.funding.get_funding_tx_confirmation_height().is_none() {
-					funding_broadcastable = Some(funding_transaction.clone())
+					funding_broadcastable = Some(funding_transaction.clone());
+					requires_channel_manager_persistence = true;
 				}
 			}
 		}
@@ -9573,20 +10242,27 @@ where
 			assert!(!self.funding.is_outbound() || self.context.minimum_depth == Some(0),
 				"Funding transaction broadcast by the local client before it should have - LDK didn't do it!");
 			self.context.monitor_pending_channel_ready = false;
-			self.get_channel_ready(logger)
+			let channel_ready = self.get_channel_ready(logger);
+			requires_channel_manager_persistence |= channel_ready.is_some();
+			channel_ready
 		} else { None };
 
 		let announcement_sigs = self.get_announcement_sigs(node_signer, chain_hash, user_config, best_block_height, logger);
+		requires_channel_manager_persistence |= announcement_sigs.is_some();
 
 		let mut accepted_htlcs = Vec::new();
 		mem::swap(&mut accepted_htlcs, &mut self.context.monitor_pending_forwards);
+		requires_channel_manager_persistence |= !accepted_htlcs.is_empty();
 		let mut failed_htlcs = Vec::new();
 		mem::swap(&mut failed_htlcs, &mut self.context.monitor_pending_failures);
+		requires_channel_manager_persistence |= !failed_htlcs.is_empty();
 		let mut finalized_claimed_htlcs = Vec::new();
 		mem::swap(&mut finalized_claimed_htlcs, &mut self.context.monitor_pending_finalized_fulfills);
+		requires_channel_manager_persistence |= !finalized_claimed_htlcs.is_empty();
 		let mut pending_update_adds = Vec::new();
 		mem::swap(&mut pending_update_adds, &mut self.context.monitor_pending_update_adds);
-		let committed_outbound_htlc_sources = self.context.pending_outbound_htlcs.iter().filter_map(|htlc| {
+		requires_channel_manager_persistence |= !pending_update_adds.is_empty();
+		let committed_outbound_htlc_sources: Vec<(HTLCPreviousHopData, u64)> = self.context.pending_outbound_htlcs.iter().filter_map(|htlc| {
 			if let &OutboundHTLCState::LocalAnnounced(_) = &htlc.state {
 				if let HTLCSource::PreviousHopData(prev_hop_data) = &htlc.source {
 					return Some((prev_hop_data.clone(), htlc.amount_msat))
@@ -9594,6 +10270,7 @@ where
 			}
 			None
 		}).collect();
+		requires_channel_manager_persistence |= !committed_outbound_htlc_sources.is_empty();
 
 		if self.context.channel_state.is_peer_disconnected() {
 			self.context.monitor_pending_revoke_and_ack = false;
@@ -9601,8 +10278,9 @@ where
 			return MonitorRestoreUpdates {
 				raa: None, commitment_update: None, commitment_order: RAACommitmentOrder::RevokeAndACKFirst,
 				accepted_htlcs, failed_htlcs, finalized_claimed_htlcs, pending_update_adds,
-				funding_broadcastable, channel_ready, announcement_sigs, tx_signatures: None,
-				channel_ready_order, committed_outbound_htlc_sources
+				funding_broadcastable, channel_ready, channel_ready_order, announcement_sigs,
+				funding_tx_signed, committed_outbound_htlc_sources,
+				requires_channel_manager_persistence,
 			};
 		}
 
@@ -9632,8 +10310,9 @@ where
 			match commitment_order { RAACommitmentOrder::CommitmentFirst => "commitment", RAACommitmentOrder::RevokeAndACKFirst => "RAA"});
 		MonitorRestoreUpdates {
 			raa, commitment_update, commitment_order, accepted_htlcs, failed_htlcs, finalized_claimed_htlcs,
-			pending_update_adds, funding_broadcastable, channel_ready, announcement_sigs, tx_signatures,
-			channel_ready_order, committed_outbound_htlc_sources
+			pending_update_adds, funding_broadcastable, channel_ready, channel_ready_order,
+			announcement_sigs, funding_tx_signed, committed_outbound_htlc_sources,
+			requires_channel_manager_persistence,
 		}
 	}
 
@@ -9681,7 +10360,7 @@ where
 		}
 
 		core::iter::once(&self.funding)
-			.chain(self.pending_funding().iter())
+			.chain(self.pending_funding())
 			.try_for_each(|funding| FundedChannel::<SP>::check_remote_fee(funding.get_channel_type(), fee_estimator, msg.feerate_per_kw, Some(self.context.feerate_per_kw), logger))?;
 
 		self.context.pending_update_fee = Some((msg.feerate_per_kw, FeeUpdateState::RemoteAnnounced));
@@ -9693,10 +10372,12 @@ where
 	/// blocked.
 	#[rustfmt::skip]
 	pub fn signer_maybe_unblocked<L: Logger, CBP>(
-		&mut self, logger: &L, path_for_release_htlc: CBP
+		&mut self, best_block_height: u32, logger: &L, path_for_release_htlc: CBP
 	) -> Result<SignerResumeUpdates, ChannelError> where CBP: Fn(u64) -> BlindedMessagePath {
 		if let Some((commitment_number, commitment_secret)) = self.context.signer_pending_stale_state_verification.clone() {
-			if let Ok(expected_point) = self.context.holder_signer.as_ref()
+			if let Ok(expected_point) = self
+				.context
+				.holder_signer
 				.get_per_commitment_point(commitment_number, &self.context.secp_ctx)
 			{
 				self.context.signer_pending_stale_state_verification.take();
@@ -9747,20 +10428,65 @@ where
 			None
 		};
 
-		let tx_signatures = if funding_commit_sig.is_some() {
+		let mut shared_input_signature_unblocked = false;
+		{
+			if let Some(signing_session) = self.context.interactive_tx_signing_session.as_mut() {
+				if signing_session.awaiting_holder_shared_input_signature() {
+					let splice_input_index = signing_session
+						.unsigned_tx()
+						.shared_input_index()
+						.expect("Missing shared input index while awaiting a splice signature");
+					log_trace!(logger, "Attempting to generate pending splice shared input signature...");
+					if let Ok(shared_input_signature) = self.context.holder_signer.sign_splice_shared_input(
+						&self.funding.channel_transaction_parameters,
+						signing_session.unsigned_tx().tx(),
+						splice_input_index as usize,
+						&self.context.secp_ctx,
+					) {
+						shared_input_signature_unblocked = true;
+						signing_session
+							.provide_holder_shared_input_signature(shared_input_signature)
+							.map_err(ChannelError::close)?;
+					}
+				}
+			}
+		}
+
+		let mut tx_signatures = None;
+		let mut funding_tx = None;
+		if funding_commit_sig.is_some() || shared_input_signature_unblocked {
 			if let Some(signing_session) = self.context.interactive_tx_signing_session.as_ref() {
-				let should_send_tx_signatures = signing_session.holder_sends_tx_signatures_first()
-					|| signing_session.has_received_tx_signatures();
-				should_send_tx_signatures
-					.then(|| ())
-					.and_then(|_| signing_session.holder_tx_signatures().clone())
+				if !self.is_awaiting_monitor_update() && !self.context.signer_pending_funding {
+					tx_signatures = signing_session.holder_tx_signatures();
+					funding_tx = tx_signatures.as_ref().and_then(|_| signing_session.signed_tx());
+				}
 			} else {
 				debug_assert!(false);
-				None
 			}
-		} else {
-			None
-		};
+		}
+
+		let mut funding_tx_signed = None;
+		if funding_commit_sig.is_some() || tx_signatures.is_some() || funding_tx.is_some() {
+			let mut resumed = FundingTxSigned {
+				commitment_signed: funding_commit_sig,
+				counterparty_initial_commitment_signed_result: None,
+				tx_signatures,
+				funding_tx: None,
+				splice_negotiated: None,
+				splice_locked: None,
+			};
+			if let Some(funding_tx) = funding_tx {
+				let funding_logger = WithChannelContext::from(logger, &self.context, None);
+				debug_assert!(resumed.tx_signatures.is_some());
+				self.on_tx_signatures_exchange(
+					&mut resumed,
+					funding_tx,
+					best_block_height,
+					&funding_logger,
+				);
+			}
+			funding_tx_signed = Some(resumed);
+		}
 
 		// Provide a `channel_ready` message if we need to, but only if we're _not_ still pending
 		// funding.
@@ -9789,6 +10515,13 @@ where
 			log_trace!(logger, "Signer unblocked for commitment update, but unable to send due to resend order, waiting on signer for revoke and ack");
 			self.context.signer_pending_commitment_update = true;
 			commitment_update = None;
+		}
+		if revoke_and_ack.is_some() {
+			// If signer-pending state regenerated an RAA, the monitor update for that RAA was
+			// already persisted before we set `signer_pending_revoke_and_ack`. Thus, if reconnect
+			// also marked the same RAA monitor-pending while another monitor update was in flight,
+			// the RAA we're returning here satisfies that monitor-pending resend.
+			self.context.monitor_pending_revoke_and_ack = false;
 		}
 
 		let (closing_signed, signed_closing_tx, shutdown_result) = if self.context.signer_pending_closing {
@@ -9826,8 +10559,8 @@ where
 			if revoke_and_ack.is_some() { "a" } else { "no" },
 			self.context.resend_order,
 			if funding_signed.is_some() { "a" } else { "no" },
-			if funding_commit_sig.is_some() { "a" } else { "no" },
-			if tx_signatures.is_some() { "a" } else { "no" },
+			if funding_tx_signed.as_ref().map(|v| v.commitment_signed.is_some()).unwrap_or(false) { "a" } else { "no" },
+			if funding_tx_signed.as_ref().map(|v| v.tx_signatures.is_some()).unwrap_or(false) { "a" } else { "no" },
 			if channel_ready.is_some() { "a" } else { "no" },
 			if closing_signed.is_some() { "a" } else { "no" },
 			if signed_closing_tx.is_some() { "a" } else { "no" },
@@ -9840,8 +10573,7 @@ where
 			accept_channel: None,
 			funding_created: None,
 			funding_signed,
-			funding_commit_sig,
-			tx_signatures,
+			funding_tx_signed,
 			channel_ready,
 			order: self.context.resend_order.clone(),
 			closing_signed,
@@ -9862,7 +10594,6 @@ where
 		let signer = &self.context.holder_signer;
 		self.holder_commitment_point.try_resolve_pending(signer, &self.context.secp_ctx, logger);
 		let per_commitment_secret = signer
-			.as_ref()
 			.release_commitment_secret(self.holder_commitment_point.next_transaction_number() + 2)
 			.ok();
 		if let Some(per_commitment_secret) = per_commitment_secret {
@@ -9880,8 +10611,6 @@ where
 					channel_id: self.context.channel_id,
 					per_commitment_secret,
 					next_per_commitment_point: self.holder_commitment_point.next_point(),
-					#[cfg(taproot)]
-					next_local_nonce: None,
 					release_htlc_message_paths,
 				});
 			}
@@ -10043,7 +10772,7 @@ where
 	#[rustfmt::skip]
 	pub fn channel_reestablish<L: Logger, NS: NodeSigner, CBP>(
 		&mut self, msg: &msgs::ChannelReestablish, logger: &L, node_signer: &NS,
-		chain_hash: ChainHash, user_config: &UserConfig, best_block: &BestBlock,
+		chain_hash: ChainHash, user_config: &UserConfig, best_block: &BlockLocator,
 		path_for_release_htlc: CBP,
 	) -> Result<ReestablishResponses, ChannelError>
 	where
@@ -10073,7 +10802,7 @@ where
 				.map_err(|_| ChannelError::close("Peer sent a garbage channel_reestablish with unparseable secret key".to_owned()))?;
 			if msg.next_remote_commitment_number > our_commitment_transaction {
 				let given_commitment_number = INITIAL_COMMITMENT_NUMBER - msg.next_remote_commitment_number + 1;
-				let expected_point = self.context.holder_signer.as_ref()
+				let expected_point = self.context.holder_signer
 					.get_per_commitment_point(given_commitment_number, &self.context.secp_ctx)
 					.ok();
 				if expected_point.is_none() {
@@ -10114,6 +10843,8 @@ where
 		// remaining cases either succeed or ErrorMessage-fail).
 		self.context.channel_state.clear_peer_disconnected();
 		self.mark_response_received();
+		let funding_locked_txid_sent_in_reestablish =
+			self.context.funding_locked_txid_sent_in_reestablish.take();
 
 		let shutdown_msg = self.get_outbound_shutdown();
 
@@ -10131,7 +10862,23 @@ where
 			}
 		}
 
-		let announcement_sigs = self.get_announcement_sigs(node_signer, chain_hash, user_config, best_block.height, logger);
+		// If the counterparty's `my_current_funding_locked` matches the splice we've already
+		// confirmed and are about to promote, any `announcement_signatures` we'd generate here
+		// would be for the soon-to-be-superseded pre-splice funding. Skip them;
+		// `maybe_promote_splice_funding` will emit correct post-splice sigs once
+		// `inferred_splice_locked` is processed.
+		let our_splice_txid =
+			self.pending_splice.as_ref().and_then(|ps| ps.sent_funding_txid);
+		let splice_promotion_pending = msg
+			.my_current_funding_locked
+			.as_ref()
+			.map(|funding_locked| Some(funding_locked.txid) == our_splice_txid)
+			.unwrap_or(false);
+		let announcement_sigs = if splice_promotion_pending {
+			None
+		} else {
+			self.get_announcement_sigs(node_signer, chain_hash, user_config, best_block.height, logger)
+		};
 
 		let mut commitment_update = None;
 		let mut tx_signatures = None;
@@ -10152,36 +10899,44 @@ where
 					)));
 				}
 
-				if !session.has_received_commitment_signed() {
-					self.context.expecting_peer_commitment_signed = true;
-				}
+				if !session.has_holder_witnesses() {
+					log_debug!(logger, "Waiting for funding transaction signatures to be provided");
+				} else {
+					// - if it has not received `tx_signatures` for that funding transaction:
+					//   - if the `commitment_signed` bit is set in `retransmit_flags`:
+					if !session.has_received_tx_signatures()
+						&& next_funding.should_retransmit(msgs::NextFundingFlag::CommitmentSigned)
+					{
+						// - MUST retransmit its `commitment_signed` for that funding transaction.
+						retransmit_funding_commit_sig = Some(next_funding.txid);
+					}
 
-				// - if it has not received `tx_signatures` for that funding transaction:
-				//   - if the `commitment_signed` bit is set in `retransmit_flags`:
-				if !session.has_received_tx_signatures()
-					&& next_funding.should_retransmit(msgs::NextFundingFlag::CommitmentSigned)
-				{
-					// - MUST retransmit its `commitment_signed` for that funding transaction.
-					retransmit_funding_commit_sig = Some(next_funding.txid);
-				}
-
-				// - if it has already received `commitment_signed` and it should sign first
-				//   - MUST send its `tx_signatures` for that funding transaction.
-				//
-				// - if it has already received `tx_signatures` for that funding transaction:
-				//   - MUST send its `tx_signatures` for that funding transaction.
-				if (session.has_received_commitment_signed() && session.holder_sends_tx_signatures_first())
-					|| session.has_received_tx_signatures()
-				{
-					// If `holder_tx_signatures` is `None` here, the `tx_signatures` message will be sent
-					// when the holder provides their witnesses as this will queue a `tx_signatures` if the
-					// holder must send one.
-					if session.holder_tx_signatures().is_none() {
-						log_debug!(logger, "Waiting for funding transaction signatures to be provided");
-					} else if self.context.channel_state.is_monitor_update_in_progress() {
-						log_debug!(logger, "Waiting for monitor update before providing funding transaction signatures");
-					} else {
-						tx_signatures = session.holder_tx_signatures().clone();
+					// - if it has already received `commitment_signed` and it should sign first
+					//   - MUST send its `tx_signatures` for that funding transaction.
+					//
+					// - if it has already received `tx_signatures` for that funding transaction:
+					//   - MUST send its `tx_signatures` for that funding transaction.
+					if let Some(holder_tx_signatures) = session.holder_tx_signatures() {
+						// A completed exchange may precede an unrelated monitor update, so
+						// retransmitting the same signatures does not depend on that update.
+						let splice_signatures_exchange_complete = self
+							.pending_splice
+							.as_ref()
+							.map(|pending_splice| {
+								pending_splice.negotiated_candidates.iter().any(|candidate| {
+									candidate.funding.get_funding_txid() == Some(next_funding.txid)
+								})
+							})
+							.unwrap_or(false);
+						if self.is_awaiting_monitor_update()
+							&& !splice_signatures_exchange_complete
+						{
+							log_debug!(logger, "Waiting for monitor update before providing funding transaction signatures");
+						} else if self.context.signer_pending_funding {
+							log_debug!(logger, "Waiting for signer to provide counterparty commitment_signed before releasing funding transaction signatures");
+						} else {
+							tx_signatures = Some(holder_tx_signatures);
+						}
 					}
 				}
 			} else {
@@ -10191,7 +10946,7 @@ where
 				tx_abort = Some(msgs::TxAbort {
 					channel_id: self.context.channel_id(),
 					data:
-						"No active signing session. The associated funding transaction may have already been broadcast.".as_bytes().to_vec() });
+						"Signing was not completed for this funding transaction; it may be forgotten.".as_bytes().to_vec() });
 			}
 		}
 		if let Some(funding_txid) = retransmit_funding_commit_sig {
@@ -10250,8 +11005,10 @@ where
 					raa: None, commitment_update,
 					commitment_order: self.context.resend_order.clone(),
 					shutdown_msg, announcement_sigs,
-					tx_signatures,
+					tx_signatures: tx_signatures
+						.map(|msg| (TxSignaturesOrder::CommitmentFirst, msg)),
 					tx_abort: None,
+					splice_locked: None,
 					inferred_splice_locked: None,
 				});
 			}
@@ -10263,8 +11020,10 @@ where
 				raa: None, commitment_update,
 				commitment_order: self.context.resend_order.clone(),
 				shutdown_msg, announcement_sigs,
-				tx_signatures,
+				tx_signatures: tx_signatures
+					.map(|msg| (TxSignaturesOrder::CommitmentFirst, msg)),
 				tx_abort,
+				splice_locked: None,
 				inferred_splice_locked: None,
 			});
 		}
@@ -10272,6 +11031,9 @@ where
 		let required_revoke = if msg.next_remote_commitment_number == our_commitment_transaction {
 			// Remote isn't waiting on any RevokeAndACK from us!
 			// Note that if we need to repeat our ChannelReady we'll do that in the next if block.
+			// If a stale ChannelManager replayed a completed update, the monitor-pending state may
+			// still think we owe one; the reestablish proof is authoritative here.
+			self.context.monitor_pending_revoke_and_ack = false;
 			None
 		} else if msg.next_remote_commitment_number + 1 == our_commitment_transaction {
 			if self.context.channel_state.is_monitor_update_in_progress() {
@@ -10321,7 +11083,6 @@ where
 		//       for this `txid`.
 		let inferred_splice_locked = msg.my_current_funding_locked.as_ref().and_then(|funding_locked| {
 			self.pending_funding()
-				.iter()
 				.find(|funding| funding.get_funding_txid() == Some(funding_locked.txid))
 				.and_then(|_| {
 					self.pending_splice.as_ref().and_then(|pending_splice| {
@@ -10334,13 +11095,47 @@ where
 					splice_txid,
 				})
 		});
+		let splice_locked = self.pending_splice.as_ref().and_then(|pending_splice| {
+			pending_splice
+				.sent_funding_txid
+				.filter(|splice_txid| Some(*splice_txid) != funding_locked_txid_sent_in_reestablish)
+				.map(|splice_txid| msgs::SpliceLocked {
+					channel_id: self.context.channel_id,
+					splice_txid,
+				})
+		}).or_else(|| {
+			// If a splice confirms after we've sent `channel_reestablish` but before we've received
+			// theirs, we may promote the splice and clear `pending_splice`. We still need to send
+			// `splice_locked` after reestablishing as it was not included in our
+			// `channel_reestablish`.
+			let current_funding_txid = self.funding.get_funding_txid()?;
+			(self.pending_splice.is_none()
+				&& self.funding.channel_transaction_parameters.splice_parent_funding_txid.is_some()
+				&& Some(current_funding_txid) != funding_locked_txid_sent_in_reestablish)
+				.then(|| msgs::SpliceLocked {
+					channel_id: self.context.channel_id,
+					splice_txid: current_funding_txid,
+				})
+		});
 
 		if msg.next_local_commitment_number == next_counterparty_commitment_number {
+			// If a stale ChannelManager replayed a completed update, the monitor-pending state may
+			// still think we owe one.
+			self.context.monitor_pending_commitment_signed = false;
 			if required_revoke.is_some() || self.context.signer_pending_revoke_and_ack {
 				log_debug!(logger, "Reconnected with only lost outbound RAA");
 			} else {
 				log_debug!(logger, "Reconnected with no loss");
 			}
+
+			// A commitment update generated above retransmits the initial splice
+			// `commitment_signed` and must precede its funding signatures. Otherwise a completed
+			// exchange's retransmitted signatures must precede any `splice_locked` below.
+			let tx_signatures_order = if commitment_update.is_some() {
+				TxSignaturesOrder::CommitmentFirst
+			} else {
+				TxSignaturesOrder::SignaturesFirst
+			};
 
 			Ok(ReestablishResponses {
 				channel_ready,
@@ -10350,16 +11145,17 @@ where
 				raa: required_revoke,
 				commitment_update,
 				commitment_order: self.context.resend_order.clone(),
-				tx_signatures,
+				tx_signatures: tx_signatures.map(|msg| (tx_signatures_order, msg)),
 				tx_abort,
+				splice_locked,
 				inferred_splice_locked,
 			})
 		} else if msg.next_local_commitment_number == next_counterparty_commitment_number - 1 {
-			debug_assert!(commitment_update.is_none());
-
-			// TODO(splicing): Assert in a test that we don't retransmit tx_signatures instead
-			#[cfg(test)]
-			assert!(tx_signatures.is_none());
+			if retransmit_funding_commit_sig.is_some() {
+				return Err(ChannelError::close(
+					"Peer requested retransmission of an initial commitment_signed while claiming to have lost a later commitment_signed".to_owned(),
+				));
+			}
 
 			if required_revoke.is_some() || self.context.signer_pending_revoke_and_ack {
 				log_debug!(logger, "Reconnected channel with lost outbound RAA and lost remote commitment tx");
@@ -10375,8 +11171,10 @@ where
 					shutdown_msg, announcement_sigs,
 					commitment_update: None, raa: None,
 					commitment_order: self.context.resend_order.clone(),
-					tx_signatures: None,
+					tx_signatures: tx_signatures
+						.map(|msg| (TxSignaturesOrder::SignaturesFirst, msg)),
 					tx_abort,
+					splice_locked,
 					inferred_splice_locked,
 				})
 			} else {
@@ -10402,8 +11200,10 @@ where
 					shutdown_msg, announcement_sigs,
 					raa, commitment_update,
 					commitment_order: self.context.resend_order.clone(),
-					tx_signatures: None,
+					tx_signatures: tx_signatures
+						.map(|msg| (TxSignaturesOrder::SignaturesFirst, msg)),
 					tx_abort,
+					splice_locked,
 					inferred_splice_locked,
 				})
 			}
@@ -10600,7 +11400,12 @@ where
 		&mut self, logger: &L, signer_provider: &SP, their_features: &InitFeatures,
 		msg: &msgs::Shutdown,
 	) -> Result<
-		(Option<msgs::Shutdown>, Option<ChannelMonitorUpdate>, Vec<(HTLCSource, PaymentHash)>),
+		(
+			Option<msgs::Shutdown>,
+			Option<ChannelMonitorUpdate>,
+			Vec<(HTLCSource, PaymentHash)>,
+			Option<SpliceFundingFailed>,
+		),
 		ChannelError,
 	> {
 		if self.context.channel_state.is_peer_disconnected() {
@@ -10612,7 +11417,7 @@ where
 			matches!(self.context.channel_state, ChannelState::NegotiatingFunding(_));
 		if matches!(self.context.channel_state, ChannelState::FundingNegotiated(_)) {
 			if let Some(signing_session) = self.context.interactive_tx_signing_session.as_ref() {
-				if signing_session.holder_tx_signatures().is_none() {
+				if !signing_session.has_holder_witnesses() {
 					// If we're a V1 channel or we haven't yet sent our `tx_signatures` for a dual
 					// funded channel, the funding tx couldn't be broadcasted yet, so just short-circuit
 					// the shutdown logic.
@@ -10691,11 +11496,6 @@ where
 		// From here on out, we may not fail!
 
 		self.context.channel_state.set_remote_shutdown_sent();
-		if self.context.channel_state.is_awaiting_quiescence() {
-			// We haven't been able to send `stfu` yet, and there's no point in attempting
-			// quiescence anymore since the counterparty wishes to close the channel.
-			self.context.channel_state.clear_awaiting_quiescence();
-		}
 		self.context.update_time_counter += 1;
 
 		let monitor_update = if update_shutdown_script {
@@ -10746,7 +11546,9 @@ where
 		self.context.channel_state.set_local_shutdown_sent();
 		self.context.update_time_counter += 1;
 
-		Ok((shutdown, monitor_update, dropped_outbound_htlcs))
+		let splice_funding_failed = self.abandon_quiescent_action();
+
+		Ok((shutdown, monitor_update, dropped_outbound_htlcs, splice_funding_failed))
 	}
 
 	fn build_signed_closing_transaction(
@@ -10778,18 +11580,15 @@ where
 		&mut self, closing_tx: &ClosingTransaction, skip_remote_output: bool, fee_satoshis: u64,
 		min_fee_satoshis: u64, max_fee_satoshis: u64, logger: &L,
 	) -> Option<msgs::ClosingSigned> {
-		let sig = match &self.context.holder_signer {
-			ChannelSignerType::Ecdsa(ecdsa) => ecdsa
-				.sign_closing_transaction(
-					&self.funding.channel_transaction_parameters,
-					closing_tx,
-					&self.context.secp_ctx,
-				)
-				.ok(),
-			// TODO (taproot|arik)
-			#[cfg(taproot)]
-			_ => todo!(),
-		};
+		let sig = self
+			.context
+			.holder_signer
+			.sign_closing_transaction(
+				&self.funding.channel_transaction_parameters,
+				closing_tx,
+				&self.context.secp_ctx,
+			)
+			.ok();
 		if sig.is_none() {
 			log_trace!(logger, "Closing transaction signature unavailable, waiting on signer");
 			self.context.signer_pending_closing = true;
@@ -11091,7 +11890,7 @@ where
 		);
 
 		core::iter::once(&self.funding)
-			.chain(self.pending_funding().iter())
+			.chain(self.pending_funding())
 			.try_for_each(|funding| self.context.can_accept_incoming_htlc(funding, dust_exposure_limiting_feerate, &logger))
 	}
 
@@ -11111,7 +11910,7 @@ where
 	}
 
 	#[cfg(any(test, feature = "_externalize_tests"))]
-	pub fn get_signer(&self) -> &ChannelSignerType<SP> {
+	pub fn get_signer(&self) -> &SP::EcdsaSigner {
 		&self.context.holder_signer
 	}
 
@@ -11409,9 +12208,9 @@ where
 			let funding = pending_splice
 				.negotiated_candidates
 				.iter_mut()
+				.map(|candidate| &mut candidate.funding)
 				.find(|funding| funding.get_funding_txid() == Some(splice_txid))
 				.unwrap();
-			let prev_funding_txid = self.funding.get_funding_txid();
 
 			if let Some(scid) = self.funding.short_channel_id {
 				self.context.historical_scids.push(scid);
@@ -11419,22 +12218,24 @@ where
 
 			core::mem::swap(&mut self.funding, funding);
 
-			// The swap above places the previous `FundingScope` into `pending_funding`.
-			pending_splice
-				.negotiated_candidates
-				.drain(..)
-				.filter(|funding| funding.get_funding_txid() != prev_funding_txid)
-				.map(|mut funding| {
-					funding
-						.funding_transaction
-						.take()
-						.map(|tx| FundingInfo::Tx { transaction: tx })
-						.unwrap_or_else(|| FundingInfo::OutPoint {
-							outpoint: funding
-								.get_funding_txo()
-								.expect("Negotiated splices must have a known funding outpoint"),
-						})
+			let promoted_tx = self
+				.funding
+				.funding_transaction
+				.as_ref()
+				.expect("Promoted splice funding should have a funding transaction");
+			let candidates = core::mem::take(&mut pending_splice.negotiated_candidates);
+			let negotiation_contribution = pending_splice.negotiation_contribution.take();
+			candidates
+				.into_iter()
+				.filter_map(|candidate| candidate.contribution)
+				.chain(negotiation_contribution)
+				.filter_map(|contribution| {
+					contribution.into_unique_contributions(
+						promoted_tx.input.iter().map(|i| i.previous_output),
+						promoted_tx.output.iter().map(|o| o.script_pubkey.as_script()),
+					)
 				})
+				.map(|(inputs, outputs)| FundingInfo::Contribution { inputs, outputs })
 				.collect::<Vec<_>>()
 		};
 
@@ -11469,12 +12270,6 @@ where
 
 		let announcement_sigs =
 			self.get_announcement_sigs(node_signer, chain_hash, user_config, block_height, logger);
-
-		if let Some(quiescent_action) = self.quiescent_action.as_ref() {
-			if matches!(quiescent_action, QuiescentAction::Splice(_)) {
-				self.context.channel_state.set_awaiting_quiescence();
-			}
-		}
 
 		Some(SpliceFundingPromotion {
 			funding_txo,
@@ -11522,7 +12317,9 @@ where
 				let mut confirmed_funding_index = None;
 				let mut funding_already_confirmed = false;
 
-				for (index, funding) in pending_splice.negotiated_candidates.iter_mut().enumerate() {
+				let candidates =
+					pending_splice.negotiated_candidates.iter_mut().map(|candidate| &mut candidate.funding);
+				for (index, funding) in candidates.enumerate() {
 					if self.context.check_for_funding_tx_confirmed(
 						funding, block_hash, height, index_in_block, &mut confirmed_tx, logger,
 					)? {
@@ -11682,7 +12479,8 @@ where
 		if let Some(pending_splice) = &mut self.pending_splice {
 			let mut confirmed_funding_index = None;
 
-			for (index, funding) in pending_splice.negotiated_candidates.iter().enumerate() {
+			let candidates = pending_splice.negotiated_candidates.iter().map(|candidate| &candidate.funding);
+			for (index, funding) in candidates.enumerate() {
 				if funding.funding_tx_confirmation_height != 0 {
 					if confirmed_funding_index.is_some() {
 						let err_reason = "splice tx of another pending funding already confirmed";
@@ -11694,7 +12492,8 @@ where
 			}
 
 			if let Some(confirmed_funding_index) = confirmed_funding_index {
-				let funding = &mut pending_splice.negotiated_candidates[confirmed_funding_index];
+				let funding =
+					&mut pending_splice.negotiated_candidates[confirmed_funding_index].funding;
 
 				// Check if the splice funding transaction was unconfirmed
 				if funding.get_funding_tx_confirmations(height) == 0 {
@@ -11750,7 +12549,7 @@ where
 
 	pub fn get_relevant_txids(&self) -> impl Iterator<Item = (Txid, u32, Option<BlockHash>)> + '_ {
 		core::iter::once(&self.funding)
-			.chain(self.pending_funding().iter())
+			.chain(self.pending_funding())
 			.map(|funding| {
 				(
 					funding.get_funding_txid(),
@@ -11889,35 +12688,30 @@ where
 			},
 			Ok(v) => v
 		};
-		match &self.context.holder_signer {
-			ChannelSignerType::Ecdsa(ecdsa) => {
-				let our_bitcoin_sig = match ecdsa.sign_channel_announcement_with_funding_key(
-					&self.funding.channel_transaction_parameters, &announcement, &self.context.secp_ctx,
-				) {
-					Err(_) => {
-						log_error!(logger, "Signer rejected channel_announcement signing. Channel will not be announced!");
-						return None;
-					},
-					Ok(v) => v
-				};
-				let short_channel_id = match self.funding.get_short_channel_id() {
-					Some(scid) => scid,
-					None => return None,
-				};
-
-				self.context.announcement_sigs_state = AnnouncementSigsState::MessageSent;
-
-				Some(msgs::AnnouncementSignatures {
-					channel_id: self.context.channel_id(),
-					short_channel_id,
-					node_signature: our_node_sig,
-					bitcoin_signature: our_bitcoin_sig,
-				})
+		let our_bitcoin_sig = match self.context.holder_signer.sign_channel_announcement_with_funding_key(
+			&self.funding.channel_transaction_parameters,
+			&announcement,
+			&self.context.secp_ctx,
+		) {
+			Err(_) => {
+				log_error!(logger, "Signer rejected channel_announcement signing. Channel will not be announced!");
+				return None;
 			},
-			// TODO (taproot|arik)
-			#[cfg(taproot)]
-			_ => todo!()
-		}
+			Ok(v) => v
+		};
+		let short_channel_id = match self.funding.get_short_channel_id() {
+			Some(scid) => scid,
+			None => return None,
+		};
+
+		self.context.announcement_sigs_state = AnnouncementSigsState::MessageSent;
+
+		Some(msgs::AnnouncementSignatures {
+			channel_id: self.context.channel_id(),
+			short_channel_id,
+			node_signature: our_node_sig,
+			bitcoin_signature: our_bitcoin_sig,
+		})
 	}
 
 	/// Signs the given channel announcement, returning a ChannelError::Ignore if no keys are
@@ -11933,24 +12727,20 @@ where
 
 			let our_node_sig = node_signer.sign_gossip_message(msgs::UnsignedGossipMessage::ChannelAnnouncement(&announcement))
 				.map_err(|_| ChannelError::Ignore("Failed to generate node signature for channel_announcement".to_owned()))?;
-			match &self.context.holder_signer {
-				ChannelSignerType::Ecdsa(ecdsa) => {
-					let our_bitcoin_sig = ecdsa.sign_channel_announcement_with_funding_key(
-						&self.funding.channel_transaction_parameters, &announcement, &self.context.secp_ctx,
-					)
-						.map_err(|_| ChannelError::Ignore("Signer rejected channel_announcement".to_owned()))?;
-					Ok(msgs::ChannelAnnouncement {
-						node_signature_1: if were_node_one { our_node_sig } else { their_node_sig },
-						node_signature_2: if were_node_one { their_node_sig } else { our_node_sig },
-						bitcoin_signature_1: if were_node_one { our_bitcoin_sig } else { their_bitcoin_sig },
-						bitcoin_signature_2: if were_node_one { their_bitcoin_sig } else { our_bitcoin_sig },
-						contents: announcement,
-					})
-				},
-				// TODO (taproot|arik)
-				#[cfg(taproot)]
-				_ => todo!()
-			}
+			let our_bitcoin_sig = self.context.holder_signer
+				.sign_channel_announcement_with_funding_key(
+					&self.funding.channel_transaction_parameters,
+					&announcement,
+					&self.context.secp_ctx,
+				)
+				.map_err(|_| ChannelError::Ignore("Signer rejected channel_announcement".to_owned()))?;
+			Ok(msgs::ChannelAnnouncement {
+				node_signature_1: if were_node_one { our_node_sig } else { their_node_sig },
+				node_signature_2: if were_node_one { their_node_sig } else { our_node_sig },
+				bitcoin_signature_1: if were_node_one { our_bitcoin_sig } else { their_bitcoin_sig },
+				bitcoin_signature_2: if were_node_one { their_bitcoin_sig } else { our_bitcoin_sig },
+				contents: announcement,
+			})
 		} else {
 			Err(ChannelError::Ignore("Attempted to sign channel announcement before we'd received announcement_signatures".to_string()))
 		}
@@ -11964,6 +12754,17 @@ where
 		&mut self, node_signer: &NS, chain_hash: ChainHash, best_block_height: u32,
 		msg: &msgs::AnnouncementSignatures, user_config: &UserConfig
 	) -> Result<msgs::ChannelAnnouncement, ChannelError> {
+		// Ignore sigs signed over a `short_channel_id` other than our current one (e.g. stale
+		// pre-splice sigs arriving after our side has promoted). Verifying them against the
+		// current `UnsignedChannelAnnouncement` would always fail the hash check, but per BOLT #7
+		// that's not a protocol violation warranting a force-close.
+		if Some(msg.short_channel_id) != self.funding.get_short_channel_id() {
+			return Err(ChannelError::Ignore(format!(
+				"Ignoring announcement_signatures for short_channel_id {} which does not match our current short_channel_id {:?}",
+				msg.short_channel_id, self.funding.get_short_channel_id(),
+			)));
+		}
+
 		let announcement = self.get_channel_announcement(node_signer, chain_hash, user_config)?;
 
 		let msghash = hash_to_message!(&Sha256d::hash(&announcement.encode()[..])[..]);
@@ -12088,6 +12889,9 @@ where
 			log_info!(logger, "Sending a data_loss_protect with no previous remote per_commitment_secret for channel {}", &self.context.channel_id());
 			[0;32]
 		};
+		let my_current_funding_locked = self.maybe_get_my_current_funding_locked();
+		self.context.funding_locked_txid_sent_in_reestablish =
+			my_current_funding_locked.as_ref().map(|funding_locked| funding_locked.txid);
 		msgs::ChannelReestablish {
 			channel_id: self.context.channel_id(),
 			// The protocol has two different commitment number concepts - the "commitment
@@ -12111,19 +12915,12 @@ where
 			your_last_per_commitment_secret: remote_last_secret,
 			my_current_per_commitment_point: dummy_pubkey,
 			next_funding: self.maybe_get_next_funding(),
-			my_current_funding_locked: self.maybe_get_my_current_funding_locked(),
+			my_current_funding_locked,
 		}
 	}
 
-	/// Initiate splicing.
-	/// - `our_funding_inputs`: the inputs we contribute to the new funding transaction.
-	///   Includes the witness weight for this input (e.g. P2WPKH_WITNESS_WEIGHT=109 for typical P2WPKH inputs).
-	/// - `change_script`: an option change output script. If `None` and needed, one will be
-	///   generated by `SignerProvider::get_destination_script`.
-	pub fn splice_channel<L: Logger>(
-		&mut self, contribution: SpliceContribution, funding_feerate_per_kw: u32, locktime: u32,
-		logger: &L,
-	) -> Result<Option<msgs::Stfu>, APIError> {
+	/// Builds a [`FundingTemplate`] for splicing or RBF, if the channel state allows it.
+	pub fn splice_channel(&self) -> Result<FundingTemplate, APIError> {
 		if self.holder_commitment_point.current_point().is_none() {
 			return Err(APIError::APIMisuseError {
 				err: format!(
@@ -12133,15 +12930,27 @@ where
 			});
 		}
 
-		// Check if a splice has been initiated already.
-		// Note: only a single outstanding splice is supported (per spec)
-		if self.pending_splice.is_some() || self.quiescent_action.is_some() {
+		if self.quiescent_action.is_some() {
 			return Err(APIError::APIMisuseError {
 				err: format!(
-					"Channel {} cannot be spliced, as it has already a splice pending",
+					"Channel {} cannot be spliced as one is waiting to be negotiated",
 					self.context.channel_id(),
 				),
 			});
+		}
+
+		if let Some(pending_splice) = &self.pending_splice {
+			if let Some(funding_negotiation) = &pending_splice.funding_negotiation {
+				debug_assert!(self.context.channel_state.is_quiescent());
+				if funding_negotiation.is_initiator() {
+					return Err(APIError::APIMisuseError {
+						err: format!(
+							"Channel {} cannot be spliced as one is currently being negotiated",
+							self.context.channel_id(),
+						),
+					});
+				}
+			}
 		}
 
 		if !self.context.is_usable() {
@@ -12153,128 +12962,380 @@ where
 			});
 		}
 
-		let our_funding_contribution = contribution.net_value();
-		if our_funding_contribution == SignedAmount::ZERO {
-			return Err(APIError::APIMisuseError {
+		let spliceable_balance = self.get_next_splice_out_maximum(&self.funding).map_err(|e| {
+			APIError::ChannelUnavailable {
 				err: format!(
-					"Channel {} cannot be spliced; contribution cannot be zero",
+					"Channel {} cannot be spliced at this time: {}",
 					self.context.channel_id(),
+					e
 				),
-			});
-		}
-
-		// Fees for splice-out are paid from the channel balance whereas fees for splice-in
-		// are paid by the funding inputs. Therefore, in the case of splice-out, we add the
-		// fees on top of the user-specified contribution. We leave the user-specified
-		// contribution as-is for splice-ins.
-		let adjusted_funding_contribution = check_splice_contribution_sufficient(
-			&contribution,
-			true,
-			FeeRate::from_sat_per_kwu(u64::from(funding_feerate_per_kw)),
-		)
-		.map_err(|e| APIError::APIMisuseError {
-			err: format!(
-				"Channel {} cannot be {}; {}",
-				self.context.channel_id(),
-				if our_funding_contribution.is_positive() { "spliced in" } else { "spliced out" },
-				e
-			),
+			}
 		})?;
 
-		// Note: post-splice channel value is not yet known at this point, counterparty contribution is not known
-		// (Cannot test for miminum required post-splice channel value)
-		let their_funding_contribution = SignedAmount::ZERO;
-		self.validate_splice_contributions(
-			adjusted_funding_contribution,
-			their_funding_contribution,
-		)
-		.map_err(|err| APIError::APIMisuseError { err })?;
-
-		for FundingTxInput { utxo, prevtx, .. } in contribution.inputs().iter() {
-			const MESSAGE_TEMPLATE: msgs::TxAddInput = msgs::TxAddInput {
-				channel_id: ChannelId([0; 32]),
-				serial_id: 0,
-				prevtx: None,
-				prevtx_out: 0,
-				sequence: 0,
-				// Mutually exclusive with prevtx, which is accounted for below.
-				shared_input_txid: None,
+		let (min_rbf_feerate, prior_contribution) = if self.is_rbf_compatible().is_err() {
+			// Channel can never RBF (e.g., zero-conf).
+			(None, None)
+		} else if let Some(pending_splice) = self.pending_splice.as_ref() {
+			// A splice is pending — either a completed negotiation that hasn't locked yet
+			// or an in-progress negotiation. In either case, the user's splice will need
+			// to satisfy the minimum RBF feerate. When that feerate is unknown (the splice
+			// was last written by an LDK version prior to 0.3, which persisted neither it nor
+			// our contribution), the minimum RBF feerate is left unset so the new splice is
+			// queued and begins as a fresh splice once the pending candidate locks, rather than
+			// attempting to replace it.
+			//
+			// If an in-progress negotiation later fails (e.g., tx_abort), the derived
+			// min_rbf_feerate becomes stale, causing a slightly higher feerate than
+			// necessary. Call splice_channel again after receiving SpliceNegotiationFailed to get a
+			// fresh template without the stale RBF constraint.
+			let min_rbf_feerate = pending_splice.min_rbf_feerate();
+			let prior = if pending_splice.last_funding_feerate_sat_per_1000_weight.is_some() {
+				pending_splice.latest_contribution().cloned()
+			} else {
+				None
 			};
-			let message_len = MESSAGE_TEMPLATE.serialized_length() + prevtx.serialized_length();
-			if message_len > LN_MAX_MSG_LEN {
-				return Err(APIError::APIMisuseError {
-					err: format!(
-						"Funding input references a prevtx that is too large for tx_add_input: {}",
-						utxo.outpoint,
+			(min_rbf_feerate, prior)
+		} else {
+			// No pending splice — fresh splice with no RBF constraint.
+			(None, None)
+		};
+
+		let funding_txo = self.funding.get_funding_txo().expect("funding_txo should be set");
+		let previous_utxo =
+			self.funding.get_funding_output().expect("funding_output should be set");
+		let shared_input = Input {
+			outpoint: funding_txo.into_bitcoin_outpoint(),
+			previous_utxo,
+			satisfaction_weight: EMPTY_SCRIPT_SIG_WEIGHT + FUNDING_TRANSACTION_WITNESS_WEIGHT,
+		};
+
+		Ok(FundingTemplate::new(
+			Some(shared_input),
+			min_rbf_feerate,
+			prior_contribution,
+			spliceable_balance,
+		))
+	}
+
+	/// Returns whether this channel can ever RBF, independent of splice state.
+	fn is_rbf_compatible(&self) -> Result<(), String> {
+		if self.context.minimum_depth(&self.funding) == Some(0) {
+			return Err(format!(
+				"Channel {} has option_zeroconf, cannot RBF",
+				self.context.channel_id(),
+			));
+		}
+		Ok(())
+	}
+
+	/// Whether a committed-but-not-yet-negotiating contribution can replace the pending candidate
+	/// via RBF, rather than having to wait for that candidate to lock. Used to classify a queued
+	/// contribution's status while it awaits quiescence.
+	fn queued_contribution_can_rbf(&self, contribution: &FundingContribution) -> bool {
+		let pending_splice = match &self.pending_splice {
+			Some(pending_splice) => pending_splice,
+			None => return false,
+		};
+		// A zero-conf channel can never RBF, and a candidate that is already locking can no longer
+		// be replaced.
+		if self.is_rbf_compatible().is_err() {
+			return false;
+		}
+		if pending_splice.sent_funding_txid.is_some()
+			|| pending_splice.received_funding_txid.is_some()
+		{
+			return false;
+		}
+		// The replacement must pay a higher feerate than the most recent round: the one currently
+		// under negotiation if any (which is the candidate we would replace once it signs),
+		// otherwise the most recently negotiated candidate. The in-flight feerate is fixed when the
+		// round starts, so affordability is determinable even before it signs.
+		let prev_feerate = match pending_splice.funding_negotiation.as_ref() {
+			Some(funding_negotiation) => funding_negotiation.funding_feerate_sat_per_1000_weight(),
+			None => match pending_splice.last_funding_feerate_sat_per_1000_weight {
+				Some(prev_feerate) => prev_feerate,
+				None => return false,
+			},
+		};
+		contribution.feerate() >= PendingFunding::min_rbf_feerate_above(prev_feerate)
+	}
+
+	fn can_initiate_rbf(&self) -> Result<FeeRate, String> {
+		self.is_rbf_compatible()?;
+
+		let pending_splice = match &self.pending_splice {
+			Some(pending_splice) => pending_splice,
+			None => {
+				return Err(format!(
+					"Channel {} has no pending splice to RBF",
+					self.context.channel_id(),
+				));
+			},
+		};
+
+		if pending_splice.funding_negotiation.is_some() {
+			return Err(format!(
+				"Channel {} cannot RBF as a funding negotiation is already in progress",
+				self.context.channel_id(),
+			));
+		}
+
+		if pending_splice.sent_funding_txid.is_some() {
+			return Err(format!(
+				"Channel {} already sent splice_locked, cannot RBF",
+				self.context.channel_id(),
+			));
+		}
+
+		if pending_splice.received_funding_txid.is_some() {
+			return Err(format!(
+				"Channel {} counterparty already sent splice_locked, cannot RBF",
+				self.context.channel_id(),
+			));
+		}
+
+		if pending_splice.negotiated_candidates.is_empty() {
+			return Err(format!(
+				"Channel {} has no negotiated splice candidates to RBF",
+				self.context.channel_id(),
+			));
+		}
+
+		match pending_splice.last_funding_feerate_sat_per_1000_weight {
+			Some(prev_feerate) => Ok(PendingFunding::min_rbf_feerate_above(prev_feerate)),
+			None => Err(format!(
+				"Channel {} has no prior feerate to compute RBF minimum",
+				self.context.channel_id(),
+			)),
+		}
+	}
+
+	/// Attempts to adjust the contribution's feerate to the minimum RBF feerate so the splice can
+	/// proceed as an RBF immediately rather than waiting for the pending splice to lock.
+	/// Returns the adjusted contribution on success, or the original on failure.
+	fn maybe_adjust_for_rbf<L: Logger>(
+		&self, contribution: FundingContribution, min_rbf_feerate: FeeRate, logger: &L,
+	) -> FundingContribution {
+		if contribution.feerate() >= min_rbf_feerate {
+			return contribution;
+		}
+
+		let spliceable_balance = match self.get_next_splice_out_maximum(&self.funding) {
+			Ok(balance) => balance,
+			Err(_) => return contribution,
+		};
+
+		if let Err(e) =
+			contribution.net_value_for_initiator_at_feerate(min_rbf_feerate, spliceable_balance)
+		{
+			log_info!(
+				logger,
+				"Cannot adjust to minimum RBF feerate {}: {}; will proceed as fresh splice after lock",
+				min_rbf_feerate,
+				e,
+			);
+			// Note: try_send_stfu prevents sending stfu until the contribution's
+			// feerate meets the minimum RBF feerate, effectively waiting for the
+			// prior splice to lock before proceeding.
+			return contribution;
+		}
+
+		log_info!(
+			logger,
+			"Adjusting contribution feerate from {} to minimum RBF feerate {}",
+			contribution.feerate(),
+			min_rbf_feerate,
+		);
+		contribution
+			.for_initiator_at_feerate(min_rbf_feerate, spliceable_balance)
+			.expect("feerate compatibility already checked")
+	}
+
+	pub fn funding_contributed<F: FeeEstimator, L: Logger>(
+		&mut self, contribution: FundingContribution, locktime: LockTime,
+		fee_estimator: &LowerBoundedFeeEstimator<F>, logger: &L,
+	) -> Result<Option<msgs::Stfu>, QuiescentError> {
+		debug_assert!(contribution.is_splice());
+
+		match self.quiescent_action.as_ref() {
+			Some(QuiescentAction::Splice { contribution: existing, .. }) => {
+				let pending_splice = self.pending_splice.as_ref();
+				let prior_inputs = pending_splice
+					.into_iter()
+					.flat_map(|pending_splice| pending_splice.contributed_inputs());
+				let prior_outputs = pending_splice
+					.into_iter()
+					.flat_map(|pending_splice| pending_splice.contributed_outputs());
+				return match contribution.into_unique_contributions(
+					existing.contributed_inputs().chain(prior_inputs),
+					existing.contributed_outputs().chain(prior_outputs),
+				) {
+					None => Err(QuiescentError::DoNothing),
+					Some((inputs, outputs)) => {
+						Err(QuiescentError::DiscardFunding { inputs, outputs })
+					},
+				};
+			},
+			#[cfg(any(test, fuzzing, feature = "_test_utils"))]
+			Some(QuiescentAction::DoNothing) => unreachable!(),
+			None => {},
+		}
+
+		let initiated_funding_negotiation = self
+			.pending_splice
+			.as_ref()
+			.and_then(|pending_splice| pending_splice.funding_negotiation.as_ref())
+			.filter(|funding_negotiation| funding_negotiation.is_initiator());
+
+		if let Some(funding_negotiation) = initiated_funding_negotiation {
+			let pending_splice =
+				self.pending_splice.as_ref().expect("funding negotiation implies pending splice");
+			let prior_inputs = pending_splice.contributed_inputs();
+			let prior_outputs = pending_splice.contributed_outputs();
+			let unique_contributions = match funding_negotiation {
+				FundingNegotiation::AwaitingAck { context, .. } => contribution
+					.into_unique_contributions(
+						context.contributed_inputs().chain(prior_inputs),
+						context.contributed_outputs().chain(prior_outputs),
 					),
-				});
+				FundingNegotiation::ConstructingTransaction {
+					interactive_tx_constructor, ..
+				} => contribution.into_unique_contributions(
+					interactive_tx_constructor.contributed_inputs().chain(prior_inputs),
+					interactive_tx_constructor.contributed_outputs().chain(prior_outputs),
+				),
+				FundingNegotiation::AwaitingSignatures { .. } => {
+					let session = self
+						.context
+						.interactive_tx_signing_session
+						.as_ref()
+						.expect("pending splice awaiting signatures");
+					contribution.into_unique_contributions(
+						session.contributed_inputs().chain(prior_inputs),
+						session.contributed_outputs().chain(prior_outputs),
+					)
+				},
+			};
+
+			return match unique_contributions {
+				None => Err(QuiescentError::DoNothing),
+				Some((inputs, outputs)) => Err(QuiescentError::DiscardFunding { inputs, outputs }),
+			};
+		}
+
+		let our_funding_contribution = contribution.net_value();
+		let unsigned_contribution = our_funding_contribution.unsigned_abs();
+		if let Err(e) = self.get_next_splice_out_maximum(&self.funding)
+			.and_then(|splice_max| splice_max
+				.to_sat()
+				.checked_add_signed(our_funding_contribution.to_sat())
+				.ok_or(format!("Our splice-out value of {unsigned_contribution} is greater than the maximum {splice_max}"))
+			)
+		{
+			log_error!(logger, "Channel {} cannot be funded: {}", self.context.channel_id(), e);
+			return Err(QuiescentError::FailSplice(
+				self.splice_funding_failed_for(contribution),
+				NegotiationFailureReason::ContributionInvalid,
+			));
+		}
+
+		if let Some(pending_splice) = self.pending_splice.as_ref() {
+			if !pending_splice.is_rbf_feerate_sufficient(
+				contribution.feerate().to_sat_per_kwu() as u32,
+				fee_estimator,
+			) {
+				log_error!(
+					logger,
+					"Channel {} RBF feerate {} below fee estimator minimum",
+					self.context.channel_id(),
+					contribution.feerate(),
+				);
+				return Err(QuiescentError::FailSplice(
+					self.splice_funding_failed_for(contribution),
+					NegotiationFailureReason::FeeRateTooLow,
+				));
 			}
 		}
 
-		let (our_funding_inputs, our_funding_outputs, change_script) = contribution.into_tx_parts();
-
-		let action = QuiescentAction::Splice(SpliceInstructions {
-			adjusted_funding_contribution,
-			our_funding_inputs,
-			our_funding_outputs,
-			change_script,
-			funding_feerate_per_kw,
-			locktime,
-		});
-		self.propose_quiescence(logger, action)
-			.map_err(|e| APIError::APIMisuseError { err: e.to_owned() })
-	}
-
-	fn send_splice_init(&mut self, instructions: SpliceInstructions) -> msgs::SpliceInit {
-		debug_assert!(self.pending_splice.is_none());
-
-		let SpliceInstructions {
-			adjusted_funding_contribution,
-			our_funding_inputs,
-			our_funding_outputs,
-			change_script,
-			funding_feerate_per_kw,
-			locktime,
-		} = instructions;
-
-		let prev_funding_input = self.funding.to_splice_funding_input();
-		let context = FundingNegotiationContext {
-			is_initiator: true,
-			our_funding_contribution: adjusted_funding_contribution,
-			funding_tx_locktime: LockTime::from_consensus(locktime),
-			funding_feerate_sat_per_1000_weight: funding_feerate_per_kw,
-			shared_funding_input: Some(prev_funding_input),
-			our_funding_inputs,
-			our_funding_outputs,
-			change_script,
+		// If a pending splice exists with negotiated candidates, attempt to adjust the
+		// contribution's feerate to the minimum RBF feerate so it can proceed as an RBF immediately
+		// rather than waiting for the splice to lock.
+		let contribution = if let Ok(min_rbf_feerate) = self.can_initiate_rbf() {
+			self.maybe_adjust_for_rbf(contribution, min_rbf_feerate, logger)
+		} else {
+			contribution
 		};
 
+		// A queued splice never coexists with a negotiation we initiated: we return early above if
+		// one is already in flight, and a queued action is cleared the moment it becomes our
+		// negotiation at quiescence. It may coexist with a counterparty-initiated negotiation (e.g.
+		// queuing our own contribution while accepting their splice), so we only rule out our own.
+		debug_assert!(
+			self.pending_splice
+				.as_ref()
+				.and_then(|pending_splice| pending_splice.funding_negotiation.as_ref())
+				.map_or(true, |funding_negotiation| !funding_negotiation.is_initiator()),
+			"A queued splice must not coexist with a funding negotiation we initiated",
+		);
+
+		self.propose_quiescence(logger, QuiescentAction::Splice { contribution, locktime })
+	}
+
+	/// Returns a reference to the funding contribution queued by a pending [`QuiescentAction`],
+	/// if any.
+	fn queued_funding_contribution(&self) -> Option<&FundingContribution> {
+		match &self.quiescent_action {
+			Some(QuiescentAction::Splice { contribution, .. }) => Some(contribution),
+			_ => None,
+		}
+	}
+
+	/// Consumes and returns the funding contribution from the pending [`QuiescentAction`], if any.
+	fn take_queued_funding_contribution(&mut self) -> Option<FundingContribution> {
+		match &self.quiescent_action {
+			Some(QuiescentAction::Splice { .. }) => match self.quiescent_action.take() {
+				Some(QuiescentAction::Splice { contribution, .. }) => Some(contribution),
+				_ => unreachable!(),
+			},
+			_ => None,
+		}
+	}
+
+	fn send_splice_init(
+		&mut self, context: FundingNegotiationContext, contribution: FundingContribution,
+	) -> msgs::SpliceInit {
+		debug_assert!(self.pending_splice.is_none());
 		// Rotate the funding pubkey using the prev_funding_txid as a tweak
 		let prev_funding_txid = self.funding.get_funding_txid();
-		let funding_pubkey = match (prev_funding_txid, &self.context.holder_signer) {
-			(None, _) => {
+		let funding_pubkey = match prev_funding_txid {
+			None => {
 				debug_assert!(false);
 				self.funding.get_holder_pubkeys().funding_pubkey
 			},
-			(Some(prev_funding_txid), ChannelSignerType::Ecdsa(ecdsa)) => {
-				ecdsa.new_funding_pubkey(prev_funding_txid, &self.context.secp_ctx)
-			},
-			#[cfg(taproot)]
-			_ => todo!(),
+			Some(prev_funding_txid) => self
+				.context
+				.holder_signer
+				.new_funding_pubkey(prev_funding_txid, &self.context.secp_ctx),
 		};
+
+		let funding_feerate_per_kw = context.funding_feerate_sat_per_1000_weight;
+		let funding_contribution_satoshis = context.our_funding_contribution.to_sat();
+		let locktime = context.funding_tx_locktime.to_consensus_u32();
 
 		let funding_negotiation =
 			FundingNegotiation::AwaitingAck { context, new_holder_funding_key: funding_pubkey };
 		self.pending_splice = Some(PendingFunding {
 			funding_negotiation: Some(funding_negotiation),
+			negotiation_contribution: Some(contribution),
 			negotiated_candidates: vec![],
 			sent_funding_txid: None,
 			received_funding_txid: None,
+			last_funding_feerate_sat_per_1000_weight: None,
 		});
 
 		msgs::SpliceInit {
 			channel_id: self.context.channel_id,
-			funding_contribution_satoshis: adjusted_funding_contribution.to_sat(),
+			funding_contribution_satoshis,
 			funding_feerate_per_kw,
 			locktime,
 			funding_pubkey,
@@ -12282,41 +13343,137 @@ where
 		}
 	}
 
-	#[cfg(test)]
-	pub fn abandon_splice(
-		&mut self,
-	) -> Result<(msgs::TxAbort, Option<SpliceFundingFailed>), APIError> {
-		if self.should_reset_pending_splice_state(false) {
-			let tx_abort =
-				msgs::TxAbort { channel_id: self.context.channel_id(), data: Vec::new() };
-			let splice_funding_failed = self.reset_pending_splice_state();
-			Ok((tx_abort, splice_funding_failed))
-		} else if self.has_pending_splice_awaiting_signatures() {
-			Err(APIError::APIMisuseError {
-				err: format!(
-					"Channel {} splice cannot be abandoned; already awaiting signatures",
-					self.context.channel_id(),
-				),
-			})
-		} else {
-			Err(APIError::APIMisuseError {
-				err: format!(
-					"Channel {} splice cannot be abandoned; no pending splice",
-					self.context.channel_id(),
-				),
-			})
+	fn send_tx_init_rbf(
+		&mut self, context: FundingNegotiationContext, contribution: FundingContribution,
+	) -> msgs::TxInitRbf {
+		let pending_splice =
+			self.pending_splice.as_mut().expect("pending_splice should exist for RBF");
+		debug_assert!(!pending_splice.negotiated_candidates.is_empty());
+
+		let new_holder_funding_key = pending_splice
+			.negotiated_candidates
+			.first()
+			.unwrap()
+			.funding
+			.get_holder_pubkeys()
+			.funding_pubkey;
+
+		let funding_feerate_per_kw = context.funding_feerate_sat_per_1000_weight;
+		let funding_contribution_satoshis = context.our_funding_contribution.to_sat();
+		let locktime = context.funding_tx_locktime.to_consensus_u32();
+
+		pending_splice.funding_negotiation =
+			Some(FundingNegotiation::AwaitingAck { context, new_holder_funding_key });
+		pending_splice.negotiation_contribution = Some(contribution);
+
+		msgs::TxInitRbf {
+			channel_id: self.context.channel_id,
+			locktime,
+			feerate_sat_per_1000_weight: funding_feerate_per_kw,
+			funding_output_contribution: Some(funding_contribution_satoshis),
 		}
 	}
 
+	pub fn cancel_funding_contributed(&mut self) -> Result<InteractiveTxMsgError, APIError> {
+		if matches!(self.quiescent_action, Some(QuiescentAction::Splice { .. })) {
+			let splice_funding_failed = self.abandon_quiescent_action();
+			debug_assert!(splice_funding_failed.is_some());
+			let str = "Manually canceled funding contribution";
+			let err = if self.context.channel_state.is_local_stfu_sent()
+				&& !self.context.channel_state.is_remote_stfu_sent()
+			{
+				// If we've already sent `stfu` and haven't received the counterparty's yet, we know
+				// it corresponds to our action.
+				ChannelError::WarnAndDisconnect(str.into())
+			} else {
+				// We don't need to send `tx_abort` because our action still pending means we're not
+				// quiescent for it.
+				ChannelError::Ignore(str.into())
+			};
+			return Ok(InteractiveTxMsgError::new(err, splice_funding_failed)
+				.with_negotiation_failure_reason(NegotiationFailureReason::LocallyCanceled));
+		}
+
+		let funding_negotiation = self
+			.pending_splice
+			.as_ref()
+			.and_then(|pending_splice| pending_splice.funding_negotiation.as_ref());
+		let Some(funding_negotiation) = funding_negotiation else {
+			return Err(APIError::APIMisuseError {
+				err: format!(
+					"Channel {} does not have a pending splice negotiation",
+					self.context.channel_id()
+				),
+			});
+		};
+
+		let made_contribution = match funding_negotiation {
+			FundingNegotiation::AwaitingAck { context, .. } => {
+				context.contributed_inputs().next().is_some()
+					|| context.contributed_outputs().next().is_some()
+			},
+			FundingNegotiation::ConstructingTransaction { interactive_tx_constructor, .. } => {
+				interactive_tx_constructor.contributed_inputs().next().is_some()
+					|| interactive_tx_constructor.contributed_outputs().next().is_some()
+			},
+			FundingNegotiation::AwaitingSignatures { .. } => self
+				.context
+				.interactive_tx_signing_session
+				.as_ref()
+				.expect("We have a pending splice awaiting signatures")
+				.has_local_contribution(),
+		};
+		if !made_contribution {
+			return Err(APIError::APIMisuseError {
+				err: format!(
+					"Channel {} has a pending splice negotiation with no contribution made",
+					self.context.channel_id()
+				),
+			});
+		}
+
+		// We typically don't reset the pending funding negotiation when we're in
+		// [`FundingNegotiation::AwaitingSignatures`] since we're able to resume it on
+		// re-establishment, so we still need to handle this case separately if the user wishes to
+		// cancel. If they've yet to call [`Channel::funding_transaction_signed`], then we can
+		// guarantee to never have sent any signatures to the counterparty, or have processed any
+		// signatures from them.
+		if matches!(funding_negotiation, FundingNegotiation::AwaitingSignatures { .. }) {
+			let already_signed = self
+				.context
+				.interactive_tx_signing_session
+				.as_ref()
+				.expect("We have a pending splice awaiting signatures")
+				.has_holder_witnesses();
+			if already_signed {
+				return Err(APIError::APIMisuseError {
+					err: format!(
+						"Channel {} has pending splice negotiation that was already signed",
+						self.context.channel_id(),
+					),
+				});
+			}
+		}
+
+		debug_assert!(self.context.channel_state.is_quiescent());
+		let splice_funding_failed = self.reset_pending_splice_state();
+		debug_assert!(splice_funding_failed.is_some());
+		Ok(InteractiveTxMsgError::new(
+			ChannelError::Abort(AbortReason::ManualIntervention),
+			splice_funding_failed,
+		)
+		.with_negotiation_failure_reason(NegotiationFailureReason::LocallyCanceled))
+	}
+
 	/// Checks during handling splice_init
-	pub fn validate_splice_init(
-		&self, msg: &msgs::SpliceInit, our_funding_contribution: SignedAmount,
-	) -> Result<FundingScope, ChannelError> {
-		if self.holder_commitment_point.current_point().is_none() {
-			return Err(ChannelError::WarnAndDisconnect(format!(
-				"Channel {} commitment point needs to be advanced once before spliced",
-				self.context.channel_id(),
-			)));
+	pub fn validate_splice_init(&self, msg: &msgs::SpliceInit) -> Result<(), ChannelError> {
+		// - If it has received shutdown:
+		//   MUST send a warning and close the connection or send an error
+		//   and fail the channel.
+		if !self.context.is_live() {
+			return Err(ChannelError::WarnAndDisconnect(
+				"Splicing requested on a channel that is not live".to_owned(),
+			));
 		}
 
 		if !self.context.channel_state.is_quiescent() {
@@ -12331,19 +13488,6 @@ where
 			)));
 		}
 
-		// - If it has received shutdown:
-		//   MUST send a warning and close the connection or send an error
-		//   and fail the channel.
-		if !self.context.is_live() {
-			return Err(ChannelError::WarnAndDisconnect(
-				"Splicing requested on a channel that is not live".to_owned(),
-			));
-		}
-
-		// TODO(splicing): Once splice acceptor can contribute, check that inputs are sufficient,
-		// similarly to the check in `splice_channel`.
-		debug_assert_eq!(our_funding_contribution, SignedAmount::ZERO);
-
 		let their_funding_contribution = SignedAmount::from_sat(msg.funding_contribution_satoshis);
 		if their_funding_contribution == SignedAmount::ZERO {
 			return Err(ChannelError::WarnAndDisconnect(format!(
@@ -12352,126 +13496,187 @@ where
 			)));
 		}
 
-		self.validate_splice_contributions(our_funding_contribution, their_funding_contribution)
-			.map_err(|e| ChannelError::WarnAndDisconnect(e))?;
-
-		// Rotate the pubkeys using the prev_funding_txid as a tweak
-		let prev_funding_txid = self.funding.get_funding_txid();
-		let funding_pubkey = match (prev_funding_txid, &self.context.holder_signer) {
-			(None, _) => {
-				debug_assert!(false);
-				self.funding.get_holder_pubkeys().funding_pubkey
-			},
-			(Some(prev_funding_txid), ChannelSignerType::Ecdsa(ecdsa)) => {
-				ecdsa.new_funding_pubkey(prev_funding_txid, &self.context.secp_ctx)
-			},
-			#[cfg(taproot)]
-			_ => todo!(),
-		};
-		let mut new_keys = self.funding.get_holder_pubkeys().clone();
-		new_keys.funding_pubkey = funding_pubkey;
-
-		Ok(FundingScope::for_splice(
-			&self.funding,
-			&self.context,
-			our_funding_contribution,
-			their_funding_contribution,
-			msg.funding_pubkey,
-			new_keys,
-		))
-	}
-
-	fn validate_splice_contributions(
-		&self, our_funding_contribution: SignedAmount, their_funding_contribution: SignedAmount,
-	) -> Result<(), String> {
-		if our_funding_contribution.unsigned_abs() > Amount::MAX_MONEY {
-			return Err(format!(
-				"Channel {} cannot be spliced; our {} contribution exceeds the total bitcoin supply",
-				self.context.channel_id(),
-				our_funding_contribution,
-			));
-		}
-
-		if their_funding_contribution.unsigned_abs() > Amount::MAX_MONEY {
-			return Err(format!(
-				"Channel {} cannot be spliced; their {} contribution exceeds the total bitcoin supply",
-				self.context.channel_id(),
-				their_funding_contribution,
-			));
-		}
-
-		let (holder_balance_remaining, counterparty_balance_remaining) =
-			self.get_holder_counterparty_balances_floor_incl_fee(&self.funding).map_err(|e| {
-				format!("Channel {} cannot be spliced; {}", self.context.channel_id(), e)
-			})?;
-
-		let post_channel_value = self.funding.compute_post_splice_value(
-			our_funding_contribution.to_sat(),
-			their_funding_contribution.to_sat(),
-		);
-		let counterparty_selected_channel_reserve = Amount::from_sat(
-			get_v2_channel_reserve_satoshis(post_channel_value, MIN_CHAN_DUST_LIMIT_SATOSHIS),
-		);
-		let holder_selected_channel_reserve = Amount::from_sat(get_v2_channel_reserve_satoshis(
-			post_channel_value,
-			self.context.counterparty_dust_limit_satoshis,
-		));
-
-		// We allow parties to draw from their previous reserve, as long as they satisfy their v2 reserve
-
-		if our_funding_contribution != SignedAmount::ZERO {
-			let post_splice_holder_balance = Amount::from_sat(
-				holder_balance_remaining.to_sat()
-				.checked_add_signed(our_funding_contribution.to_sat())
-				.ok_or(format!(
-					"Channel {} cannot be spliced out; our remaining balance {} does not cover our negative funding contribution {}",
-					self.context.channel_id(),
-					holder_balance_remaining,
-					our_funding_contribution,
-				))?,
-			);
-
-			post_splice_holder_balance.checked_sub(counterparty_selected_channel_reserve)
-				.ok_or(format!(
-						"Channel {} cannot be {}; our post-splice channel balance {} is smaller than their selected v2 reserve {}",
-						self.context.channel_id(),
-						if our_funding_contribution.is_positive() { "spliced in" } else { "spliced out" },
-						post_splice_holder_balance,
-						counterparty_selected_channel_reserve,
-					))?;
-		}
-
-		if their_funding_contribution != SignedAmount::ZERO {
-			let post_splice_counterparty_balance = Amount::from_sat(
-				counterparty_balance_remaining.to_sat()
-				.checked_add_signed(their_funding_contribution.to_sat())
-				.ok_or(format!(
-					"Channel {} cannot be spliced out; their remaining balance {} does not cover their negative funding contribution {}",
-					self.context.channel_id(),
-					counterparty_balance_remaining,
-					their_funding_contribution,
-				))?,
-			);
-
-			post_splice_counterparty_balance.checked_sub(holder_selected_channel_reserve)
-				.ok_or(format!(
-						"Channel {} cannot be {}; their post-splice channel balance {} is smaller than our selected v2 reserve {}",
-						self.context.channel_id(),
-						if their_funding_contribution.is_positive() { "spliced in" } else { "spliced out" },
-						post_splice_counterparty_balance,
-						holder_selected_channel_reserve,
-					))?;
+		if self.holder_commitment_point.current_point().is_none() {
+			return Err(ChannelError::Abort(AbortReason::InternalError(
+				"Commitment point needs to be advanced once before spliced".into(),
+			)));
 		}
 
 		Ok(())
 	}
 
+	fn validate_splice_contributions(
+		&self, our_funding_contribution: SignedAmount, their_funding_contribution: SignedAmount,
+		counterparty_funding_pubkey: PublicKey, our_new_holder_keys: ChannelPublicKeys,
+		min_funding_satoshis: u64,
+	) -> Result<FundingScope, String> {
+		let candidate_scope = FundingScope::for_splice(
+			&self.funding,
+			self.context(),
+			our_funding_contribution,
+			their_funding_contribution,
+			counterparty_funding_pubkey,
+			our_new_holder_keys,
+			min_funding_satoshis,
+		)?;
+
+		let (post_splice_holder_balance, post_splice_counterparty_balance) =
+			self.get_holder_counterparty_balances_floor_incl_fee(&candidate_scope)?;
+
+		let holder_selected_channel_reserve =
+			Amount::from_sat(candidate_scope.holder_selected_channel_reserve_satoshis);
+		let counterparty_selected_channel_reserve = Amount::from_sat(
+			candidate_scope.counterparty_selected_channel_reserve_satoshis.expect("Reserve is set"),
+		);
+
+		// We allow parties to draw from their previous reserve, as long as they satisfy their v2 reserve
+		if our_funding_contribution != SignedAmount::ZERO {
+			post_splice_holder_balance.checked_sub(counterparty_selected_channel_reserve).ok_or(
+				format!(
+					"Our post-splice channel balance {} is smaller than their selected v2 reserve {}",
+					post_splice_holder_balance,
+					counterparty_selected_channel_reserve,
+				),
+			)?;
+		}
+
+		if their_funding_contribution != SignedAmount::ZERO {
+			post_splice_counterparty_balance.checked_sub(holder_selected_channel_reserve).ok_or(
+				format!(
+					"Their post-splice channel balance {} is smaller than our selected v2 reserve {}",
+					post_splice_counterparty_balance,
+					holder_selected_channel_reserve,
+				),
+			)?;
+		}
+
+		#[cfg(debug_assertions)]
+		{
+			let (old_holder_balance_msat, old_counterparty_balance_msat) =
+				*self.funding.holder_prev_commitment_tx_balance.lock().unwrap();
+			let (new_holder_balance_msat, new_counterparty_balance_msat) =
+				*candidate_scope.holder_prev_commitment_tx_balance.lock().unwrap();
+			if new_holder_balance_msat < counterparty_selected_channel_reserve.to_sat() * 1000 {
+				debug_assert_eq!(new_holder_balance_msat, old_holder_balance_msat);
+			}
+			if new_counterparty_balance_msat < holder_selected_channel_reserve.to_sat() * 1000 {
+				debug_assert_eq!(new_counterparty_balance_msat, old_counterparty_balance_msat);
+			}
+		}
+		#[cfg(debug_assertions)]
+		{
+			let (old_holder_balance_msat, old_counterparty_balance_msat) =
+				*self.funding.counterparty_prev_commitment_tx_balance.lock().unwrap();
+			let (new_holder_balance_msat, new_counterparty_balance_msat) =
+				*candidate_scope.counterparty_prev_commitment_tx_balance.lock().unwrap();
+			if new_holder_balance_msat < counterparty_selected_channel_reserve.to_sat() * 1000 {
+				debug_assert_eq!(new_holder_balance_msat, old_holder_balance_msat);
+			}
+			if new_counterparty_balance_msat < holder_selected_channel_reserve.to_sat() * 1000 {
+				debug_assert_eq!(new_counterparty_balance_msat, old_counterparty_balance_msat);
+			}
+		}
+
+		Ok(candidate_scope)
+	}
+
+	fn resolve_queued_contribution<L: Logger>(
+		&self, feerate: FeeRate, logger: &L,
+	) -> Result<(Option<SignedAmount>, Option<Amount>), ChannelError> {
+		let spliceable_balance = self
+			.get_next_splice_out_maximum(&self.funding)
+			.map_err(|e| {
+				log_info!(
+					logger,
+					"Cannot compute holder balance for channel {}: {}; \
+						 proceeding without contribution",
+					self.context.channel_id(),
+					e,
+				);
+			})
+			.ok();
+
+		let net_value = match spliceable_balance.and_then(|_| self.queued_funding_contribution()) {
+			Some(c) => {
+				match c.net_value_for_acceptor_at_feerate(feerate, spliceable_balance.unwrap()) {
+					Ok(net_value) => Some(net_value),
+					Err(FeeRateAdjustmentError::FeeRateTooHigh { .. }) => {
+						return Err(ChannelError::Abort(AbortReason::FeeRateTooHigh));
+					},
+					Err(e) => {
+						log_info!(
+							logger,
+							"Cannot accommodate initiator's feerate ({}) for channel {}: {}",
+							feerate,
+							self.context.channel_id(),
+							e,
+						);
+						None
+					},
+				}
+			},
+			None => None,
+		};
+
+		Ok((net_value, spliceable_balance))
+	}
+
 	pub(crate) fn splice_init<ES: EntropySource, L: Logger>(
-		&mut self, msg: &msgs::SpliceInit, our_funding_contribution_satoshis: i64,
-		signer_provider: &SP, entropy_source: &ES, holder_node_id: &PublicKey, logger: &L,
-	) -> Result<msgs::SpliceAck, ChannelError> {
-		let our_funding_contribution = SignedAmount::from_sat(our_funding_contribution_satoshis);
-		let splice_funding = self.validate_splice_init(msg, our_funding_contribution)?;
+		&mut self, msg: &msgs::SpliceInit, entropy_source: &ES, holder_node_id: &PublicKey,
+		min_funding_satoshis: u64, logger: &L,
+	) -> Result<msgs::SpliceAck, InteractiveTxMsgError> {
+		self.validate_splice_init(msg).map_err(|e| self.quiescent_negotiation_err(e))?;
+
+		let feerate = FeeRate::from_sat_per_kwu(msg.funding_feerate_per_kw as u64);
+		let (queued_net_value, holder_balance) = self
+			.resolve_queued_contribution(feerate, logger)
+			.map_err(|e| self.quiescent_negotiation_err(e))?;
+
+		let our_funding_contribution = queued_net_value.unwrap_or(SignedAmount::ZERO);
+		let their_funding_contribution = SignedAmount::from_sat(msg.funding_contribution_satoshis);
+
+		// Rotate the pubkeys using the prev_funding_txid as a tweak
+		let prev_funding_txid = self.funding.get_funding_txid();
+		let funding_pubkey = match prev_funding_txid {
+			None => {
+				debug_assert!(false);
+				self.funding.get_holder_pubkeys().funding_pubkey
+			},
+			Some(prev_funding_txid) => self
+				.context
+				.holder_signer
+				.new_funding_pubkey(prev_funding_txid, &self.context.secp_ctx),
+		};
+		let mut holder_pubkeys = self.funding.get_holder_pubkeys().clone();
+		holder_pubkeys.funding_pubkey = funding_pubkey;
+
+		let splice_funding = self
+			.validate_splice_contributions(
+				our_funding_contribution,
+				their_funding_contribution,
+				msg.funding_pubkey,
+				holder_pubkeys,
+				min_funding_satoshis,
+			)
+			.map_err(|e| {
+				self.quiescent_negotiation_err(ChannelError::Abort(
+					AbortReason::InvalidContribution(e),
+				))
+			})?;
+
+		// Adjust for the feerate and clone so we can store it for future RBF re-use.
+		let (adjusted_contribution, our_funding_inputs, our_funding_outputs) =
+			if queued_net_value.is_some() {
+				let adjusted_contribution = self
+					.take_queued_funding_contribution()
+					.expect("queued_funding_contribution was Some")
+					.for_acceptor_at_feerate(feerate, holder_balance.unwrap())
+					.expect("feerate compatibility already checked");
+				let (inputs, outputs) = adjusted_contribution.clone().into_tx_parts();
+				(Some(adjusted_contribution), inputs, outputs)
+			} else {
+				(None, Default::default(), Default::default())
+			};
 
 		log_info!(
 			logger,
@@ -12481,48 +13686,27 @@ where
 			self.funding.get_value_satoshis(),
 		);
 
-		let prev_funding_input = self.funding.to_splice_funding_input();
-		let funding_negotiation_context = FundingNegotiationContext {
-			is_initiator: false,
-			our_funding_contribution,
-			funding_tx_locktime: LockTime::from_consensus(msg.locktime),
-			funding_feerate_sat_per_1000_weight: msg.funding_feerate_per_kw,
-			shared_funding_input: Some(prev_funding_input),
-			our_funding_inputs: Vec::new(),
-			our_funding_outputs: Vec::new(),
-			change_script: None,
-		};
-
-		let mut interactive_tx_constructor = funding_negotiation_context
-			.into_interactive_tx_constructor(
-				&self.context,
-				&splice_funding,
-				signer_provider,
-				entropy_source,
-				holder_node_id.clone(),
-			)
-			.map_err(|err| {
-				ChannelError::WarnAndDisconnect(format!(
-					"Failed to start interactive transaction construction, {:?}",
-					err
-				))
-			})?;
-		debug_assert!(interactive_tx_constructor.take_initiator_first_message().is_none());
-
-		// TODO(splicing): if quiescent_action is set, integrate what the user wants to do into the
-		// counterparty-initiated splice. For always-on nodes this probably isn't a useful
-		// optimization, but for often-offline nodes it may be, as we may connect and immediately
-		// go into splicing from both sides.
-
 		let new_funding_pubkey = splice_funding.get_holder_pubkeys().funding_pubkey;
+		let prev_funding_input = self.funding.to_splice_funding_input();
+		let funding_negotiation = FundingNegotiation::for_acceptor(
+			splice_funding,
+			&self.context,
+			entropy_source,
+			holder_node_id,
+			our_funding_contribution,
+			prev_funding_input,
+			msg.locktime,
+			msg.funding_feerate_per_kw,
+			our_funding_inputs,
+			our_funding_outputs,
+		);
 		self.pending_splice = Some(PendingFunding {
-			funding_negotiation: Some(FundingNegotiation::ConstructingTransaction {
-				funding: splice_funding,
-				interactive_tx_constructor,
-			}),
+			funding_negotiation: Some(funding_negotiation),
+			negotiation_contribution: adjusted_contribution,
 			negotiated_candidates: Vec::new(),
 			received_funding_txid: None,
 			sent_funding_txid: None,
+			last_funding_feerate_sat_per_1000_weight: None,
 		});
 
 		Ok(msgs::SpliceAck {
@@ -12533,11 +13717,279 @@ where
 		})
 	}
 
-	pub(crate) fn splice_ack<ES: EntropySource, L: Logger>(
-		&mut self, msg: &msgs::SpliceAck, signer_provider: &SP, entropy_source: &ES,
-		holder_node_id: &PublicKey, logger: &L,
+	/// Checks during handling tx_init_rbf for an existing splice
+	fn validate_tx_init_rbf<F: FeeEstimator>(
+		&self, msg: &msgs::TxInitRbf, fee_estimator: &LowerBoundedFeeEstimator<F>,
+	) -> Result<(ChannelPublicKeys, PublicKey), ChannelError> {
+		if !self.context.is_live() {
+			return Err(ChannelError::WarnAndDisconnect(
+				"RBF requested on a channel that is not live".to_owned(),
+			));
+		}
+		if !self.context.channel_state.is_quiescent() {
+			return Err(ChannelError::WarnAndDisconnect("Quiescence needed for RBF".to_owned()));
+		}
+
+		if self.holder_commitment_point.current_point().is_none() {
+			return Err(ChannelError::Abort(AbortReason::InternalError(
+				"Commitment point needs to be advanced once before RBF".into(),
+			)));
+		}
+
+		self.is_rbf_compatible()
+			.map_err(|msg| ChannelError::Abort(AbortReason::RbfUnavailable(msg)))?;
+
+		let (pending_splice, last_candidate) = self
+			.pending_splice
+			.as_ref()
+			.filter(|pending_splice| !pending_splice.negotiated_candidates.is_empty())
+			.map(|pending_splice| {
+				(
+					pending_splice,
+					pending_splice.negotiated_candidates.last().expect("checked above"),
+				)
+			})
+			.ok_or_else(|| {
+				ChannelError::Abort(AbortReason::RbfUnavailable(
+					"No pending splice available to RBF".into(),
+				))
+			})?;
+
+		if pending_splice.funding_negotiation.is_some() {
+			return Err(ChannelError::Abort(AbortReason::NegotiationInProgress));
+		}
+
+		if pending_splice.received_funding_txid.is_some() {
+			return Err(ChannelError::Abort(AbortReason::RbfUnavailable(
+				"Already received splice_locked".into(),
+			)));
+		}
+
+		if pending_splice.sent_funding_txid.is_some() {
+			return Err(ChannelError::Abort(AbortReason::RbfUnavailable(
+				"Already sent splice_locked".into(),
+			)));
+		}
+
+		let prev_feerate =
+			pending_splice.last_funding_feerate_sat_per_1000_weight.unwrap_or_else(|| {
+				fee_estimator.bounded_sat_per_1000_weight(ConfirmationTarget::UrgentOnChainSweep)
+			});
+		let new_feerate = FeeRate::from_sat_per_kwu(msg.feerate_sat_per_1000_weight as u64);
+		if new_feerate < PendingFunding::min_rbf_feerate_above(prev_feerate) {
+			return Err(ChannelError::Abort(AbortReason::InsufficientRbfFeerate));
+		}
+
+		if !pending_splice.is_rbf_feerate_sufficient(msg.feerate_sat_per_1000_weight, fee_estimator)
+		{
+			return Err(ChannelError::Abort(AbortReason::InsufficientRbfFeerate));
+		}
+
+		// Reuse funding pubkeys from the last negotiated candidate since all RBF candidates
+		// for the same splice share the same funding output script.
+		Ok((
+			last_candidate.funding.get_holder_pubkeys().clone(),
+			*last_candidate.funding.counterparty_funding_pubkey(),
+		))
+	}
+
+	pub(crate) fn tx_init_rbf<ES: EntropySource, F: FeeEstimator, L: Logger>(
+		&mut self, msg: &msgs::TxInitRbf, entropy_source: &ES, holder_node_id: &PublicKey,
+		fee_estimator: &LowerBoundedFeeEstimator<F>, min_funding_satoshis: u64, logger: &L,
+	) -> Result<msgs::TxAckRbf, InteractiveTxMsgError> {
+		let (holder_pubkeys, counterparty_funding_pubkey) = self
+			.validate_tx_init_rbf(msg, fee_estimator)
+			.map_err(|e| self.quiescent_negotiation_err(e))?;
+
+		let feerate = FeeRate::from_sat_per_kwu(msg.feerate_sat_per_1000_weight as u64);
+		let (queued_net_value, holder_balance) = self
+			.resolve_queued_contribution(feerate, logger)
+			.map_err(|e| self.quiescent_negotiation_err(e))?;
+
+		// If no queued contribution, try prior contribution from previous negotiation.
+		// Failing here means the RBF would erase our splice — reject it.
+		let prior_net_value = if queued_net_value.is_some() {
+			None
+		} else if let Some(prior) = self
+			.pending_splice
+			.as_ref()
+			.and_then(|pending_splice| pending_splice.latest_contribution())
+		{
+			let net_value = holder_balance
+				.ok_or_else(|| ChannelError::Abort(AbortReason::InsufficientRbfFeerate))
+				.and_then(|holder_balance| {
+					prior
+						.net_value_for_acceptor_at_feerate(feerate, holder_balance)
+						.map_err(|_| ChannelError::Abort(AbortReason::InsufficientRbfFeerate))
+				})
+				.map_err(|e| self.quiescent_negotiation_err(e))?;
+			Some(net_value)
+		} else {
+			None
+		};
+
+		let our_funding_contribution = queued_net_value.or(prior_net_value);
+		let our_funding_contribution = our_funding_contribution.unwrap_or(SignedAmount::ZERO);
+
+		let their_funding_contribution = match msg.funding_output_contribution {
+			Some(value) => SignedAmount::from_sat(value),
+			None => SignedAmount::ZERO,
+		};
+
+		let rbf_funding = self
+			.validate_splice_contributions(
+				our_funding_contribution,
+				their_funding_contribution,
+				counterparty_funding_pubkey,
+				holder_pubkeys,
+				min_funding_satoshis,
+			)
+			.map_err(|e| {
+				self.quiescent_negotiation_err(ChannelError::Abort(
+					AbortReason::InvalidContribution(e),
+				))
+			})?;
+
+		// Consume the appropriate contribution source.
+		let (our_funding_inputs, our_funding_outputs) = if queued_net_value.is_some() {
+			let adjusted_contribution = self
+				.take_queued_funding_contribution()
+				.expect("queued_funding_contribution was Some")
+				.for_acceptor_at_feerate(feerate, holder_balance.unwrap())
+				.expect("feerate compatibility already checked");
+			self.pending_splice
+				.as_mut()
+				.expect("pending_splice is Some")
+				.negotiation_contribution = Some(adjusted_contribution.clone());
+			adjusted_contribution.into_tx_parts()
+		} else if prior_net_value.is_some() {
+			let prior_contribution = self
+				.pending_splice
+				.as_ref()
+				.expect("pending_splice is Some")
+				.latest_contribution()
+				.expect("prior_net_value was Some")
+				.clone();
+			let adjusted_contribution = prior_contribution
+				.for_acceptor_at_feerate(feerate, holder_balance.unwrap())
+				.expect("feerate compatibility already checked");
+			self.pending_splice
+				.as_mut()
+				.expect("pending_splice is Some")
+				.negotiation_contribution = Some(adjusted_contribution.clone());
+			adjusted_contribution.into_tx_parts()
+		} else {
+			Default::default()
+		};
+
+		log_info!(
+			logger,
+			"Starting RBF funding negotiation for channel {} after receiving tx_init_rbf; channel value: {} sats",
+			self.context.channel_id,
+			rbf_funding.get_value_satoshis(),
+		);
+
+		let prev_funding_input = self.funding.to_splice_funding_input();
+		let funding_negotiation = FundingNegotiation::for_acceptor(
+			rbf_funding,
+			&self.context,
+			entropy_source,
+			holder_node_id,
+			our_funding_contribution,
+			prev_funding_input,
+			msg.locktime,
+			msg.feerate_sat_per_1000_weight,
+			our_funding_inputs,
+			our_funding_outputs,
+		);
+		let pending_splice = self.pending_splice.as_mut().expect("pending_splice should exist");
+		pending_splice.funding_negotiation = Some(funding_negotiation);
+
+		Ok(msgs::TxAckRbf {
+			channel_id: self.context.channel_id,
+			funding_output_contribution: if our_funding_contribution != SignedAmount::ZERO {
+				Some(our_funding_contribution.to_sat())
+			} else {
+				None
+			},
+		})
+	}
+
+	fn validate_tx_ack_rbf(
+		&self, msg: &msgs::TxAckRbf, min_funding_satoshis: u64,
+	) -> Result<FundingScope, ChannelError> {
+		let pending_splice = self
+			.pending_splice
+			.as_ref()
+			.ok_or_else(|| ChannelError::Ignore("Channel is not in pending splice".to_owned()))?;
+
+		let (funding_negotiation_context, _) = pending_splice.awaiting_ack_context("tx_ack_rbf")?;
+
+		let our_funding_contribution = funding_negotiation_context.our_funding_contribution;
+		let their_funding_contribution = match msg.funding_output_contribution {
+			Some(value) => SignedAmount::from_sat(value),
+			None => SignedAmount::ZERO,
+		};
+
+		let last_candidate = pending_splice.negotiated_candidates.last().ok_or_else(|| {
+			ChannelError::Abort(AbortReason::RbfUnavailable(
+				"No pending splice available to RBF".into(),
+			))
+		})?;
+		let holder_pubkeys = last_candidate.funding.get_holder_pubkeys().clone();
+		let counterparty_funding_pubkey = *last_candidate.funding.counterparty_funding_pubkey();
+
+		let new_funding = self
+			.validate_splice_contributions(
+				our_funding_contribution,
+				their_funding_contribution,
+				counterparty_funding_pubkey,
+				holder_pubkeys,
+				min_funding_satoshis,
+			)
+			.map_err(|e| ChannelError::Abort(AbortReason::InvalidContribution(e)))?;
+
+		Ok(new_funding)
+	}
+
+	pub(crate) fn tx_ack_rbf<ES: EntropySource, L: Logger>(
+		&mut self, msg: &msgs::TxAckRbf, entropy_source: &ES, holder_node_id: &PublicKey,
+		min_funding_satoshis: u64, logger: &L,
 	) -> Result<Option<InteractiveTxMessageSend>, ChannelError> {
-		let splice_funding = self.validate_splice_ack(msg)?;
+		let rbf_funding = self.validate_tx_ack_rbf(msg, min_funding_satoshis)?;
+
+		log_info!(
+			logger,
+			"Starting RBF funding negotiation for channel {} after receiving tx_ack_rbf; channel value: {} sats",
+			self.context.channel_id,
+			rbf_funding.get_value_satoshis(),
+		);
+
+		let pending_splice = self
+			.pending_splice
+			.as_mut()
+			.expect("pending_splice existence validated in validate_tx_ack_rbf");
+		let funding_negotiation_context = pending_splice
+			.take_awaiting_ack_context("tx_ack_rbf")
+			.expect("awaiting ack state validated in validate_tx_ack_rbf");
+
+		let (funding_negotiation, tx_msg_opt) = FundingNegotiation::for_initiator(
+			rbf_funding,
+			&self.context,
+			funding_negotiation_context,
+			entropy_source,
+			holder_node_id,
+		);
+		pending_splice.funding_negotiation = Some(funding_negotiation);
+
+		Ok(tx_msg_opt)
+	}
+
+	pub(crate) fn splice_ack<ES: EntropySource, L: Logger>(
+		&mut self, msg: &msgs::SpliceAck, entropy_source: &ES, holder_node_id: &PublicKey,
+		min_funding_satoshis: u64, logger: &L,
+	) -> Result<Option<InteractiveTxMessageSend>, ChannelError> {
+		let splice_funding = self.validate_splice_ack(msg, min_funding_satoshis)?;
 
 		log_info!(
 			logger,
@@ -12547,89 +13999,71 @@ where
 			self.funding.get_value_satoshis(),
 		);
 
-		let pending_splice =
-			self.pending_splice.as_mut().expect("We should have returned an error earlier!");
-		// TODO: Good candidate for a let else statement once MSRV >= 1.65
-		let funding_negotiation_context =
-			if let Some(FundingNegotiation::AwaitingAck { context, .. }) =
-				pending_splice.funding_negotiation.take()
-			{
-				context
-			} else {
-				panic!("We should have returned an error earlier!");
-			};
-
-		let mut interactive_tx_constructor = funding_negotiation_context
-			.into_interactive_tx_constructor(
-				&self.context,
-				&splice_funding,
-				signer_provider,
-				entropy_source,
-				holder_node_id.clone(),
-			)
-			.map_err(|err| {
-				ChannelError::WarnAndDisconnect(format!(
-					"Failed to start interactive transaction construction, {:?}",
-					err
-				))
-			})?;
-		let tx_msg_opt = interactive_tx_constructor.take_initiator_first_message();
-
 		debug_assert!(self.context.interactive_tx_signing_session.is_none());
 
-		pending_splice.funding_negotiation = Some(FundingNegotiation::ConstructingTransaction {
-			funding: splice_funding,
-			interactive_tx_constructor,
-		});
+		let pending_splice = self
+			.pending_splice
+			.as_mut()
+			.expect("pending_splice existence validated in validate_splice_ack");
+		let funding_negotiation_context = pending_splice
+			.take_awaiting_ack_context("splice_ack")
+			.expect("awaiting ack state validated in validate_splice_ack");
+
+		let (funding_negotiation, tx_msg_opt) = FundingNegotiation::for_initiator(
+			splice_funding,
+			&self.context,
+			funding_negotiation_context,
+			entropy_source,
+			holder_node_id,
+		);
+		pending_splice.funding_negotiation = Some(funding_negotiation);
 
 		Ok(tx_msg_opt)
 	}
 
-	fn validate_splice_ack(&self, msg: &msgs::SpliceAck) -> Result<FundingScope, ChannelError> {
-		// TODO(splicing): Add check that we are the splice (quiescence) initiator
-
+	fn validate_splice_ack(
+		&self, msg: &msgs::SpliceAck, min_funding_satoshis: u64,
+	) -> Result<FundingScope, ChannelError> {
 		let pending_splice = self
 			.pending_splice
 			.as_ref()
 			.ok_or_else(|| ChannelError::Ignore("Channel is not in pending splice".to_owned()))?;
 
-		let (funding_negotiation_context, new_holder_funding_key) = match &pending_splice
-			.funding_negotiation
-		{
-			Some(FundingNegotiation::AwaitingAck { context, new_holder_funding_key }) => {
-				(context, new_holder_funding_key)
-			},
-			Some(FundingNegotiation::ConstructingTransaction { .. })
-			| Some(FundingNegotiation::AwaitingSignatures { .. }) => {
-				return Err(ChannelError::WarnAndDisconnect(
-					"Got unexpected splice_ack; splice negotiation already in progress".to_owned(),
-				));
-			},
-			None => {
-				return Err(ChannelError::Ignore(
-					"Got unexpected splice_ack; no splice negotiation in progress".to_owned(),
-				));
-			},
-		};
+		let (funding_negotiation_context, new_holder_funding_key) =
+			pending_splice.awaiting_ack_context("splice_ack")?;
 
 		let our_funding_contribution = funding_negotiation_context.our_funding_contribution;
 		let their_funding_contribution = SignedAmount::from_sat(msg.funding_contribution_satoshis);
-		self.validate_splice_contributions(our_funding_contribution, their_funding_contribution)
-			.map_err(|e| ChannelError::WarnAndDisconnect(e))?;
 
 		let mut new_keys = self.funding.get_holder_pubkeys().clone();
 		new_keys.funding_pubkey = *new_holder_funding_key;
 
-		Ok(FundingScope::for_splice(
-			&self.funding,
-			&self.context,
-			our_funding_contribution,
-			their_funding_contribution,
-			msg.funding_pubkey,
-			new_keys,
-		))
+		let new_funding = self
+			.validate_splice_contributions(
+				our_funding_contribution,
+				their_funding_contribution,
+				msg.funding_pubkey,
+				new_keys,
+				min_funding_satoshis,
+			)
+			.map_err(|e| ChannelError::Abort(AbortReason::InvalidContribution(e)))?;
+
+		Ok(new_funding)
 	}
 
+	/// The balances returned here should only be used to check that both parties still hold
+	/// their respective reserves *after* a splice. This function also checks that both local
+	/// and remote commitments still have at least one output after the splice, which is
+	/// particularly relevant for zero-reserve channels.
+	///
+	/// Do NOT use this to determine how much the holder can splice out of the channel. The balance
+	/// of the holder after a splice is not necessarily equal to the funds they can splice out
+	/// of the channel due to the v2 reserve, and the zero-reserve-at-least-one-output
+	/// requirements. Note you cannot simply subtract out the reserve, as splicing funds out
+	/// of the channel changes the reserve the holder must keep in the channel.
+	///
+	/// See [`FundedChannel::get_next_splice_out_maximum`] for the maximum value of the next
+	/// splice out of the holder's balance.
 	fn get_holder_counterparty_balances_floor_incl_fee(
 		&self, funding: &FundingScope,
 	) -> Result<(Amount, Amount), String> {
@@ -12640,7 +14074,17 @@ where
 		// We are not interested in dust exposure
 		let dust_exposure_limiting_feerate = None;
 
-		let local_commitment_stats = self
+		// Different dust limits on the local and remote commitments cause the commitment
+		// transaction fee to be different depending on the commitment, so we grab the floor
+		// of both balances across both commitments here.
+		//
+		// `get_channel_stats` also checks for at least one output on the commitment given
+		// these parameters. This is particularly relevant for zero-reserve channels.
+		//
+		// This "at-least-one-output" check is why we still run both checks on
+		// zero-fee-commitment channels, even though those channels don't suffer from the
+		// commitment transaction fee asymmetry.
+		let (local_stats, _local_htlcs) = self
 			.context
 			.get_next_local_commitment_stats(
 				funding,
@@ -12648,15 +14092,12 @@ where
 				include_counterparty_unknown_htlcs,
 				addl_nondust_htlc_count,
 				self.context.feerate_per_kw,
+				true,
 				dust_exposure_limiting_feerate,
 			)
-			.map_err(|()| "Balance after HTLCs and anchors exhausted on local commitment")?;
-		let (holder_balance_on_local_msat, counterparty_balance_on_local_msat) =
-			local_commitment_stats
-				.get_holder_counterparty_balances_incl_fee_msat()
-				.map_err(|()| "Channel funder cannot afford the fee on local commitment")?;
+			.map_err(|()| "Balance exhausted on local commitment")?;
 
-		let remote_commitment_stats = self
+		let (remote_stats, _remote_htlcs) = self
 			.context
 			.get_next_remote_commitment_stats(
 				funding,
@@ -12664,23 +14105,83 @@ where
 				include_counterparty_unknown_htlcs,
 				addl_nondust_htlc_count,
 				self.context.feerate_per_kw,
+				true,
 				dust_exposure_limiting_feerate,
 			)
-			.map_err(|()| "Balance after HTLCs and anchors exhausted on remote commitment")?;
-		let (holder_balance_on_remote_msat, counterparty_balance_on_remote_msat) =
-			remote_commitment_stats
-				.get_holder_counterparty_balances_incl_fee_msat()
-				.map_err(|()| "Channel funder cannot afford the fee on remote commitment")?;
+			.map_err(|()| "Balance exhausted on remote commitment")?;
 
 		let holder_balance_floor = Amount::from_sat(
-			cmp::min(holder_balance_on_local_msat, holder_balance_on_remote_msat) / 1000,
+			cmp::min(
+				local_stats.commitment_stats.holder_balance_msat,
+				remote_stats.commitment_stats.holder_balance_msat,
+			) / 1000,
 		);
 		let counterparty_balance_floor = Amount::from_sat(
-			cmp::min(counterparty_balance_on_local_msat, counterparty_balance_on_remote_msat)
-				/ 1000,
+			cmp::min(
+				local_stats.commitment_stats.counterparty_balance_msat,
+				remote_stats.commitment_stats.counterparty_balance_msat,
+			) / 1000,
 		);
 
 		Ok((holder_balance_floor, counterparty_balance_floor))
+	}
+
+	/// Determines the maximum value that the holder can splice out of the channel, accounting
+	/// for the updated reserves after said splice. This maximum also makes sure the local
+	/// commitment retains at least one output after the splice, which is particularly relevant
+	/// for zero-reserve channels.
+	fn get_next_splice_out_maximum(&self, funding: &FundingScope) -> Result<Amount, String> {
+		let include_counterparty_unknown_htlcs = true;
+		// We are not interested in dust exposure
+		let dust_exposure_limiting_feerate = None;
+
+		// When reading the available balances, we take the remote's view of the pending
+		// HTLCs, see `tx_builder` for further details
+		let (remote_stats, _remote_htlcs) = self
+			.context
+			.get_next_remote_commitment_stats(
+				funding,
+				None, // htlc_candidate
+				include_counterparty_unknown_htlcs,
+				0,
+				self.context.feerate_per_kw,
+				false,
+				dust_exposure_limiting_feerate,
+			)
+			.map_err(|()| "Balance exhausted on remote commitment")?;
+
+		let next_splice_out_maximum_sat =
+			remote_stats.available_balances.next_splice_out_maximum_sat;
+
+		#[cfg(debug_assertions)]
+		if !self.context.is_waiting_on_peer_pending_channel_update()
+			&& !self.context.is_monitor_or_signer_pending_channel_update()
+		{
+			// After this max splice out, validation passes, accounting for the updated reserves
+			self.validate_splice_contributions(
+				SignedAmount::from_sat(-(next_splice_out_maximum_sat as i64)),
+				SignedAmount::ZERO,
+				funding.counterparty_funding_pubkey().clone(),
+				funding.get_holder_pubkeys().clone(),
+				// When the counterparty's contribution is non-negative, we don't validate
+				// the post splice channel value against `min_funding_satoshis`
+				0,
+			)
+			.unwrap();
+			// Splice-out an additional satoshi, and validation fails!
+			self.validate_splice_contributions(
+				SignedAmount::from_sat(-((next_splice_out_maximum_sat + 1) as i64)),
+				SignedAmount::ZERO,
+				funding.counterparty_funding_pubkey().clone(),
+				funding.get_holder_pubkeys().clone(),
+				// When the counterparty's contribution is non-negative, we don't validate
+				// the post splice channel value against `min_funding_satoshis`
+				0,
+			)
+			.unwrap_err();
+		}
+
+		Ok(Amount::from_sat(next_splice_out_maximum_sat))
 	}
 
 	pub fn splice_locked<NS: NodeSigner, L: Logger>(
@@ -12699,7 +14200,7 @@ where
 		if !pending_splice
 			.negotiated_candidates
 			.iter()
-			.any(|funding| funding.get_funding_txid() == Some(msg.splice_txid))
+			.any(|candidate| candidate.funding.get_funding_txid() == Some(msg.splice_txid))
 		{
 			let err = "unknown splice funding txid";
 			return Err(ChannelError::close(err.to_string()));
@@ -12790,7 +14291,12 @@ where
 			return Err((LocalHTLCFailureReason::ZeroAmount, "Cannot send 0-msat HTLC".to_owned()));
 		}
 
-		let available_balances = self.get_available_balances(fee_estimator);
+		let available_balances = self.get_available_balances(fee_estimator).map_err(|()| {
+			(
+				LocalHTLCFailureReason::ChannelBalanceOverdrawn,
+				"Channel balance overdrawn".to_owned(),
+			)
+		})?;
 		if amount_msat < available_balances.next_outbound_htlc_minimum_msat {
 			return Err((
 				LocalHTLCFailureReason::HTLCMinimum,
@@ -12869,9 +14375,9 @@ where
 		self.context.pending_outbound_htlcs.push(OutboundHTLCOutput {
 			htlc_id: self.context.next_holder_htlc_id,
 			amount_msat,
-			payment_hash: payment_hash.clone(),
+			payment_hash,
 			cltv_expiry,
-			state: OutboundHTLCState::LocalAnnounced(Box::new(onion_routing_packet.clone())),
+			state: OutboundHTLCState::LocalAnnounced(Box::new(onion_routing_packet)),
 			source,
 			blinding_point,
 			skimmed_fee_msat,
@@ -12884,22 +14390,31 @@ where
 		Ok(true)
 	}
 
-	#[rustfmt::skip]
+	/// Gets the available balances, see [`AvailableBalances`]'s fields for more info.
+	///
+	/// Returns `Err` if some party cannot currently pay for the HTLCs outbound from said party, and the anchors and
+	/// transaction fee if they are the funder.
 	pub(super) fn get_available_balances<F: FeeEstimator>(
 		&self, fee_estimator: &LowerBoundedFeeEstimator<F>,
-	) -> AvailableBalances {
-		core::iter::once(&self.funding)
-			.chain(self.pending_funding().iter())
-			.map(|funding| self.context.get_available_balances_for_scope(funding, fee_estimator))
-			.reduce(|acc, e| {
-				AvailableBalances {
-					inbound_capacity_msat: acc.inbound_capacity_msat.min(e.inbound_capacity_msat),
-					outbound_capacity_msat: acc.outbound_capacity_msat.min(e.outbound_capacity_msat),
-					next_outbound_htlc_limit_msat: acc.next_outbound_htlc_limit_msat.min(e.next_outbound_htlc_limit_msat),
-					next_outbound_htlc_minimum_msat: acc.next_outbound_htlc_minimum_msat.max(e.next_outbound_htlc_minimum_msat),
-				}
+	) -> Result<AvailableBalances, ()> {
+		let init = self.context.get_available_balances_for_scope(&self.funding, fee_estimator)?;
+		self.pending_funding().try_fold(init, |acc, funding| {
+			let e = self.context.get_available_balances_for_scope(funding, fee_estimator)?;
+			Ok(AvailableBalances {
+				inbound_capacity_msat: acc.inbound_capacity_msat.min(e.inbound_capacity_msat),
+				outbound_capacity_msat: acc.outbound_capacity_msat.min(e.outbound_capacity_msat),
+				next_outbound_htlc_limit_msat: acc
+					.next_outbound_htlc_limit_msat
+					.min(e.next_outbound_htlc_limit_msat),
+				next_outbound_htlc_minimum_msat: acc
+					.next_outbound_htlc_minimum_msat
+					.max(e.next_outbound_htlc_minimum_msat),
+				dust_exposure_msat: acc.dust_exposure_msat.max(e.dust_exposure_msat),
+				next_splice_out_maximum_sat: acc
+					.next_splice_out_maximum_sat
+					.min(e.next_splice_out_maximum_sat),
 			})
-			.expect("At least one FundingScope is always provided")
+		})
 	}
 
 	fn build_commitment_no_status_check<L: Logger>(&mut self, logger: &L) -> ChannelMonitorUpdate {
@@ -12945,7 +14460,7 @@ where
 		}
 		self.context.resend_order = RAACommitmentOrder::RevokeAndACKFirst;
 
-		let update = if self.pending_funding().is_empty() {
+		let update = if self.negotiated_candidates().is_empty() {
 			let (htlcs_ref, counterparty_commitment_tx) =
 				self.build_commitment_no_state_update(&self.funding, logger);
 			let htlc_outputs = htlcs_ref
@@ -12976,7 +14491,7 @@ where
 		} else {
 			let mut htlc_data = None;
 			let commitment_txs = core::iter::once(&self.funding)
-				.chain(self.pending_funding().iter())
+				.chain(self.pending_funding())
 				.map(|funding| {
 					let (htlcs_ref, counterparty_commitment_tx) =
 						self.build_commitment_no_state_update(funding, logger);
@@ -13038,7 +14553,7 @@ where
 		&self, logger: &L,
 	) -> Result<Vec<msgs::CommitmentSigned>, ChannelError> {
 		core::iter::once(&self.funding)
-			.chain(self.pending_funding().iter())
+			.chain(self.pending_funding())
 			.map(|funding| self.send_commitment_no_state_update_for_funding(funding, logger))
 			.collect::<Result<Vec<_>, ChannelError>>()
 	}
@@ -13057,51 +14572,44 @@ where
 		);
 		let counterparty_commitment_tx = commitment_data.tx;
 
-		match &self.context.holder_signer {
-			ChannelSignerType::Ecdsa(ecdsa) => {
-				let (signature, htlc_signatures);
+		let (signature, htlc_signatures);
 
-				{
-					let res = ecdsa.sign_counterparty_commitment(
-							&funding.channel_transaction_parameters,
-							&counterparty_commitment_tx,
-							commitment_data.inbound_htlc_preimages,
-							commitment_data.outbound_htlc_preimages,
-							&self.context.secp_ctx,
-						).map_err(|_| ChannelError::Ignore("Failed to get signatures for new commitment_signed".to_owned()))?;
-					signature = res.0;
-					htlc_signatures = res.1;
+		{
+			let res = self.context.holder_signer
+				.sign_counterparty_commitment(
+					&funding.channel_transaction_parameters,
+					&counterparty_commitment_tx,
+					commitment_data.inbound_htlc_preimages,
+					commitment_data.outbound_htlc_preimages,
+					&self.context.secp_ctx,
+				)
+				.map_err(|_| ChannelError::Ignore("Failed to get signatures for new commitment_signed".to_owned()))?;
+			signature = res.0;
+			htlc_signatures = res.1;
 
-					let trusted_tx = counterparty_commitment_tx.trust();
-					log_trace!(logger, "Signed remote commitment tx {} (txid {}) with redeemscript {} -> {}",
-						encode::serialize_hex(&trusted_tx.built_transaction().transaction),
-						&trusted_tx.txid(), encode::serialize_hex(&funding.get_funding_redeemscript()),
-						log_bytes!(signature.serialize_compact()[..]));
+			let trusted_tx = counterparty_commitment_tx.trust();
+			log_trace!(logger, "Signed remote commitment tx {} (txid {}) with redeemscript {} -> {}",
+				encode::serialize_hex(&trusted_tx.built_transaction().transaction),
+				&trusted_tx.txid(), encode::serialize_hex(&funding.get_funding_redeemscript()),
+				log_bytes!(signature.serialize_compact()[..]));
 
-					let counterparty_keys = trusted_tx.keys();
-					debug_assert_eq!(htlc_signatures.len(), trusted_tx.nondust_htlcs().len());
-					for (ref htlc_sig, ref htlc) in htlc_signatures.iter().zip(trusted_tx.nondust_htlcs()) {
-						log_trace!(logger, "Signed remote HTLC tx {} with redeemscript {} with pubkey {} -> {}",
-							encode::serialize_hex(&chan_utils::build_htlc_transaction(&trusted_tx.txid(), trusted_tx.negotiated_feerate_per_kw(), funding.get_holder_selected_contest_delay(), htlc, funding.get_channel_type(), &counterparty_keys.broadcaster_delayed_payment_key, &counterparty_keys.revocation_key)),
-							encode::serialize_hex(&chan_utils::get_htlc_redeemscript(&htlc, funding.get_channel_type(), &counterparty_keys)),
-							log_bytes!(counterparty_keys.broadcaster_htlc_key.to_public_key().serialize()),
-							log_bytes!(htlc_sig.serialize_compact()[..]));
-					}
-				}
-
-				Ok(msgs::CommitmentSigned {
-					channel_id: self.context.channel_id,
-					signature,
-					htlc_signatures,
-					funding_txid: funding.get_funding_txo().map(|funding_txo| funding_txo.txid),
-					#[cfg(taproot)]
-					partial_signature_with_nonce: None,
-				})
-			},
-			// TODO (taproot|arik)
-			#[cfg(taproot)]
-			_ => todo!()
+			let counterparty_keys = trusted_tx.keys();
+			debug_assert_eq!(htlc_signatures.len(), trusted_tx.nondust_htlcs().len());
+			for (ref htlc_sig, ref htlc) in htlc_signatures.iter().zip(trusted_tx.nondust_htlcs()) {
+				log_trace!(logger, "Signed remote HTLC tx {} with redeemscript {} with pubkey {} -> {}",
+					encode::serialize_hex(&chan_utils::build_htlc_transaction(&trusted_tx.txid(), trusted_tx.negotiated_feerate_per_kw(), funding.get_holder_selected_contest_delay(), htlc, funding.get_channel_type(), &counterparty_keys.broadcaster_delayed_payment_key, &counterparty_keys.revocation_key)),
+					encode::serialize_hex(&chan_utils::get_htlc_redeemscript(&htlc, funding.get_channel_type(), &counterparty_keys)),
+					log_bytes!(counterparty_keys.broadcaster_htlc_key.to_public_key().serialize()),
+					log_bytes!(htlc_sig.serialize_compact()[..]));
+			}
 		}
+
+		Ok(msgs::CommitmentSigned {
+			channel_id: self.context.channel_id,
+			signature,
+			htlc_signatures,
+			funding_txid: funding.get_funding_txo().map(|funding_txo| funding_txo.txid),
+		})
 	}
 
 	/// Adds a pending outbound HTLC to this channel, and builds a new remote commitment
@@ -13172,7 +14680,12 @@ where
 		target_feerate_sats_per_kw: Option<u32>, override_shutdown_script: Option<ShutdownScript>,
 		logger: &L,
 	) -> Result<
-		(msgs::Shutdown, Option<ChannelMonitorUpdate>, Vec<(HTLCSource, PaymentHash)>),
+		(
+			msgs::Shutdown,
+			Option<ChannelMonitorUpdate>,
+			Vec<(HTLCSource, PaymentHash)>,
+			Option<SpliceFundingFailed>,
+		),
 		APIError,
 	> {
 		let logger = WithChannelContext::from(logger, &self.context, None);
@@ -13246,9 +14759,6 @@ where
 		// From here on out, we may not fail!
 		self.context.target_closing_feerate_sats_per_kw = target_feerate_sats_per_kw;
 		self.context.channel_state.set_local_shutdown_sent();
-		if self.context.channel_state.is_awaiting_quiescence() {
-			self.context.channel_state.clear_awaiting_quiescence();
-		}
 		self.context.local_initiated_shutdown = Some(());
 		self.context.update_time_counter += 1;
 
@@ -13297,7 +14807,9 @@ where
 			"we can't both complete shutdown and return a monitor update"
 		);
 
-		Ok((shutdown, monitor_update, dropped_outbound_htlcs))
+		let splice_funding_failed = self.abandon_quiescent_action();
+
+		Ok((shutdown, monitor_update, dropped_outbound_htlcs, splice_funding_failed))
 	}
 
 	// Miscellaneous utilities
@@ -13328,100 +14840,82 @@ where
 	#[rustfmt::skip]
 	pub fn propose_quiescence<L: Logger>(
 		&mut self, logger: &L, action: QuiescentAction,
-	) -> Result<Option<msgs::Stfu>, &'static str> {
+	) -> Result<Option<msgs::Stfu>, QuiescentError> {
 		log_debug!(logger, "Attempting to initiate quiescence");
 
 		if !self.context.is_usable() {
-			return Err("Channel is not in a usable state to propose quiescence");
-		}
-		if self.quiescent_action.is_some() {
-			return Err("Channel already has a pending quiescent action and cannot start another");
+			debug_assert!(
+				self.context.channel_state.is_local_shutdown_sent()
+					|| self.context.channel_state.is_remote_shutdown_sent(),
+				"splice_channel should have prevented reaching propose_quiescence on a non-ready channel"
+			);
+			log_debug!(logger, "Channel is not in a usable state to propose quiescence");
+			return Err(match action {
+				QuiescentAction::Splice { contribution, .. } => QuiescentError::FailSplice(
+					self.splice_funding_failed_for(contribution),
+					NegotiationFailureReason::ChannelClosing,
+				),
+				#[cfg(any(test, fuzzing, feature = "_test_utils"))]
+				QuiescentAction::DoNothing => QuiescentError::DoNothing,
+			});
 		}
 
+		if self.quiescent_action.is_some() {
+			debug_assert!(
+				false,
+				"callers must not invoke propose_quiescence with {:?} while quiescent_action is set",
+				action,
+			);
+			log_debug!(
+				logger,
+				"Channel already has a pending quiescent action and cannot start another",
+			);
+			return Err(match action {
+				#[cfg(any(test, fuzzing, feature = "_test_utils"))]
+				QuiescentAction::DoNothing => QuiescentError::DoNothing,
+				QuiescentAction::Splice { contribution, .. } => QuiescentError::FailSplice(
+					self.splice_funding_failed_for(contribution),
+					NegotiationFailureReason::Unknown,
+				),
+			});
+		}
+		// Since we don't have a pending quiescent action, we should never be in a state where we
+		// sent `stfu` without already having become quiescent.
+		debug_assert!(!self.context.channel_state.is_local_stfu_sent());
+
 		self.quiescent_action = Some(action);
-		if self.context.channel_state.is_quiescent()
-			|| self.context.channel_state.is_awaiting_quiescence()
-			|| self.context.channel_state.is_local_stfu_sent()
-		{
-			log_debug!(logger, "Channel is either pending quiescence or already quiescent");
+		if self.context.channel_state.is_quiescent() {
+			log_debug!(logger, "Channel is already quiescent");
 			return Ok(None);
 		}
 
-		self.context.channel_state.set_awaiting_quiescence();
-		if self.context.is_live() {
-			match self.send_stfu(logger) {
-				Ok(stfu) => Ok(Some(stfu)),
-				Err(e) => {
-					log_debug!(logger, "{e}");
-					Ok(None)
-				},
-			}
-		} else {
-			log_debug!(logger, "Waiting for peer reconnection to send stfu");
-			Ok(None)
-		}
-	}
-
-	// Assumes we are either awaiting quiescence or our counterparty has requested quiescence.
-	#[rustfmt::skip]
-	pub fn send_stfu<L: Logger>(&mut self, logger: &L) -> Result<msgs::Stfu, &'static str> {
-		debug_assert!(!self.context.channel_state.is_local_stfu_sent());
-		debug_assert!(
-			self.context.channel_state.is_awaiting_quiescence()
-				|| self.context.channel_state.is_remote_stfu_sent()
-		);
-		debug_assert!(self.context.is_live());
-
-		if self.context.is_waiting_on_peer_pending_channel_update()
-			|| self.context.is_monitor_or_signer_pending_channel_update()
-		{
-			return Err("We cannot send `stfu` while state machine is pending")
-		}
-
-		let initiator = if self.context.channel_state.is_remote_stfu_sent() {
-			// We may have also attempted to initiate quiescence.
-			self.context.channel_state.clear_awaiting_quiescence();
-			self.context.channel_state.clear_remote_stfu_sent();
-			self.context.channel_state.set_quiescent();
-			// We are sending an stfu in response to our couterparty's stfu, but had not yet sent
-			// our own stfu (even if `awaiting_quiescence` was set). Thus, the counterparty is the
-			// initiator and they can do "something fundamental".
-			false
-		} else {
-			log_debug!(logger, "Sending stfu as quiescence initiator");
-			debug_assert!(self.context.channel_state.is_awaiting_quiescence());
-			self.context.channel_state.clear_awaiting_quiescence();
-			self.context.channel_state.set_local_stfu_sent();
-			true
-		};
-
-		Ok(msgs::Stfu { channel_id: self.context.channel_id, initiator })
+		Ok(self.try_send_stfu(false, logger))
 	}
 
 	#[rustfmt::skip]
 	pub fn stfu<L: Logger>(
 		&mut self, msg: &msgs::Stfu, logger: &L
-	) -> Result<Option<StfuResponse>, ChannelError> {
+	) -> Result<Option<StfuResponse>, (ChannelError, QuiescentError)> {
 		if self.context.channel_state.is_quiescent() {
-			return Err(ChannelError::Warn("Channel is already quiescent".to_owned()));
+			return Err((ChannelError::Warn("Channel is already quiescent".to_owned()), QuiescentError::DoNothing));
 		}
 		if self.context.channel_state.is_remote_stfu_sent() {
-			return Err(ChannelError::Warn(
+			return Err((ChannelError::Warn(
 				"Peer sent `stfu` when they already sent it and we've yet to become quiescent".to_owned()
-			));
+			), QuiescentError::DoNothing));
 		}
 
 		if !self.context.is_live() {
-			return Err(ChannelError::Warn(
+			return Err((ChannelError::Warn(
 				"Peer sent `stfu` when we were not in a live state".to_owned()
-			));
+			), QuiescentError::DoNothing));
 		}
 
 		if !self.context.channel_state.is_local_stfu_sent() {
 			if !msg.initiator {
-				return Err(ChannelError::WarnAndDisconnect(
+				return Err((ChannelError::WarnAndDisconnect(
 					"Peer sent unexpected `stfu` without signaling as initiator".to_owned()
-				));
+				), QuiescentError::DoNothing));
 			}
 
 			// We don't check `is_waiting_on_peer_pending_channel_update` prior to setting the flag
@@ -13432,10 +14926,7 @@ where
 			self.context.channel_state.set_remote_stfu_sent();
 
 			log_debug!(logger, "Received counterparty stfu proposing quiescence");
-			return self
-				.send_stfu(logger)
-				.map(|stfu| Some(StfuResponse::Stfu(stfu)))
-				.map_err(|e| ChannelError::Ignore(e.to_owned()));
+			return Ok(self.try_send_stfu(false, logger).map(|stfu| StfuResponse::Stfu(stfu)))
 		}
 
 		// We already sent `stfu` and are now processing theirs. It may be in response to ours, or
@@ -13454,9 +14945,9 @@ where
 			// have a monitor update pending if we've processed a message from the counterparty, but
 			// we don't consider this when becoming quiescent since the states are not mutually
 			// exclusive.
-			return Err(ChannelError::WarnAndDisconnect(
+			return Err((ChannelError::WarnAndDisconnect(
 				"Received counterparty stfu while having pending counterparty updates".to_owned()
-			));
+			), QuiescentError::DoNothing));
 		}
 
 		self.context.channel_state.clear_local_stfu_sent();
@@ -13472,26 +14963,74 @@ where
 			match self.quiescent_action.take() {
 				None => {
 					debug_assert!(false);
-					return Err(ChannelError::WarnAndDisconnect(
+					return Err((ChannelError::WarnAndDisconnect(
 						"Internal Error: Didn't have anything to do after reaching quiescence".to_owned()
-					));
+					), QuiescentError::DoNothing));
 				},
-				Some(QuiescentAction::Splice(instructions)) => {
-					if self.pending_splice.is_some() {
-						self.quiescent_action = Some(QuiescentAction::Splice(instructions));
-
-						return Err(ChannelError::WarnAndDisconnect(
-							format!(
-								"Channel {} cannot be spliced as it already has a splice pending",
+				Some(QuiescentAction::Splice { contribution, locktime }) => {
+					// Re-validate the contribution now that we're quiescent and
+					// balances are stable. Outbound HTLCs may have been sent between
+					// funding_contributed and quiescence, reducing the holder's
+					// balance. If invalid, disconnect and return the contribution so
+					// the user can reclaim their inputs.
+					let our_funding_contribution = contribution.net_value();
+					let unsigned_contribution = our_funding_contribution.unsigned_abs();
+					if let Err(e) = self.get_next_splice_out_maximum(&self.funding)
+						.and_then(|splice_max| splice_max
+							.to_sat()
+							.checked_add_signed(our_funding_contribution.to_sat())
+							.ok_or(format!("Our splice-out value of {unsigned_contribution} is greater than the maximum {splice_max}"))
+						)
+					{
+						let failed = self.splice_funding_failed_for(contribution);
+						return Err((
+							ChannelError::WarnAndDisconnect(format!(
+								"Channel {} contribution no longer valid at quiescence: {}",
 								self.context.channel_id(),
+								e,
+							)),
+							QuiescentError::FailSplice(
+								failed,
+								NegotiationFailureReason::ContributionInvalid,
 							),
 						));
 					}
+					let prior_contribution = contribution.clone();
+					let prev_funding_input = self.funding.to_splice_funding_input();
+					let our_funding_contribution = contribution.net_value();
+					let funding_feerate_per_kw = contribution.feerate().to_sat_per_kwu() as u32;
+					let (our_funding_inputs, our_funding_outputs) = contribution.into_tx_parts();
 
-					let splice_init = self.send_splice_init(instructions);
+					let context = FundingNegotiationContext {
+						is_initiator: true,
+						our_funding_contribution,
+						funding_tx_locktime: locktime,
+						funding_feerate_sat_per_1000_weight: funding_feerate_per_kw,
+						shared_funding_input: Some(prev_funding_input),
+						our_funding_inputs,
+						our_funding_outputs,
+					};
+
+					if self.pending_splice.is_some() {
+						if let Err(e) = self.can_initiate_rbf() {
+							let failed = self.splice_funding_failed_for(prior_contribution);
+							return Err((
+								ChannelError::WarnAndDisconnect(e),
+								QuiescentError::FailSplice(
+									failed,
+									NegotiationFailureReason::CannotInitiateRbf,
+								),
+							));
+						}
+						let tx_init_rbf = self.send_tx_init_rbf(context, prior_contribution);
+						return Ok(Some(StfuResponse::TxInitRbf(tx_init_rbf)));
+					}
+
+					let splice_init = self.send_splice_init(context, prior_contribution);
+					debug_assert!(self.pending_splice.is_some());
 					return Ok(Some(StfuResponse::SpliceInit(splice_init)));
 				},
-				#[cfg(any(test, fuzzing))]
+				#[cfg(any(test, fuzzing, feature = "_test_utils"))]
 				Some(QuiescentAction::DoNothing) => {
 					// In quiescence test we want to just hang out here, letting the test manually
 					// leave quiescence.
@@ -13502,44 +15041,92 @@ where
 		Ok(None)
 	}
 
-	pub fn try_send_stfu<L: Logger>(
-		&mut self, logger: &L,
-	) -> Result<Option<msgs::Stfu>, ChannelError> {
+	pub fn try_send_stfu<L: Logger>(&mut self, is_retry: bool, logger: &L) -> Option<msgs::Stfu> {
 		// We must never see both stfu flags set, we always set the quiescent flag instead.
 		debug_assert!(
 			!(self.context.channel_state.is_local_stfu_sent()
 				&& self.context.channel_state.is_remote_stfu_sent())
 		);
 
-		if !self.context.is_live() {
-			return Ok(None);
+		// We only need to send `stfu` when we're awaiting quiescence and haven't sent it yet, or
+		// in response to a counterparty one.
+		if self.quiescent_action.is_none() && !self.context.channel_state.is_remote_stfu_sent() {
+			return None;
 		}
-
-		// We need to send our `stfu`, either because we're trying to initiate quiescence, or the
-		// counterparty is and we've yet to send ours.
-		if self.context.channel_state.is_awaiting_quiescence()
-			|| (self.context.channel_state.is_remote_stfu_sent()
-				&& !self.context.channel_state.is_local_stfu_sent())
+		if self.context.channel_state.is_local_stfu_sent()
+			|| self.context.channel_state.is_quiescent()
 		{
-			return self
-				.send_stfu(logger)
-				.map(|stfu| Some(stfu))
-				.map_err(|e| ChannelError::Ignore(e.to_owned()));
+			return None;
 		}
 
-		// We're either:
-		//  - already quiescent
-		//  - in a state where quiescence is not possible
-		//  - not currently trying to become quiescent
-		Ok(None)
+		let logger_level = if is_retry { LoggerLevel::Trace } else { LoggerLevel::Debug };
+		if !self.context.is_live() {
+			log_given_level!(logger, logger_level, "Waiting for peer reconnection to send stfu");
+			return None;
+		}
+
+		if self.context.is_waiting_on_peer_pending_channel_update()
+			|| self.context.is_monitor_or_signer_pending_channel_update()
+		{
+			log_given_level!(
+				logger,
+				logger_level,
+				"Waiting for state machine pending changes to complete before sending stfu"
+			);
+			return None;
+		}
+
+		let initiator = if self.context.channel_state.is_remote_stfu_sent() {
+			// Since we may have also attempted to initiate quiescence but the counterparty
+			// initiated first, we'll retry after we're no longer quiescent.
+			self.context.channel_state.clear_remote_stfu_sent();
+			self.context.channel_state.set_quiescent();
+			false
+		} else if let Some(action) = self.quiescent_action.as_ref() {
+			#[allow(irrefutable_let_patterns)]
+			if let QuiescentAction::Splice { contribution, .. } = action {
+				if self.pending_splice.is_some() {
+					match self.can_initiate_rbf() {
+						Err(msg) => {
+							log_given_level!(
+								logger,
+								logger_level,
+								"Waiting on sending stfu for splice RBF: {msg}"
+							);
+							return None;
+						},
+						Ok(min_rbf_feerate) if contribution.feerate() < min_rbf_feerate => {
+							log_given_level!(
+								logger,
+								logger_level,
+								"Waiting for splice to lock: feerate {} below minimum RBF feerate {}",
+								contribution.feerate(),
+								min_rbf_feerate,
+							);
+							return None;
+						},
+						_ => {},
+					}
+				}
+			}
+
+			log_debug!(logger, "Sending stfu as quiescence initiator");
+			self.context.channel_state.set_local_stfu_sent();
+			true
+		} else {
+			debug_assert!(
+				false,
+				"Either we have a pending quiescent action or need to respond to the counterparty"
+			);
+			false
+		};
+
+		Some(msgs::Stfu { channel_id: self.context.channel_id, initiator })
 	}
 
-	#[cfg(any(test, fuzzing))]
-	#[rustfmt::skip]
 	pub fn exit_quiescence(&mut self) -> bool {
 		// Make sure we either finished the quiescence handshake and are quiescent, or we never
 		// attempted to initiate quiescence at all.
-		debug_assert!(!self.context.channel_state.is_awaiting_quiescence());
 		debug_assert!(!self.context.channel_state.is_local_stfu_sent());
 		debug_assert!(!self.context.channel_state.is_remote_stfu_sent());
 
@@ -13547,6 +15134,14 @@ where
 		let was_quiescent = self.context.channel_state.is_quiescent();
 		self.context.channel_state.clear_quiescent();
 		was_quiescent
+	}
+
+	fn quiescent_negotiation_err(&mut self, err: ChannelError) -> InteractiveTxMsgError {
+		if matches!(err, ChannelError::Abort(_)) {
+			debug_assert!(self.context.channel_state.is_quiescent());
+			self.exit_quiescence();
+		}
+		InteractiveTxMsgError::new(err, None)
 	}
 
 	pub fn remove_legacy_scids_before_block(&mut self, height: u32) -> alloc::vec::Drain<'_, u64> {
@@ -13591,26 +15186,47 @@ impl<SP: SignerProvider> OutboundV1Channel<SP> {
 	}
 
 	#[allow(dead_code)] // TODO(dual_funding): Remove once opending V2 channels is enabled.
-	#[rustfmt::skip]
 	pub fn new<ES: EntropySource, F: FeeEstimator, L: Logger>(
-		fee_estimator: &LowerBoundedFeeEstimator<F>, entropy_source: &ES, signer_provider: &SP, counterparty_node_id: PublicKey, their_features: &InitFeatures,
-		channel_value_satoshis: u64, push_msat: u64, user_id: u128, config: &UserConfig, current_chain_height: u32,
-		outbound_scid_alias: u64, temporary_channel_id: Option<ChannelId>, logger: L
+		fee_estimator: &LowerBoundedFeeEstimator<F>, entropy_source: &ES, signer_provider: &SP,
+		counterparty_node_id: PublicKey, their_features: &InitFeatures,
+		channel_value_satoshis: u64, push_msat: u64, user_id: u128, config: &UserConfig,
+		current_chain_height: u32, outbound_scid_alias: u64,
+		temporary_channel_id: Option<ChannelId>, logger: L,
+		trusted_channel_features: Option<TrustedChannelFeatures>,
 	) -> Result<OutboundV1Channel<SP>, APIError> {
-		let holder_selected_channel_reserve_satoshis = get_holder_selected_channel_reserve_satoshis(channel_value_satoshis, config);
-		if holder_selected_channel_reserve_satoshis < MIN_CHAN_DUST_LIMIT_SATOSHIS {
+		// At this point, we do not know what `dust_limit_satoshis` the counterparty will want for themselves,
+		// so we set the channel reserve with no regard for their dust limit, and fail the channel if they want
+		// a dust limit higher than our selected reserve.
+		let their_dust_limit_satoshis = 0;
+		let is_0reserve = trusted_channel_features.is_some_and(|f| f.is_0reserve());
+		let holder_selected_channel_reserve_satoshis =
+			get_holder_selected_channel_reserve_satoshis(
+				channel_value_satoshis,
+				their_dust_limit_satoshis,
+				config,
+				is_0reserve,
+			)
+			.map_err(|()| APIError::APIMisuseError {
+				err: format!(
+					"The channel value {channel_value_satoshis} is smaller than \
+					{MIN_THEIR_CHAN_RESERVE_SATOSHIS}"
+				),
+			})?;
+		if holder_selected_channel_reserve_satoshis < MIN_CHAN_DUST_LIMIT_SATOSHIS && !is_0reserve {
 			// Protocol level safety check in place, although it should never happen because
-			// of `MIN_THEIR_CHAN_RESERVE_SATOSHIS`
-			return Err(APIError::APIMisuseError { err: format!("Holder selected channel reserve below \
-				implemention limit dust_limit_satoshis {}", holder_selected_channel_reserve_satoshis) });
+			// of `MIN_THEIR_CHAN_RESERVE_SATOSHIS` and `MIN_CHANNEL_VALUE_SATOSHIS`
+			return Err(APIError::APIMisuseError {
+				err: format!(
+					"Holder selected channel reserve below implementation limit dust_limit_satoshis {holder_selected_channel_reserve_satoshis}"
+				),
+			});
 		}
 
 		let channel_keys_id = signer_provider.generate_channel_keys_id(false, user_id);
 		let holder_signer = signer_provider.derive_channel_signer(channel_keys_id);
 
-		let temporary_channel_id_fn = temporary_channel_id.map(|id| {
-			move |_: &ChannelPublicKeys| id
-		});
+		let temporary_channel_id_fn =
+			temporary_channel_id.map(|id| move |_: &ChannelPublicKeys| id);
 
 		let (funding, context) = ChannelContext::new_for_outbound_channel(
 			fee_estimator,
@@ -13632,7 +15248,10 @@ impl<SP: SignerProvider> OutboundV1Channel<SP> {
 		)?;
 		let unfunded_context = UnfundedChannelContext {
 			unfunded_channel_age_ticks: 0,
-			holder_commitment_point: HolderCommitmentPoint::new(&context.holder_signer, &context.secp_ctx),
+			holder_commitment_point: HolderCommitmentPoint::new(
+				&context.holder_signer,
+				&context.secp_ctx,
+			),
 		};
 
 		// We initialize `signer_pending_open_channel` to false, and leave setting the flag
@@ -13648,16 +15267,19 @@ impl<SP: SignerProvider> OutboundV1Channel<SP> {
 			self.context.counterparty_next_commitment_transaction_number,
 			&self.context.counterparty_next_commitment_point.unwrap(), false, false, logger);
 		let counterparty_initial_commitment_tx = commitment_data.tx;
-		let signature = match &self.context.holder_signer {
-			// TODO (taproot|arik): move match into calling method for Taproot
-			ChannelSignerType::Ecdsa(ecdsa) => {
-				let channel_parameters = &self.funding.channel_transaction_parameters;
-				ecdsa.sign_counterparty_commitment(channel_parameters, &counterparty_initial_commitment_tx, Vec::new(), Vec::new(), &self.context.secp_ctx)
-					.map(|(sig, _)| sig).ok()
-			},
-			// TODO (taproot|arik)
-			#[cfg(taproot)]
-			_ => todo!()
+		let signature = {
+			let channel_parameters = &self.funding.channel_transaction_parameters;
+			self.context
+				.holder_signer
+				.sign_counterparty_commitment(
+					channel_parameters,
+					&counterparty_initial_commitment_tx,
+					Vec::new(),
+					Vec::new(),
+					&self.context.secp_ctx,
+				)
+				.map(|(sig, _)| sig)
+				.ok()
 		};
 
 		if signature.is_some() && self.context.signer_pending_funding {
@@ -13673,10 +15295,6 @@ impl<SP: SignerProvider> OutboundV1Channel<SP> {
 			funding_txid: self.funding.channel_transaction_parameters.funding_outpoint.as_ref().unwrap().txid,
 			funding_output_index: self.funding.channel_transaction_parameters.funding_outpoint.as_ref().unwrap().index,
 			signature,
-			#[cfg(taproot)]
-			partial_signature_with_nonce: None,
-			#[cfg(taproot)]
-			next_local_nonce: None,
 		})
 	}
 
@@ -13818,7 +15436,7 @@ impl<SP: SignerProvider> OutboundV1Channel<SP> {
 	/// Handles a funding_signed message from the remote end.
 	/// If this call is successful, broadcast the funding transaction (and not before!)
 	pub fn funding_signed<L: Logger>(
-		mut self, msg: &msgs::FundingSigned, best_block: BestBlock, signer_provider: &SP,
+		mut self, msg: &msgs::FundingSigned, best_block: BlockLocator, signer_provider: &SP,
 		logger: &L,
 	) -> Result<
 		(FundedChannel<SP>, ChannelMonitor<SP::EcdsaSigner>),
@@ -13966,26 +15584,47 @@ pub(super) fn channel_type_from_open_channel(
 impl<SP: SignerProvider> InboundV1Channel<SP> {
 	/// Creates a new channel from a remote sides' request for one.
 	/// Assumes chain_hash has already been checked and corresponds with what we expect!
-	#[rustfmt::skip]
 	pub fn new<ES: EntropySource, F: FeeEstimator, L: Logger>(
 		fee_estimator: &LowerBoundedFeeEstimator<F>, entropy_source: &ES, signer_provider: &SP,
 		counterparty_node_id: PublicKey, our_supported_features: &ChannelTypeFeatures,
 		their_features: &InitFeatures, msg: &msgs::OpenChannel, user_id: u128, config: &UserConfig,
-		current_chain_height: u32, logger: &L, is_0conf: bool,
+		current_chain_height: u32, logger: &L,
+		trusted_channel_features: Option<TrustedChannelFeatures>,
 	) -> Result<InboundV1Channel<SP>, ChannelError> {
-		let logger = WithContext::from(logger, Some(counterparty_node_id), Some(msg.common_fields.temporary_channel_id), None);
+		let logger = WithContext::from(
+			logger,
+			Some(counterparty_node_id),
+			Some(msg.common_fields.temporary_channel_id),
+			None,
+		);
 
 		// First check the channel type is known, failing before we do anything else if we don't
 		// support this channel type.
-		let channel_type = channel_type_from_open_channel(&msg.common_fields, our_supported_features)?;
+		let channel_type =
+			channel_type_from_open_channel(&msg.common_fields, our_supported_features)?;
 
-		let holder_selected_channel_reserve_satoshis = get_holder_selected_channel_reserve_satoshis(msg.common_fields.funding_satoshis, config);
+		let holder_selected_channel_reserve_satoshis =
+			get_holder_selected_channel_reserve_satoshis(
+				msg.common_fields.funding_satoshis,
+				msg.common_fields.dust_limit_satoshis,
+				config,
+				trusted_channel_features.is_some_and(|f| f.is_0reserve()),
+			)
+			.map_err(|()| {
+				ChannelError::close(format!(
+					"The channel value {} is smaller than either their dust \
+					limit {}, or {MIN_THEIR_CHAN_RESERVE_SATOSHIS}",
+					msg.common_fields.funding_satoshis, msg.common_fields.dust_limit_satoshis,
+				))
+			})?;
 		let counterparty_pubkeys = ChannelPublicKeys {
 			funding_pubkey: msg.common_fields.funding_pubkey,
 			revocation_basepoint: RevocationBasepoint::from(msg.common_fields.revocation_basepoint),
 			payment_point: msg.common_fields.payment_basepoint,
-			delayed_payment_basepoint: DelayedPaymentBasepoint::from(msg.common_fields.delayed_payment_basepoint),
-			htlc_basepoint: HtlcBasepoint::from(msg.common_fields.htlc_basepoint)
+			delayed_payment_basepoint: DelayedPaymentBasepoint::from(
+				msg.common_fields.delayed_payment_basepoint,
+			),
+			htlc_basepoint: HtlcBasepoint::from(msg.common_fields.htlc_basepoint),
 		};
 
 		let (funding, context) = ChannelContext::new_for_inbound_channel(
@@ -13998,9 +15637,8 @@ impl<SP: SignerProvider> InboundV1Channel<SP> {
 			config,
 			current_chain_height,
 			&&logger,
-			is_0conf,
+			trusted_channel_features,
 			0,
-
 			counterparty_pubkeys,
 			channel_type,
 			holder_selected_channel_reserve_satoshis,
@@ -14010,9 +15648,13 @@ impl<SP: SignerProvider> InboundV1Channel<SP> {
 		)?;
 		let unfunded_context = UnfundedChannelContext {
 			unfunded_channel_age_ticks: 0,
-			holder_commitment_point: HolderCommitmentPoint::new(&context.holder_signer, &context.secp_ctx),
+			holder_commitment_point: HolderCommitmentPoint::new(
+				&context.holder_signer,
+				&context.secp_ctx,
+			),
 		};
-		let chan = Self { funding, context, unfunded_context, signer_pending_accept_channel: false };
+		let chan =
+			Self { funding, context, unfunded_context, signer_pending_accept_channel: false };
 		Ok(chan)
 	}
 
@@ -14081,8 +15723,6 @@ impl<SP: SignerProvider> InboundV1Channel<SP> {
 				channel_type: Some(self.funding.get_channel_type().clone()),
 			},
 			channel_reserve_satoshis: self.funding.holder_selected_channel_reserve_satoshis,
-			#[cfg(taproot)]
-			next_local_nonce: None,
 		})
 	}
 
@@ -14098,7 +15738,7 @@ impl<SP: SignerProvider> InboundV1Channel<SP> {
 	}
 
 	pub fn funding_created<L: Logger>(
-		mut self, msg: &msgs::FundingCreated, best_block: BestBlock, signer_provider: &SP,
+		mut self, msg: &msgs::FundingCreated, best_block: BlockLocator, signer_provider: &SP,
 		logger: &L,
 	) -> Result<
 		(FundedChannel<SP>, Option<msgs::FundingSigned>, ChannelMonitor<SP::EcdsaSigner>),
@@ -14221,9 +15861,9 @@ impl<SP: SignerProvider> PendingV2Channel<SP> {
 	pub fn new_outbound<ES: EntropySource, F: FeeEstimator, L: Logger>(
 		fee_estimator: &LowerBoundedFeeEstimator<F>, entropy_source: &ES, signer_provider: &SP,
 		counterparty_node_id: PublicKey, their_features: &InitFeatures, funding_satoshis: u64,
-		funding_inputs: Vec<FundingTxInput>, user_id: u128, config: &UserConfig,
+		funding_inputs: Vec<ConfirmedUtxo>, user_id: u128, config: &UserConfig,
 		current_chain_height: u32, outbound_scid_alias: u64, funding_confirmation_target: ConfirmationTarget,
-		logger: L,
+		logger: L, trusted_channel_features: Option<TrustedChannelFeatures>,
 	) -> Result<Self, APIError> {
 		let channel_keys_id = signer_provider.generate_channel_keys_id(false, user_id);
 		let holder_signer = signer_provider.derive_channel_signer(channel_keys_id);
@@ -14233,8 +15873,13 @@ impl<SP: SignerProvider> PendingV2Channel<SP> {
 		});
 
 		let holder_selected_channel_reserve_satoshis = get_v2_channel_reserve_satoshis(
-			funding_satoshis, MIN_CHAN_DUST_LIMIT_SATOSHIS);
-
+			funding_satoshis, MIN_CHAN_DUST_LIMIT_SATOSHIS, trusted_channel_features.is_some_and(|f| f.is_0reserve())
+		).map_err(|()| APIError::APIMisuseError {
+			err: format!(
+				"The channel value {funding_satoshis} is smaller than their dust \
+				limit {MIN_CHAN_DUST_LIMIT_SATOSHIS}"
+			)
+		})?;
 		let funding_feerate_sat_per_1000_weight = fee_estimator.bounded_sat_per_1000_weight(funding_confirmation_target);
 		let funding_tx_locktime = LockTime::from_height(current_chain_height)
 			.map_err(|_| APIError::APIMisuseError {
@@ -14272,7 +15917,6 @@ impl<SP: SignerProvider> PendingV2Channel<SP> {
 			shared_funding_input: None,
 			our_funding_inputs: funding_inputs,
 			our_funding_outputs: Vec::new(),
-			change_script: None,
 		};
 		let chan = Self {
 			funding,
@@ -14314,11 +15958,11 @@ impl<SP: SignerProvider> PendingV2Channel<SP> {
 			debug_assert!(false, "Tried to send an open_channel2 for a channel that has already advanced");
 		}
 
-		let first_per_commitment_point = self.context.holder_signer.as_ref()
+		let first_per_commitment_point = self.context.holder_signer
 			.get_per_commitment_point(self.unfunded_context.transaction_number(),
 				&self.context.secp_ctx)
 				.expect("TODO: async signing is not yet supported for commitment points in v2 channel establishment");
-		let second_per_commitment_point = self.context.holder_signer.as_ref()
+		let second_per_commitment_point = self.context.holder_signer
 			.get_per_commitment_point(self.unfunded_context.transaction_number() - 1,
 				&self.context.secp_ctx)
 				.expect("TODO: async signing is not yet supported for commitment points in v2 channel establishment");
@@ -14352,6 +15996,7 @@ impl<SP: SignerProvider> PendingV2Channel<SP> {
 			second_per_commitment_point,
 			locktime: self.funding_negotiation_context.funding_tx_locktime.to_consensus_u32(),
 			require_confirmed_inputs: None,
+			disable_channel_reserve: (self.funding.holder_selected_channel_reserve_satoshis == 0).then_some(()),
 		}
 	}
 
@@ -14364,7 +16009,7 @@ impl<SP: SignerProvider> PendingV2Channel<SP> {
 		fee_estimator: &LowerBoundedFeeEstimator<F>, entropy_source: &ES, signer_provider: &SP,
 		holder_node_id: PublicKey, counterparty_node_id: PublicKey, our_supported_features: &ChannelTypeFeatures,
 		their_features: &InitFeatures, msg: &msgs::OpenChannelV2,
-		user_id: u128, config: &UserConfig, current_chain_height: u32, logger: &L,
+		user_id: u128, config: &UserConfig, current_chain_height: u32, logger: &L, trusted_channel_features: Option<TrustedChannelFeatures>,
 	) -> Result<Self, ChannelError> {
 		// TODO(dual_funding): Take these as input once supported
 		let (our_funding_contribution, our_funding_contribution_sats) = (SignedAmount::ZERO, 0u64);
@@ -14373,9 +16018,16 @@ impl<SP: SignerProvider> PendingV2Channel<SP> {
 		let channel_value_satoshis =
 			our_funding_contribution_sats.saturating_add(msg.common_fields.funding_satoshis);
 		let counterparty_selected_channel_reserve_satoshis = get_v2_channel_reserve_satoshis(
-			channel_value_satoshis, msg.common_fields.dust_limit_satoshis);
+			channel_value_satoshis, MIN_CHAN_DUST_LIMIT_SATOSHIS, msg.disable_channel_reserve.is_some()
+		).map_err(|()| ChannelError::close(format!(
+			"The channel value {channel_value_satoshis} is smaller than our dust limit {MIN_CHAN_DUST_LIMIT_SATOSHIS}"
+		)))?;
+		let their_dust_limit_satoshis = msg.common_fields.dust_limit_satoshis;
 		let holder_selected_channel_reserve_satoshis = get_v2_channel_reserve_satoshis(
-			channel_value_satoshis, MIN_CHAN_DUST_LIMIT_SATOSHIS);
+			channel_value_satoshis, their_dust_limit_satoshis, trusted_channel_features.is_some_and(|f| f.is_0reserve())
+		).map_err(|()| ChannelError::close(format!(
+			"The channel value {channel_value_satoshis} is smaller than their dust limit {their_dust_limit_satoshis}"
+		)))?;
 
 		let channel_type = channel_type_from_open_channel(&msg.common_fields, our_supported_features)?;
 
@@ -14397,7 +16049,7 @@ impl<SP: SignerProvider> PendingV2Channel<SP> {
 			config,
 			current_chain_height,
 			logger,
-			false,
+			trusted_channel_features,
 			our_funding_contribution_sats,
 			counterparty_pubkeys,
 			channel_type,
@@ -14419,14 +16071,13 @@ impl<SP: SignerProvider> PendingV2Channel<SP> {
 			shared_funding_input: None,
 			our_funding_inputs: our_funding_inputs.clone(),
 			our_funding_outputs: Vec::new(),
-			change_script: None,
 		};
 		let shared_funding_output = TxOut {
 			value: Amount::from_sat(funding.get_value_satoshis()),
 			script_pubkey: funding.get_funding_redeemscript().to_p2wsh(),
 		};
 
-		let interactive_tx_constructor = Some(InteractiveTxConstructor::new(
+		let interactive_tx_constructor = Some(InteractiveTxConstructor::new_for_inbound(
 			InteractiveTxConstructorArgs {
 				entropy_source,
 				holder_node_id,
@@ -14434,16 +16085,12 @@ impl<SP: SignerProvider> PendingV2Channel<SP> {
 				channel_id: context.channel_id,
 				feerate_sat_per_kw: funding_negotiation_context.funding_feerate_sat_per_1000_weight,
 				funding_tx_locktime: funding_negotiation_context.funding_tx_locktime,
-				is_initiator: false,
 				inputs_to_contribute: our_funding_inputs,
 				shared_funding_input: None,
 				shared_funding_output: SharedOwnedOutput::new(shared_funding_output, our_funding_contribution_sats),
 				outputs_to_contribute: funding_negotiation_context.our_funding_outputs.clone(),
 			}
-		).map_err(|err| {
-			let reason = ClosureReason::ProcessingError { err: err.reason.to_string() };
-			ChannelError::Close((err.reason.to_string(), reason))
-		})?);
+		));
 
 		let unfunded_context = UnfundedChannelContext {
 			unfunded_channel_age_ticks: 0,
@@ -14488,10 +16135,10 @@ impl<SP: SignerProvider> PendingV2Channel<SP> {
 	/// [`msgs::AcceptChannelV2`]: crate::ln::msgs::AcceptChannelV2
 	#[allow(dead_code)] // TODO(dual_funding): Remove once V2 channels is enabled.
 	fn generate_accept_channel_v2_message(&self) -> msgs::AcceptChannelV2 {
-		let first_per_commitment_point = self.context.holder_signer.as_ref().get_per_commitment_point(
+		let first_per_commitment_point = self.context.holder_signer.get_per_commitment_point(
 			self.unfunded_context.transaction_number(), &self.context.secp_ctx)
 			.expect("TODO: async signing is not yet supported for commitment points in v2 channel establishment");
-		let second_per_commitment_point = self.context.holder_signer.as_ref().get_per_commitment_point(
+		let second_per_commitment_point = self.context.holder_signer.get_per_commitment_point(
 			self.unfunded_context.transaction_number() - 1, &self.context.secp_ctx)
 			.expect("TODO: async signing is not yet supported for commitment points in v2 channel establishment");
 		let keys = self.funding.get_holder_pubkeys();
@@ -14521,6 +16168,8 @@ impl<SP: SignerProvider> PendingV2Channel<SP> {
 				as u64,
 			second_per_commitment_point,
 			require_confirmed_inputs: None,
+			disable_channel_reserve: (self.funding.holder_selected_channel_reserve_satoshis == 0)
+				.then_some(()),
 		}
 	}
 
@@ -14646,14 +16295,9 @@ impl<SP: SignerProvider> Writeable for FundedChannel<SP> {
 			match channel_state {
 				ChannelState::AwaitingChannelReady(_) => {},
 				ChannelState::ChannelReady(_) => {
-					if self.quiescent_action.is_some() {
-						// If we're trying to get quiescent to do something, try again when we
-						// reconnect to the peer.
-						channel_state.set_awaiting_quiescence();
-					}
 					channel_state.clear_local_stfu_sent();
 					channel_state.clear_remote_stfu_sent();
-					if self.should_reset_pending_splice_state(false)
+					if self.should_reset_pending_splice_state(true)
 						|| !self.has_pending_splice_awaiting_signatures()
 					{
 						// We shouldn't be quiescent anymore upon reconnecting if:
@@ -14694,6 +16338,7 @@ impl<SP: SignerProvider> Writeable for FundedChannel<SP> {
 			}
 		}
 		let mut removed_htlc_attribution_data: Vec<&Option<AttributionData>> = Vec::new();
+		#[cfg_attr(not(test), allow(unused_mut))]
 		let mut inbound_committed_update_adds: Vec<&InboundUpdateAdd> = Vec::new();
 		(self.context.pending_inbound_htlcs.len() as u64 - dropped_inbound_htlcs).write(writer)?;
 		for htlc in self.context.pending_inbound_htlcs.iter() {
@@ -14714,9 +16359,10 @@ impl<SP: SignerProvider> Writeable for FundedChannel<SP> {
 					2u8.write(writer)?;
 					htlc_resolution.write(writer)?;
 				},
-				&InboundHTLCState::Committed { ref update_add_htlc } => {
+				&InboundHTLCState::Committed { update_add_htlc: ref _update_add } => {
 					3u8.write(writer)?;
-					inbound_committed_update_adds.push(update_add_htlc);
+					#[cfg(test)]
+					inbound_committed_update_adds.push(_update_add);
 				},
 				&InboundHTLCState::LocalRemoved(ref removal_reason) => {
 					4u8.write(writer)?;
@@ -14993,15 +16639,11 @@ impl<SP: SignerProvider> Writeable for FundedChannel<SP> {
 				None
 			};
 
-		let mut old_max_in_flight_percent_config = UserConfig::default().channel_handshake_config;
-		old_max_in_flight_percent_config.max_inbound_htlc_value_in_flight_percent_of_channel =
-			MAX_IN_FLIGHT_PERCENT_LEGACY;
-		let max_in_flight_msat = get_holder_max_htlc_value_in_flight_msat(
+		let legacy_max_in_flight_msat = get_legacy_default_holder_max_htlc_value_in_flight_msat(
 			self.funding.get_value_satoshis(),
-			&old_max_in_flight_percent_config,
 		);
 		let serialized_holder_htlc_max_in_flight =
-			if self.context.holder_max_htlc_value_in_flight_msat != max_in_flight_msat {
+			if self.context.holder_max_htlc_value_in_flight_msat != legacy_max_in_flight_msat {
 				Some(self.context.holder_max_htlc_value_in_flight_msat)
 			} else {
 				None
@@ -15031,6 +16673,11 @@ impl<SP: SignerProvider> Writeable for FundedChannel<SP> {
 		}
 		let is_manual_broadcast = Some(self.context.is_manual_broadcast);
 
+		// We prevent downgrades from 0.3 only in the case where the holder-selected reserve
+		// is 0, as we've had support for counterparty selected 0-reserves in prior
+		// releases.
+		let has_0reserve =
+			(self.funding.holder_selected_channel_reserve_satoshis == 0).then_some(());
 		let holder_commitment_point_previous_revoked =
 			self.holder_commitment_point.previous_revoked_point();
 		let holder_commitment_point_last_revoked =
@@ -15039,10 +16686,18 @@ impl<SP: SignerProvider> Writeable for FundedChannel<SP> {
 		let holder_commitment_point_next = self.holder_commitment_point.next_point();
 		let holder_commitment_point_pending_next = self.holder_commitment_point.pending_next_point;
 
-		// We don't have to worry about resetting the pending `FundingNegotiation` because we
-		// can only read `FundingNegotiation::AwaitingSignatures` variants anyway.
-		let pending_splice =
-			self.pending_splice.as_ref().filter(|_| !self.should_reset_pending_splice_state(false));
+		// Avoid writing any negotiations that are not at the signing stage yet, as they cannot be
+		// resumed on reestablishment, but keep any already-negotiated candidates.
+		let reset_funding_negotiation = self.should_reset_pending_splice_state(true);
+		let should_persist_pending_splice =
+			!reset_funding_negotiation || !self.negotiated_candidates().is_empty();
+		let pending_splice = should_persist_pending_splice
+			.then(|| ())
+			.and_then(|_| self.pending_splice.as_ref())
+			.map(|pending_funding| PendingFundingWriteable {
+				pending_funding,
+				reset_funding_negotiation,
+			});
 
 		let monitor_pending_tx_signatures =
 			self.context.monitor_pending_tx_signatures.then_some(());
@@ -15097,9 +16752,10 @@ impl<SP: SignerProvider> Writeable for FundedChannel<SP> {
 			(61, fulfill_attribution_data, optional_vec), // Added in 0.2
 			(63, holder_commitment_point_current, option), // Added in 0.2
 			(64, pending_splice, option), // Added in 0.2
-			(65, self.quiescent_action, option), // Added in 0.2
+			// 65 was previously used for quiescent_action
 			(67, pending_outbound_held_htlc_flags, optional_vec), // Added in 0.2
 			(69, holding_cell_held_htlc_flags, optional_vec), // Added in 0.2
+			(70, has_0reserve, option), // Added in 0.3 to prevent downgrades
 			(71, holder_commitment_point_previous_revoked, option), // Added in 0.3
 			(73, holder_commitment_point_last_revoked, option), // Added in 0.3
 			(75, inbound_committed_update_adds, optional_vec),
@@ -15427,11 +17083,9 @@ impl<'a, 'b, 'c, ES: EntropySource, SP: SignerProvider>
 		let mut holder_selected_channel_reserve_satoshis = Some(
 			get_legacy_default_holder_selected_channel_reserve_satoshis(channel_value_satoshis),
 		);
+
 		let mut holder_max_htlc_value_in_flight_msat =
-			Some(get_holder_max_htlc_value_in_flight_msat(
-				channel_value_satoshis,
-				&UserConfig::default().channel_handshake_config,
-			));
+			Some(get_legacy_default_holder_max_htlc_value_in_flight_msat(channel_value_satoshis));
 		// Prior to supporting channel type negotiation, all of our channels were static_remotekey
 		// only, so we default to that if none was written.
 		let mut channel_type = Some(ChannelTypeFeatures::only_static_remote_key());
@@ -15473,6 +17127,7 @@ impl<'a, 'b, 'c, ES: EntropySource, SP: SignerProvider>
 		let mut malformed_htlcs: Option<Vec<(u64, u16, [u8; 32])>> = None;
 		let mut monitor_pending_update_adds: Option<Vec<msgs::UpdateAddHTLC>> = None;
 
+		let mut _has_0reserve: Option<()> = None;
 		let mut holder_commitment_point_previous_revoked_opt: Option<PublicKey> = None;
 		let mut holder_commitment_point_last_revoked_opt: Option<PublicKey> = None;
 		let mut holder_commitment_point_current_opt: Option<PublicKey> = None;
@@ -15487,7 +17142,6 @@ impl<'a, 'b, 'c, ES: EntropySource, SP: SignerProvider>
 		let mut minimum_depth_override: Option<u32> = None;
 
 		let mut pending_splice: Option<PendingFunding> = None;
-		let mut quiescent_action = None;
 
 		let mut pending_outbound_held_htlc_flags_opt: Option<Vec<Option<()>>> = None;
 		let mut holding_cell_held_htlc_flags_opt: Option<Vec<Option<()>>> = None;
@@ -15541,9 +17195,10 @@ impl<'a, 'b, 'c, ES: EntropySource, SP: SignerProvider>
 			(61, fulfill_attribution_data, optional_vec), // Added in 0.2
 			(63, holder_commitment_point_current_opt, option), // Added in 0.2
 			(64, pending_splice, option), // Added in 0.2
-			(65, quiescent_action, upgradable_option), // Added in 0.2
+			// 65 quiescent_action: Added in 0.2; removed in 0.3
 			(67, pending_outbound_held_htlc_flags_opt, optional_vec), // Added in 0.2
 			(69, holding_cell_held_htlc_flags_opt, optional_vec), // Added in 0.2
+			(70, _has_0reserve, option), // Added in 0.3 to prevent downgrades
 			(71, holder_commitment_point_previous_revoked_opt, option), // Added in 0.3
 			(73, holder_commitment_point_last_revoked_opt, option), // Added in 0.3
 			(75, inbound_committed_update_adds_opt, optional_vec),
@@ -15875,9 +17530,9 @@ impl<'a, 'b, 'c, ES: EntropySource, SP: SignerProvider>
 					.unwrap(),
 
 				#[cfg(debug_assertions)]
-				holder_max_commitment_tx_output: Mutex::new((0, 0)),
+				holder_prev_commitment_tx_balance: Mutex::new((0, 0)),
 				#[cfg(debug_assertions)]
-				counterparty_max_commitment_tx_output: Mutex::new((0, 0)),
+				counterparty_prev_commitment_tx_balance: Mutex::new((0, 0)),
 
 				#[cfg(any(test, fuzzing))]
 				next_local_fee: Mutex::new(PredictedNextFee::default()),
@@ -15910,7 +17565,7 @@ impl<'a, 'b, 'c, ES: EntropySource, SP: SignerProvider>
 
 				latest_monitor_update_id,
 
-				holder_signer: ChannelSignerType::Ecdsa(holder_signer),
+				holder_signer,
 				shutdown_scriptpubkey,
 				destination_script,
 
@@ -15982,6 +17637,7 @@ impl<'a, 'b, 'c, ES: EntropySource, SP: SignerProvider>
 				announcement_sigs,
 
 				workaround_lnd_bug_4006: None,
+				funding_locked_txid_sent_in_reestablish: None,
 				sent_message_awaiting_response: None,
 
 				latest_inbound_scid_alias,
@@ -16006,16 +17662,16 @@ impl<'a, 'b, 'c, ES: EntropySource, SP: SignerProvider>
 			},
 			holder_commitment_point,
 			pending_splice,
-			quiescent_action,
+			quiescent_action: None,
 		})
 	}
 }
 
 fn duration_since_epoch() -> Option<Duration> {
-	#[cfg(not(feature = "std"))]
+	#[cfg(any(not(feature = "std"), fuzzing))]
 	let now = None;
 
-	#[cfg(feature = "std")]
+	#[cfg(all(feature = "std", not(fuzzing)))]
 	let now = Some(
 		std::time::SystemTime::now()
 			.duration_since(std::time::SystemTime::UNIX_EPOCH)
@@ -16040,28 +17696,26 @@ pub(crate) fn hold_time_since(send_timestamp: Option<Duration>) -> Option<u32> {
 mod tests {
 	use crate::chain::chaininterface::LowerBoundedFeeEstimator;
 	use crate::chain::transaction::OutPoint;
-	use crate::chain::BestBlock;
-	use crate::ln::chan_utils::{self, commit_tx_fee_sat, ChannelTransactionParameters};
+	use crate::chain::BlockLocator;
+	use crate::ln::chan_utils::{self, commit_tx_fee_sat};
 	use crate::ln::channel::{
-		AwaitingChannelReadyFlags, ChannelState, FundedChannel, HTLCCandidate, HTLCInitiator,
-		HTLCUpdateAwaitingACK, InboundHTLCOutput, InboundHTLCState, InboundUpdateAdd,
-		InboundV1Channel, OutboundHTLCOutput, OutboundHTLCState, OutboundV1Channel,
-	};
-	use crate::ln::channel::{
-		MAX_FUNDING_SATOSHIS_NO_WUMBO, MIN_THEIR_CHAN_RESERVE_SATOSHIS,
-		TOTAL_BITCOIN_SUPPLY_SATOSHIS,
+		AwaitingChannelReadyFlags, ChannelState, FundedChannel, HTLCUpdateAwaitingACK,
+		InboundHTLCOutput, InboundHTLCState, InboundUpdateAdd, InboundV1Channel,
+		OutboundHTLCOutput, OutboundHTLCState, OutboundV1Channel, WithChannelContext,
+		MIN_THEIR_CHAN_RESERVE_SATOSHIS,
 	};
 	use crate::ln::channel_keys::{RevocationBasepoint, RevocationKey};
-	use crate::ln::channelmanager::{self, HTLCSource, PaymentId};
-	use crate::ln::funding::FundingTxInput;
+	use crate::ln::channelmanager::{self, HTLCSource, PaymentId, TrustedChannelFeatures};
 	use crate::ln::msgs;
 	use crate::ln::msgs::{ChannelUpdate, UnsignedChannelUpdate, MAX_VALUE_MSAT};
 	use crate::ln::onion_utils::{AttributionData, LocalHTLCFailureReason};
 	use crate::ln::script::ShutdownScript;
 	use crate::prelude::*;
 	use crate::routing::router::{Path, RouteHop};
+	use crate::sign::tx_builder::HTLCAmountDirection;
 	#[cfg(ldk_test_vectors)]
 	use crate::sign::{ChannelSigner, EntropySource, InMemorySigner, SignerProvider};
+	#[cfg(ldk_test_vectors)]
 	use crate::sync::Mutex;
 	#[cfg(ldk_test_vectors)]
 	use crate::types::features::ChannelTypeFeatures;
@@ -16085,7 +17739,7 @@ mod tests {
 	use bitcoin::secp256k1::{ecdsa::Signature, Secp256k1};
 	use bitcoin::secp256k1::{PublicKey, SecretKey};
 	use bitcoin::transaction::{Transaction, TxOut, Version};
-	use bitcoin::{ScriptBuf, WPubkeyHash, WitnessProgram, WitnessVersion};
+	use bitcoin::{WitnessProgram, WitnessVersion};
 	use std::cmp;
 
 	fn dummy_inbound_update_add() -> InboundUpdateAdd {
@@ -16106,15 +17760,6 @@ mod tests {
 		assert!(ChannelState::ChannelReady(ChannelReadyFlags::new()) < ChannelState::ShutdownComplete);
 	}
 
-	#[test]
-	fn test_max_funding_satoshis_no_wumbo() {
-		assert_eq!(TOTAL_BITCOIN_SUPPLY_SATOSHIS, 21_000_000 * 100_000_000);
-		assert!(
-			MAX_FUNDING_SATOSHIS_NO_WUMBO <= TOTAL_BITCOIN_SUPPLY_SATOSHIS,
-			"MAX_FUNDING_SATOSHIS_NO_WUMBO is greater than all satoshis in existence"
-		);
-	}
-
 	#[cfg(ldk_test_vectors)]
 	struct Keys {
 		signer: crate::sign::InMemorySigner,
@@ -16130,8 +17775,6 @@ mod tests {
 	#[cfg(ldk_test_vectors)]
 	impl SignerProvider for Keys {
 		type EcdsaSigner = InMemorySigner;
-		#[cfg(taproot)]
-		type TaprootSigner = InMemorySigner;
 
 		fn generate_channel_keys_id(&self, _inbound: bool, _user_channel_id: u128) -> [u8; 32] {
 			self.signer.channel_keys_id()
@@ -16205,6 +17848,7 @@ mod tests {
 			42,
 			None,
 			&logger,
+			None,
 		);
 		match res {
 			Err(APIError::IncompatibleShutdownScript { script }) => {
@@ -16231,7 +17875,7 @@ mod tests {
 
 		let node_a_node_id = PublicKey::from_secret_key(&secp_ctx, &SecretKey::from_slice(&[42; 32]).unwrap());
 		let config = UserConfig::default();
-		let mut node_a_chan = OutboundV1Channel::<&TestKeysInterface>::new(&bounded_fee_estimator, &&keys_provider, &&keys_provider, node_a_node_id, &channelmanager::provided_init_features(&config), 10000000, 100000, 42, &config, 0, 42, None, &logger).unwrap();
+		let mut node_a_chan = OutboundV1Channel::<&TestKeysInterface>::new(&bounded_fee_estimator, &&keys_provider, &&keys_provider, node_a_node_id, &channelmanager::provided_init_features(&config), 10000000, 100000, 42, &config, 0, 42, None, &logger, None).unwrap();
 
 		// Now change the fee so we can check that the fee in the open_channel message is the
 		// same as the old fee.
@@ -16252,7 +17896,7 @@ mod tests {
 		let network = Network::Testnet;
 		let keys_provider = TestKeysInterface::new(&seed, network);
 		let logger = TestLogger::new();
-		let best_block = BestBlock::from_network(network);
+		let best_block = BlockLocator::from_network(network);
 
 		// Go through the flow of opening a channel between two nodes, making sure
 		// they have different dust limits.
@@ -16261,13 +17905,13 @@ mod tests {
 		let node_b_node_id = PublicKey::from_secret_key(&secp_ctx, &SecretKey::from_slice(&[42; 32]).unwrap());
 		let mut config = UserConfig::default();
 		config.channel_handshake_config.negotiate_anchors_zero_fee_htlc_tx = false;
-		let mut node_a_chan = OutboundV1Channel::<&TestKeysInterface>::new(&feeest, &&keys_provider, &&keys_provider, node_b_node_id, &channelmanager::provided_init_features(&config), 10000000, 100000, 42, &config, 0, 42, None, &logger).unwrap();
+		let mut node_a_chan = OutboundV1Channel::<&TestKeysInterface>::new(&feeest, &&keys_provider, &&keys_provider, node_b_node_id, &channelmanager::provided_init_features(&config), 10_000_000, 100_000_000, 42, &config, 0, 42, None, &logger, None).unwrap();
 
 		// Create Node B's channel by receiving Node A's open_channel message
 		// Make sure A's dust limit is as we expect.
 		let open_channel_msg = node_a_chan.get_open_channel(ChainHash::using_genesis_block(network), &&logger).unwrap();
 		let node_b_node_id = PublicKey::from_secret_key(&secp_ctx, &SecretKey::from_slice(&[7; 32]).unwrap());
-		let mut node_b_chan = InboundV1Channel::<&TestKeysInterface>::new(&feeest, &&keys_provider, &&keys_provider, node_b_node_id, &channelmanager::provided_channel_type_features(&config), &channelmanager::provided_init_features(&config), &open_channel_msg, 7, &config, 0, &&logger, /*is_0conf=*/false).unwrap();
+		let mut node_b_chan = InboundV1Channel::<&TestKeysInterface>::new(&feeest, &&keys_provider, &&keys_provider, node_b_node_id, &channelmanager::provided_channel_type_features(&config), &channelmanager::provided_init_features(&config), &open_channel_msg, 7, &config, 0, &&logger, None).unwrap();
 
 		// Node B --> Node A: accept channel, explicitly setting B's dust limit.
 		let mut accept_channel_msg = node_b_chan.accept_inbound_channel(&&logger).unwrap();
@@ -16320,8 +17964,8 @@ mod tests {
 
 		// Make sure when Node A calculates their local commitment transaction, none of the HTLCs pass
 		// the dust limit check.
-		let htlc_candidate = HTLCCandidate::new(htlc_amount_msat, HTLCInitiator::LocalOffered);
-		let local_commit_tx_fee = node_a_chan.context.next_local_commit_tx_fee_msat(&node_a_chan.funding, htlc_candidate, None);
+		let htlc_candidate = HTLCAmountDirection { amount_msat: htlc_amount_msat, outbound: true };
+		let local_commit_tx_fee = node_a_chan.context.get_next_local_commitment_stats(&node_a_chan.funding, Some(htlc_candidate), false, 0, node_a_chan.context.feerate_per_kw, false, None).unwrap().0.commitment_stats.commit_tx_fee_sat * 1000;
 		let local_commit_fee_0_htlcs = commit_tx_fee_sat(node_a_chan.context.feerate_per_kw, 0, node_a_chan.funding.get_channel_type()) * 1000;
 		assert_eq!(local_commit_tx_fee, local_commit_fee_0_htlcs);
 
@@ -16329,15 +17973,15 @@ mod tests {
 		// of the HTLCs are seen to be above the dust limit.
 		node_a_chan.funding.channel_transaction_parameters.is_outbound_from_holder = false;
 		let remote_commit_fee_3_htlcs = commit_tx_fee_sat(node_a_chan.context.feerate_per_kw, 3, node_a_chan.funding.get_channel_type()) * 1000;
-		let htlc_candidate = HTLCCandidate::new(htlc_amount_msat, HTLCInitiator::LocalOffered);
-		let remote_commit_tx_fee = node_a_chan.context.next_remote_commit_tx_fee_msat(&node_a_chan.funding, Some(htlc_candidate), None);
+		let htlc_candidate = HTLCAmountDirection { amount_msat: htlc_amount_msat, outbound: true };
+		let remote_commit_tx_fee = node_a_chan.context.get_next_remote_commitment_stats(&node_a_chan.funding, Some(htlc_candidate), false, 0, node_a_chan.context.feerate_per_kw, false, None).unwrap().0.commitment_stats.commit_tx_fee_sat * 1000;
 		assert_eq!(remote_commit_tx_fee, remote_commit_fee_3_htlcs);
 	}
 
 	#[test]
 	#[rustfmt::skip]
 	fn test_timeout_vs_success_htlc_dust_limit() {
-		// Make sure that when `next_remote_commit_tx_fee_msat` and `next_local_commit_tx_fee_msat`
+		// Make sure that when `get_next_local/remote_commitment_stats`
 		// calculate the real dust limits for HTLCs (i.e. the dust limit given by the counterparty
 		// *plus* the fees paid for the HTLC) they don't swap `HTLC_SUCCESS_TX_WEIGHT` for
 		// `HTLC_TIMEOUT_TX_WEIGHT`, and vice versa.
@@ -16352,7 +17996,8 @@ mod tests {
 		let node_id = PublicKey::from_secret_key(&secp_ctx, &SecretKey::from_slice(&[42; 32]).unwrap());
 		let mut config = UserConfig::default();
 		config.channel_handshake_config.negotiate_anchors_zero_fee_htlc_tx = false;
-		let mut chan = OutboundV1Channel::<&TestKeysInterface>::new(&fee_est, &&keys_provider, &&keys_provider, node_id, &channelmanager::provided_init_features(&config), 10000000, 100000, 42, &config, 0, 42, None, &logger).unwrap();
+		let mut chan = OutboundV1Channel::<&TestKeysInterface>::new(&fee_est, &&keys_provider, &&keys_provider, node_id, &channelmanager::provided_init_features(&config), 10_000_000, 100_000_000, 42, &config, 0, 42, None, &logger, None).unwrap();
+		chan.context.counterparty_max_htlc_value_in_flight_msat = 1_000_000_000;
 
 		let commitment_tx_fee_0_htlcs = commit_tx_fee_sat(chan.context.feerate_per_kw, 0, chan.funding.get_channel_type()) * 1000;
 		let commitment_tx_fee_1_htlc = commit_tx_fee_sat(chan.context.feerate_per_kw, 1, chan.funding.get_channel_type()) * 1000;
@@ -16363,28 +18008,28 @@ mod tests {
 		// If HTLC_SUCCESS_TX_WEIGHT and HTLC_TIMEOUT_TX_WEIGHT were swapped: then this HTLC would be
 		// counted as dust when it shouldn't be.
 		let htlc_amt_above_timeout = (htlc_timeout_tx_fee_sat + chan.context.holder_dust_limit_satoshis + 1) * 1000;
-		let htlc_candidate = HTLCCandidate::new(htlc_amt_above_timeout, HTLCInitiator::LocalOffered);
-		let commitment_tx_fee = chan.context.next_local_commit_tx_fee_msat(&chan.funding, htlc_candidate, None);
+		let htlc_candidate = HTLCAmountDirection { amount_msat: htlc_amt_above_timeout, outbound: true };
+		let commitment_tx_fee = chan.context.get_next_local_commitment_stats(&chan.funding, Some(htlc_candidate), false, 0, chan.context.feerate_per_kw, false, None).unwrap().0.commitment_stats.commit_tx_fee_sat * 1000;
 		assert_eq!(commitment_tx_fee, commitment_tx_fee_1_htlc);
 
 		// If swapped: this HTLC would be counted as non-dust when it shouldn't be.
 		let dust_htlc_amt_below_success = (htlc_success_tx_fee_sat + chan.context.holder_dust_limit_satoshis - 1) * 1000;
-		let htlc_candidate = HTLCCandidate::new(dust_htlc_amt_below_success, HTLCInitiator::RemoteOffered);
-		let commitment_tx_fee = chan.context.next_local_commit_tx_fee_msat(&chan.funding, htlc_candidate, None);
+		let htlc_candidate = HTLCAmountDirection { amount_msat: dust_htlc_amt_below_success, outbound: false };
+		let commitment_tx_fee = chan.context.get_next_local_commitment_stats(&chan.funding, Some(htlc_candidate), false, 0, chan.context.feerate_per_kw, false, None).unwrap().0.commitment_stats.commit_tx_fee_sat * 1000;
 		assert_eq!(commitment_tx_fee, commitment_tx_fee_0_htlcs);
 
 		chan.funding.channel_transaction_parameters.is_outbound_from_holder = false;
 
 		// If swapped: this HTLC would be counted as non-dust when it shouldn't be.
 		let dust_htlc_amt_above_timeout = (htlc_timeout_tx_fee_sat + chan.context.counterparty_dust_limit_satoshis + 1) * 1000;
-		let htlc_candidate = HTLCCandidate::new(dust_htlc_amt_above_timeout, HTLCInitiator::LocalOffered);
-		let commitment_tx_fee = chan.context.next_remote_commit_tx_fee_msat(&chan.funding, Some(htlc_candidate), None);
+		let htlc_candidate = HTLCAmountDirection { amount_msat: dust_htlc_amt_above_timeout, outbound: true };
+		let commitment_tx_fee = chan.context.get_next_remote_commitment_stats(&chan.funding, Some(htlc_candidate), false, 0, chan.context.feerate_per_kw, false, None).unwrap().0.commitment_stats.commit_tx_fee_sat * 1000;
 		assert_eq!(commitment_tx_fee, commitment_tx_fee_0_htlcs);
 
 		// If swapped: this HTLC would be counted as dust when it shouldn't be.
 		let htlc_amt_below_success = (htlc_success_tx_fee_sat + chan.context.counterparty_dust_limit_satoshis - 1) * 1000;
-		let htlc_candidate = HTLCCandidate::new(htlc_amt_below_success, HTLCInitiator::RemoteOffered);
-		let commitment_tx_fee = chan.context.next_remote_commit_tx_fee_msat(&chan.funding, Some(htlc_candidate), None);
+		let htlc_candidate = HTLCAmountDirection { amount_msat: htlc_amt_below_success, outbound: false };
+		let commitment_tx_fee = chan.context.get_next_remote_commitment_stats(&chan.funding, Some(htlc_candidate), false, 0, chan.context.feerate_per_kw, false, None).unwrap().0.commitment_stats.commit_tx_fee_sat * 1000;
 		assert_eq!(commitment_tx_fee, commitment_tx_fee_1_htlc);
 	}
 
@@ -16397,7 +18042,7 @@ mod tests {
 		let secp_ctx = Secp256k1::new();
 		let seed = [42; 32];
 		let network = Network::Testnet;
-		let best_block = BestBlock::from_network(network);
+		let best_block = BlockLocator::from_network(network);
 		let chain_hash = ChainHash::using_genesis_block(network);
 		let keys_provider = TestKeysInterface::new(&seed, network);
 
@@ -16406,12 +18051,12 @@ mod tests {
 		// Create Node A's channel pointing to Node B's pubkey
 		let node_b_node_id = PublicKey::from_secret_key(&secp_ctx, &SecretKey::from_slice(&[42; 32]).unwrap());
 		let config = UserConfig::default();
-		let mut node_a_chan = OutboundV1Channel::<&TestKeysInterface>::new(&feeest, &&keys_provider, &&keys_provider, node_b_node_id, &channelmanager::provided_init_features(&config), 10000000, 100000, 42, &config, 0, 42, None, &logger).unwrap();
+		let mut node_a_chan = OutboundV1Channel::<&TestKeysInterface>::new(&feeest, &&keys_provider, &&keys_provider, node_b_node_id, &channelmanager::provided_init_features(&config), 10000000, 100000, 42, &config, 0, 42, None, &logger, None).unwrap();
 
 		// Create Node B's channel by receiving Node A's open_channel message
 		let open_channel_msg = node_a_chan.get_open_channel(chain_hash, &&logger).unwrap();
 		let node_b_node_id = PublicKey::from_secret_key(&secp_ctx, &SecretKey::from_slice(&[7; 32]).unwrap());
-		let mut node_b_chan = InboundV1Channel::<&TestKeysInterface>::new(&feeest, &&keys_provider, &&keys_provider, node_b_node_id, &channelmanager::provided_channel_type_features(&config), &channelmanager::provided_init_features(&config), &open_channel_msg, 7, &config, 0, &&logger, /*is_0conf=*/false).unwrap();
+		let mut node_b_chan = InboundV1Channel::<&TestKeysInterface>::new(&feeest, &&keys_provider, &&keys_provider, node_b_node_id, &channelmanager::provided_channel_type_features(&config), &channelmanager::provided_init_features(&config), &open_channel_msg, 7, &config, 0, &&logger, None).unwrap();
 
 		// Node B --> Node A: accept channel
 		let accept_channel_msg = node_b_chan.accept_inbound_channel(&&logger).unwrap();
@@ -16448,8 +18093,13 @@ mod tests {
 	}
 
 	#[test]
-	#[rustfmt::skip]
 	fn test_configured_holder_max_htlc_value_in_flight() {
+		do_test_configured_holder_max_htlc_value_in_flight(true);
+		do_test_configured_holder_max_htlc_value_in_flight(false);
+	}
+
+	#[rustfmt::skip]
+	fn do_test_configured_holder_max_htlc_value_in_flight(announce_channel: bool) {
 		let test_est = TestFeeEstimator::new(15000);
 		let feeest = LowerBoundedFeeEstimator::new(&test_est);
 		let logger = TestLogger::new();
@@ -16461,23 +18111,59 @@ mod tests {
 		let inbound_node_id = PublicKey::from_secret_key(&secp_ctx, &SecretKey::from_slice(&[7; 32]).unwrap());
 
 		let mut config_2_percent = UserConfig::default();
-		config_2_percent.channel_handshake_config.max_inbound_htlc_value_in_flight_percent_of_channel = 2;
+		config_2_percent.channel_handshake_config.announce_for_forwarding = announce_channel;
+		if announce_channel {
+			config_2_percent
+				.channel_handshake_config
+				.announced_channel_max_inbound_htlc_value_in_flight_percentage = 2;
+		} else {
+			config_2_percent
+				.channel_handshake_config
+				.unannounced_channel_max_inbound_htlc_value_in_flight_percentage = 2;
+		}
 		let mut config_99_percent = UserConfig::default();
-		config_99_percent.channel_handshake_config.max_inbound_htlc_value_in_flight_percent_of_channel = 99;
+		config_99_percent.channel_handshake_config.announce_for_forwarding = announce_channel;
+		if announce_channel {
+			config_99_percent
+				.channel_handshake_config
+				.announced_channel_max_inbound_htlc_value_in_flight_percentage = 99;
+		} else {
+			config_99_percent
+				.channel_handshake_config
+				.unannounced_channel_max_inbound_htlc_value_in_flight_percentage = 99;
+		}
 		let mut config_0_percent = UserConfig::default();
-		config_0_percent.channel_handshake_config.max_inbound_htlc_value_in_flight_percent_of_channel = 0;
+		config_0_percent.channel_handshake_config.announce_for_forwarding = announce_channel;
+		if announce_channel {
+			config_0_percent
+				.channel_handshake_config
+				.announced_channel_max_inbound_htlc_value_in_flight_percentage = 0;
+		} else {
+			config_0_percent
+				.channel_handshake_config
+				.unannounced_channel_max_inbound_htlc_value_in_flight_percentage = 0;
+		}
 		let mut config_101_percent = UserConfig::default();
-		config_101_percent.channel_handshake_config.max_inbound_htlc_value_in_flight_percent_of_channel = 101;
+		config_101_percent.channel_handshake_config.announce_for_forwarding = announce_channel;
+		if announce_channel {
+			config_101_percent
+				.channel_handshake_config
+				.announced_channel_max_inbound_htlc_value_in_flight_percentage = 101;
+		} else {
+			config_101_percent
+				.channel_handshake_config
+				.unannounced_channel_max_inbound_htlc_value_in_flight_percentage = 101;
+		}
 
 		// Test that `OutboundV1Channel::new` creates a channel with the correct value for
 		// `holder_max_htlc_value_in_flight_msat`, when configured with a valid percentage value,
 		// which is set to the lower bound + 1 (2%) of the `channel_value`.
-		let mut chan_1 = OutboundV1Channel::<&TestKeysInterface>::new(&feeest, &&keys_provider, &&keys_provider, outbound_node_id, &channelmanager::provided_init_features(&config_2_percent), 10000000, 100000, 42, &config_2_percent, 0, 42, None, &logger).unwrap();
+		let mut chan_1 = OutboundV1Channel::<&TestKeysInterface>::new(&feeest, &&keys_provider, &&keys_provider, outbound_node_id, &channelmanager::provided_init_features(&config_2_percent), 10000000, 100000, 42, &config_2_percent, 0, 42, None, &logger, None).unwrap();
 		let chan_1_value_msat = chan_1.funding.get_value_satoshis() * 1000;
 		assert_eq!(chan_1.context.holder_max_htlc_value_in_flight_msat, (chan_1_value_msat as f64 * 0.02) as u64);
 
 		// Test with the upper bound - 1 of valid values (99%).
-		let chan_2 = OutboundV1Channel::<&TestKeysInterface>::new(&feeest, &&keys_provider, &&keys_provider, outbound_node_id, &channelmanager::provided_init_features(&config_99_percent), 10000000, 100000, 42, &config_99_percent, 0, 42, None, &logger).unwrap();
+		let chan_2 = OutboundV1Channel::<&TestKeysInterface>::new(&feeest, &&keys_provider, &&keys_provider, outbound_node_id, &channelmanager::provided_init_features(&config_99_percent), 10000000, 100000, 42, &config_99_percent, 0, 42, None, &logger, None).unwrap();
 		let chan_2_value_msat = chan_2.funding.get_value_satoshis() * 1000;
 		assert_eq!(chan_2.context.holder_max_htlc_value_in_flight_msat, (chan_2_value_msat as f64 * 0.99) as u64);
 
@@ -16486,38 +18172,38 @@ mod tests {
 		// Test that `InboundV1Channel::new` creates a channel with the correct value for
 		// `holder_max_htlc_value_in_flight_msat`, when configured with a valid percentage value,
 		// which is set to the lower bound - 1 (2%) of the `channel_value`.
-		let chan_3 = InboundV1Channel::<&TestKeysInterface>::new(&feeest, &&keys_provider, &&keys_provider, inbound_node_id, &channelmanager::provided_channel_type_features(&config_2_percent), &channelmanager::provided_init_features(&config_2_percent), &chan_1_open_channel_msg, 7, &config_2_percent, 0, &&logger, /*is_0conf=*/false).unwrap();
+		let chan_3 = InboundV1Channel::<&TestKeysInterface>::new(&feeest, &&keys_provider, &&keys_provider, inbound_node_id, &channelmanager::provided_channel_type_features(&config_2_percent), &channelmanager::provided_init_features(&config_2_percent), &chan_1_open_channel_msg, 7, &config_2_percent, 0, &&logger, None).unwrap();
 		let chan_3_value_msat = chan_3.funding.get_value_satoshis() * 1000;
 		assert_eq!(chan_3.context.holder_max_htlc_value_in_flight_msat, (chan_3_value_msat as f64 * 0.02) as u64);
 
 		// Test with the upper bound - 1 of valid values (99%).
-		let chan_4 = InboundV1Channel::<&TestKeysInterface>::new(&feeest, &&keys_provider, &&keys_provider, inbound_node_id, &channelmanager::provided_channel_type_features(&config_99_percent), &channelmanager::provided_init_features(&config_99_percent), &chan_1_open_channel_msg, 7, &config_99_percent, 0, &&logger, /*is_0conf=*/false).unwrap();
+		let chan_4 = InboundV1Channel::<&TestKeysInterface>::new(&feeest, &&keys_provider, &&keys_provider, inbound_node_id, &channelmanager::provided_channel_type_features(&config_99_percent), &channelmanager::provided_init_features(&config_99_percent), &chan_1_open_channel_msg, 7, &config_99_percent, 0, &&logger, None).unwrap();
 		let chan_4_value_msat = chan_4.funding.get_value_satoshis() * 1000;
 		assert_eq!(chan_4.context.holder_max_htlc_value_in_flight_msat, (chan_4_value_msat as f64 * 0.99) as u64);
 
 		// Test that `OutboundV1Channel::new` uses the lower bound of the configurable percentage values (1%)
-		// if `max_inbound_htlc_value_in_flight_percent_of_channel` is set to a value less than 1.
-		let chan_5 = OutboundV1Channel::<&TestKeysInterface>::new(&feeest, &&keys_provider, &&keys_provider, outbound_node_id, &channelmanager::provided_init_features(&config_0_percent), 10000000, 100000, 42, &config_0_percent, 0, 42, None, &logger).unwrap();
+		// if `(un)announced_channel_max_inbound_htlc_value_in_flight_percentage` is set to a value less than 1.
+		let chan_5 = OutboundV1Channel::<&TestKeysInterface>::new(&feeest, &&keys_provider, &&keys_provider, outbound_node_id, &channelmanager::provided_init_features(&config_0_percent), 10000000, 100000, 42, &config_0_percent, 0, 42, None, &logger, None).unwrap();
 		let chan_5_value_msat = chan_5.funding.get_value_satoshis() * 1000;
 		assert_eq!(chan_5.context.holder_max_htlc_value_in_flight_msat, (chan_5_value_msat as f64 * 0.01) as u64);
 
 		// Test that `OutboundV1Channel::new` uses the upper bound of the configurable percentage values
-		// (100%) if `max_inbound_htlc_value_in_flight_percent_of_channel` is set to a larger value
+		// (100%) if `(un)announced_channel_max_inbound_htlc_value_in_flight_percentage` is set to a larger value
 		// than 100.
-		let chan_6 = OutboundV1Channel::<&TestKeysInterface>::new(&feeest, &&keys_provider, &&keys_provider, outbound_node_id, &channelmanager::provided_init_features(&config_101_percent), 10000000, 100000, 42, &config_101_percent, 0, 42, None, &logger).unwrap();
+		let chan_6 = OutboundV1Channel::<&TestKeysInterface>::new(&feeest, &&keys_provider, &&keys_provider, outbound_node_id, &channelmanager::provided_init_features(&config_101_percent), 10000000, 100000, 42, &config_101_percent, 0, 42, None, &logger, None).unwrap();
 		let chan_6_value_msat = chan_6.funding.get_value_satoshis() * 1000;
 		assert_eq!(chan_6.context.holder_max_htlc_value_in_flight_msat, chan_6_value_msat);
 
 		// Test that `InboundV1Channel::new` uses the lower bound of the configurable percentage values (1%)
-		// if `max_inbound_htlc_value_in_flight_percent_of_channel` is set to a value less than 1.
-		let chan_7 = InboundV1Channel::<&TestKeysInterface>::new(&feeest, &&keys_provider, &&keys_provider, inbound_node_id, &channelmanager::provided_channel_type_features(&config_0_percent), &channelmanager::provided_init_features(&config_0_percent), &chan_1_open_channel_msg, 7, &config_0_percent, 0, &&logger, /*is_0conf=*/false).unwrap();
+		// if `(un)announced_channel_max_inbound_htlc_value_in_flight_percentage` is set to a value less than 1.
+		let chan_7 = InboundV1Channel::<&TestKeysInterface>::new(&feeest, &&keys_provider, &&keys_provider, inbound_node_id, &channelmanager::provided_channel_type_features(&config_0_percent), &channelmanager::provided_init_features(&config_0_percent), &chan_1_open_channel_msg, 7, &config_0_percent, 0, &&logger, None).unwrap();
 		let chan_7_value_msat = chan_7.funding.get_value_satoshis() * 1000;
 		assert_eq!(chan_7.context.holder_max_htlc_value_in_flight_msat, (chan_7_value_msat as f64 * 0.01) as u64);
 
 		// Test that `InboundV1Channel::new` uses the upper bound of the configurable percentage values
-		// (100%) if `max_inbound_htlc_value_in_flight_percent_of_channel` is set to a larger value
+		// (100%) if `(un)announced_channel_max_inbound_htlc_value_in_flight_percentage` is set to a larger value
 		// than 100.
-		let chan_8 = InboundV1Channel::<&TestKeysInterface>::new(&feeest, &&keys_provider, &&keys_provider, inbound_node_id, &channelmanager::provided_channel_type_features(&config_101_percent), &channelmanager::provided_init_features(&config_101_percent), &chan_1_open_channel_msg, 7, &config_101_percent, 0, &&logger, /*is_0conf=*/false).unwrap();
+		let chan_8 = InboundV1Channel::<&TestKeysInterface>::new(&feeest, &&keys_provider, &&keys_provider, inbound_node_id, &channelmanager::provided_channel_type_features(&config_101_percent), &channelmanager::provided_init_features(&config_101_percent), &chan_1_open_channel_msg, 7, &config_101_percent, 0, &&logger, None).unwrap();
 		let chan_8_value_msat = chan_8.funding.get_value_satoshis() * 1000;
 		assert_eq!(chan_8.context.holder_max_htlc_value_in_flight_msat, chan_8_value_msat);
 	}
@@ -16543,6 +18229,10 @@ mod tests {
 		// to channel value
 		test_self_and_counterparty_channel_reserve(10_000_000, 0.50, 0.50);
 		test_self_and_counterparty_channel_reserve(10_000_000, 0.60, 0.50);
+
+		// Make sure we correctly handle reserves greater than the channel value
+		test_self_and_counterparty_channel_reserve(100_000, 1.1, 0.30);
+		test_self_and_counterparty_channel_reserve(100_000, 0.30, 1.1);
 	}
 
 	#[rustfmt::skip]
@@ -16560,9 +18250,21 @@ mod tests {
 
 		let mut outbound_node_config = UserConfig::default();
 		outbound_node_config.channel_handshake_config.their_channel_reserve_proportional_millionths = (outbound_selected_channel_reserve_perc * 1_000_000.0) as u32;
-		let mut chan = OutboundV1Channel::<&TestKeysInterface>::new(&&fee_est, &&keys_provider, &&keys_provider, outbound_node_id, &channelmanager::provided_init_features(&outbound_node_config), channel_value_satoshis, 100_000, 42, &outbound_node_config, 0, 42, None, &logger).unwrap();
+		let mut chan = OutboundV1Channel::<&TestKeysInterface>::new(&&fee_est, &&keys_provider, &&keys_provider, outbound_node_id, &channelmanager::provided_init_features(&outbound_node_config), channel_value_satoshis, 100_000, 42, &outbound_node_config, 0, 42, None, &logger, None).unwrap();
 
-		let expected_outbound_selected_chan_reserve = cmp::max(MIN_THEIR_CHAN_RESERVE_SATOSHIS, (chan.funding.get_value_satoshis() as f64 * outbound_selected_channel_reserve_perc) as u64);
+		let outbound_capped_reserve_perc = if outbound_selected_channel_reserve_perc.lt(&1.0) {
+			outbound_selected_channel_reserve_perc
+		} else {
+			1.0
+		};
+
+		let inbound_capped_reserve_perc = if inbound_selected_channel_reserve_perc.lt(&1.0) {
+			inbound_selected_channel_reserve_perc
+		} else {
+			1.0
+		};
+
+		let expected_outbound_selected_chan_reserve = cmp::max(MIN_THEIR_CHAN_RESERVE_SATOSHIS, (chan.funding.get_value_satoshis() as f64 * outbound_capped_reserve_perc) as u64);
 		assert_eq!(chan.funding.holder_selected_channel_reserve_satoshis, expected_outbound_selected_chan_reserve);
 
 		let chan_open_channel_msg = chan.get_open_channel(ChainHash::using_genesis_block(network), &&logger).unwrap();
@@ -16570,15 +18272,15 @@ mod tests {
 		inbound_node_config.channel_handshake_config.their_channel_reserve_proportional_millionths = (inbound_selected_channel_reserve_perc * 1_000_000.0) as u32;
 
 		if outbound_selected_channel_reserve_perc + inbound_selected_channel_reserve_perc < 1.0 {
-			let chan_inbound_node = InboundV1Channel::<&TestKeysInterface>::new(&&fee_est, &&keys_provider, &&keys_provider, inbound_node_id, &channelmanager::provided_channel_type_features(&inbound_node_config), &channelmanager::provided_init_features(&outbound_node_config), &chan_open_channel_msg, 7, &inbound_node_config, 0, &&logger, /*is_0conf=*/false).unwrap();
+			let chan_inbound_node = InboundV1Channel::<&TestKeysInterface>::new(&&fee_est, &&keys_provider, &&keys_provider, inbound_node_id, &channelmanager::provided_channel_type_features(&inbound_node_config), &channelmanager::provided_init_features(&outbound_node_config), &chan_open_channel_msg, 7, &inbound_node_config, 0, &&logger, None).unwrap();
 
-			let expected_inbound_selected_chan_reserve = cmp::max(MIN_THEIR_CHAN_RESERVE_SATOSHIS, (chan.funding.get_value_satoshis() as f64 * inbound_selected_channel_reserve_perc) as u64);
+			let expected_inbound_selected_chan_reserve = cmp::max(MIN_THEIR_CHAN_RESERVE_SATOSHIS, (chan.funding.get_value_satoshis() as f64 * inbound_capped_reserve_perc) as u64);
 
 			assert_eq!(chan_inbound_node.funding.holder_selected_channel_reserve_satoshis, expected_inbound_selected_chan_reserve);
 			assert_eq!(chan_inbound_node.funding.counterparty_selected_channel_reserve_satoshis.unwrap(), expected_outbound_selected_chan_reserve);
 		} else {
 			// Channel Negotiations failed
-			let result = InboundV1Channel::<&TestKeysInterface>::new(&&fee_est, &&keys_provider, &&keys_provider, inbound_node_id, &channelmanager::provided_channel_type_features(&inbound_node_config), &channelmanager::provided_init_features(&outbound_node_config), &chan_open_channel_msg, 7, &inbound_node_config, 0, &&logger, /*is_0conf=*/false);
+			let result = InboundV1Channel::<&TestKeysInterface>::new(&&fee_est, &&keys_provider, &&keys_provider, inbound_node_id, &channelmanager::provided_channel_type_features(&inbound_node_config), &channelmanager::provided_init_features(&outbound_node_config), &chan_open_channel_msg, 7, &inbound_node_config, 0, &&logger, None);
 			assert!(result.is_err());
 		}
 	}
@@ -16592,20 +18294,20 @@ mod tests {
 		let secp_ctx = Secp256k1::new();
 		let seed = [42; 32];
 		let network = Network::Testnet;
-		let best_block = BestBlock::from_network(network);
+		let best_block = BlockLocator::from_network(network);
 		let chain_hash = ChainHash::using_genesis_block(network);
 		let keys_provider = TestKeysInterface::new(&seed, network);
 
 		// Create Node A's channel pointing to Node B's pubkey
 		let node_b_node_id = PublicKey::from_secret_key(&secp_ctx, &SecretKey::from_slice(&[42; 32]).unwrap());
 		let config = UserConfig::default();
-		let mut node_a_chan = OutboundV1Channel::<&TestKeysInterface>::new(&feeest, &&keys_provider, &&keys_provider, node_b_node_id, &channelmanager::provided_init_features(&config), 10000000, 100000, 42, &config, 0, 42, None, &logger).unwrap();
+		let mut node_a_chan = OutboundV1Channel::<&TestKeysInterface>::new(&feeest, &&keys_provider, &&keys_provider, node_b_node_id, &channelmanager::provided_init_features(&config), 10000000, 100000, 42, &config, 0, 42, None, &logger, None).unwrap();
 
 		// Create Node B's channel by receiving Node A's open_channel message
 		// Make sure A's dust limit is as we expect.
 		let open_channel_msg = node_a_chan.get_open_channel(ChainHash::using_genesis_block(network), &&logger).unwrap();
 		let node_b_node_id = PublicKey::from_secret_key(&secp_ctx, &SecretKey::from_slice(&[7; 32]).unwrap());
-		let mut node_b_chan = InboundV1Channel::<&TestKeysInterface>::new(&feeest, &&keys_provider, &&keys_provider, node_b_node_id, &channelmanager::provided_channel_type_features(&config), &channelmanager::provided_init_features(&config), &open_channel_msg, 7, &config, 0, &&logger, /*is_0conf=*/false).unwrap();
+		let mut node_b_chan = InboundV1Channel::<&TestKeysInterface>::new(&feeest, &&keys_provider, &&keys_provider, node_b_node_id, &channelmanager::provided_channel_type_features(&config), &channelmanager::provided_init_features(&config), &open_channel_msg, 7, &config, 0, &&logger, None).unwrap();
 
 		// Node B --> Node A: accept channel, explicitly setting B's dust limit.
 		let mut accept_channel_msg = node_b_chan.accept_inbound_channel(&&logger).unwrap();
@@ -16670,7 +18372,7 @@ mod tests {
 		let secp_ctx = Secp256k1::new();
 		let seed = [42; 32];
 		let network = Network::Testnet;
-		let best_block = BestBlock::from_network(network);
+		let best_block = BlockLocator::from_network(network);
 		let keys_provider = TestKeysInterface::new(&seed, network);
 
 		let node_b_node_id =
@@ -16691,6 +18393,7 @@ mod tests {
 			42,
 			None,
 			&logger,
+			None,
 		)
 		.unwrap();
 		let open_channel_msg = &outbound_chan
@@ -16708,7 +18411,7 @@ mod tests {
 			&config,
 			0,
 			&&logger,
-			false,
+			None,
 		)
 		.unwrap();
 		outbound_chan
@@ -16981,7 +18684,7 @@ mod tests {
 			ChannelPublicKeys, CounterpartyChannelTransactionParameters,
 			HolderCommitmentTransaction,
 		};
-		use crate::ln::channel::HTLCOutputInCommitment;
+		use crate::ln::channel::{HTLCOutputInCommitment, PredictedNextFee};
 		use crate::ln::channel_keys::{DelayedPaymentBasepoint, HtlcBasepoint};
 		use crate::sign::{ecdsa::EcdsaChannelSigner, ChannelDerivationParameters, HTLCDescriptor};
 		use crate::sync::Arc;
@@ -17047,6 +18750,7 @@ mod tests {
 			42,
 			None,
 			&*logger,
+			None,
 		)
 		.unwrap(); // Nothing uses their network key in this test
 		chan.context.holder_dust_limit_satoshis = 546;
@@ -17110,6 +18814,8 @@ mod tests {
 		macro_rules! test_commitment {
 			( $counterparty_sig_hex: expr, $sig_hex: expr, $tx_hex: expr, $($remain:tt)* ) => {
 				chan.funding.channel_transaction_parameters.channel_type_features = ChannelTypeFeatures::only_static_remote_key();
+				chan.funding.next_local_fee = Mutex::new(PredictedNextFee::default());
+				chan.funding.next_remote_fee = Mutex::new(PredictedNextFee::default());
 				test_commitment_common!(chan, logger, secp_ctx, signer, holder_pubkeys, per_commitment_point, $counterparty_sig_hex, $sig_hex, $tx_hex, &ChannelTypeFeatures::only_static_remote_key(), $($remain)*);
 			};
 		}
@@ -17117,6 +18823,8 @@ mod tests {
 		macro_rules! test_commitment_with_anchors {
 			( $counterparty_sig_hex: expr, $sig_hex: expr, $tx_hex: expr, $($remain:tt)* ) => {
 				chan.funding.channel_transaction_parameters.channel_type_features = ChannelTypeFeatures::anchors_zero_htlc_fee_and_dependencies();
+				chan.funding.next_local_fee = Mutex::new(PredictedNextFee::default());
+				chan.funding.next_remote_fee = Mutex::new(PredictedNextFee::default());
 				test_commitment_common!(chan, logger, secp_ctx, signer, holder_pubkeys, per_commitment_point, $counterparty_sig_hex, $sig_hex, $tx_hex, &ChannelTypeFeatures::anchors_zero_htlc_fee_and_dependencies(), $($remain)*);
 			};
 		}
@@ -17767,6 +19475,7 @@ mod tests {
 			0,
 			None,
 			&*logger,
+			None,
 		)
 		.unwrap();
 
@@ -18318,7 +20027,7 @@ mod tests {
 		let secp_ctx = Secp256k1::new();
 		let seed = [42; 32];
 		let network = Network::Testnet;
-		let best_block = BestBlock::from_network(network);
+		let best_block = BlockLocator::from_network(network);
 		let chain_hash = ChainHash::using_genesis_block(network);
 		let keys_provider = TestKeysInterface::new(&seed, network);
 
@@ -18342,7 +20051,8 @@ mod tests {
 			0,
 			42,
 			None,
-			&logger
+			&logger,
+			None,
 		).unwrap();
 
 		let open_channel_msg = node_a_chan.get_open_channel(ChainHash::using_genesis_block(network), &&logger).unwrap();
@@ -18359,7 +20069,8 @@ mod tests {
 			&config,
 			0,
 			&&logger,
-			true,  // Allow node b to send a 0conf channel_ready.
+			// Allow node b to send a 0conf channel_ready.
+			Some(TrustedChannelFeatures::ZeroConf),
 		).unwrap();
 
 		let accept_channel_msg = node_b_chan.accept_inbound_channel(&&logger).unwrap();
@@ -18394,7 +20105,7 @@ mod tests {
 			&&logger,
 		).map_err(|_| ()).unwrap();
 		let node_b_updates = node_b_chan.monitor_updating_restored(
-			&&logger,
+			&WithChannelContext::from(&logger, &node_b_chan.context, None),
 			&&keys_provider,
 			chain_hash,
 			&config,
@@ -18409,7 +20120,7 @@ mod tests {
 		);
 		let (mut node_a_chan, _) = if let Ok(res) = res { res } else { panic!(); };
 		let node_a_updates = node_a_chan.monitor_updating_restored(
-			&&logger,
+			&WithChannelContext::from(&logger, &node_a_chan.context, None),
 			&&keys_provider,
 			chain_hash,
 			&config,
@@ -18440,340 +20151,5 @@ mod tests {
 		node_a_chan.set_batch_ready();
 		assert_eq!(node_a_chan.context.channel_state, ChannelState::AwaitingChannelReady(AwaitingChannelReadyFlags::THEIR_CHANNEL_READY));
 		assert!(node_a_chan.check_get_channel_ready(0, &&logger).is_some());
-	}
-
-	#[test]
-	#[rustfmt::skip]
-	fn test_estimate_v2_funding_transaction_fee() {
-		use crate::ln::channel::estimate_v2_funding_transaction_fee;
-
-		let one_input = [funding_input_sats(1_000)];
-		let two_inputs = [funding_input_sats(1_000), funding_input_sats(1_000)];
-
-		// 2 inputs, initiator, 2000 sat/kw feerate
-		assert_eq!(
-			estimate_v2_funding_transaction_fee(&two_inputs, &[], true, false, 2000),
-			if cfg!(feature = "grind_signatures") { 1512 } else { 1516 },
-		);
-
-		// higher feerate
-		assert_eq!(
-			estimate_v2_funding_transaction_fee(&two_inputs, &[], true, false, 3000),
-			if cfg!(feature = "grind_signatures") { 2268 } else { 2274 },
-		);
-
-		// only 1 input
-		assert_eq!(
-			estimate_v2_funding_transaction_fee(&one_input, &[], true, false, 2000),
-			if cfg!(feature = "grind_signatures") { 970 } else { 972 },
-		);
-
-		// 0 inputs
-		assert_eq!(
-			estimate_v2_funding_transaction_fee(&[], &[], true, false, 2000),
-			428,
-		);
-
-		// not initiator
-		assert_eq!(
-			estimate_v2_funding_transaction_fee(&[], &[], false, false, 2000),
-			0,
-		);
-
-		// splice initiator
-		assert_eq!(
-			estimate_v2_funding_transaction_fee(&one_input, &[], true, true, 2000),
-			if cfg!(feature = "grind_signatures") { 1736 } else { 1740 },
-		);
-
-		// splice acceptor
-		assert_eq!(
-			estimate_v2_funding_transaction_fee(&one_input, &[], false, true, 2000),
-			if cfg!(feature = "grind_signatures") { 542 } else { 544 },
-		);
-	}
-
-	#[rustfmt::skip]
-	fn funding_input_sats(input_value_sats: u64) -> FundingTxInput {
-		let prevout = TxOut {
-			value: Amount::from_sat(input_value_sats),
-			script_pubkey: ScriptBuf::new_p2wpkh(&WPubkeyHash::all_zeros()),
-		};
-		let prevtx = Transaction {
-			input: vec![], output: vec![prevout],
-			version: Version::TWO, lock_time: bitcoin::absolute::LockTime::ZERO,
-		};
-
-		FundingTxInput::new_p2wpkh(prevtx, 0).unwrap()
-	}
-
-	fn funding_output_sats(output_value_sats: u64) -> TxOut {
-		TxOut {
-			value: Amount::from_sat(output_value_sats),
-			script_pubkey: ScriptBuf::new_p2wpkh(&WPubkeyHash::all_zeros()),
-		}
-	}
-
-	#[test]
-	#[rustfmt::skip]
-	fn test_check_v2_funding_inputs_sufficient() {
-		use crate::ln::channel::check_v2_funding_inputs_sufficient;
-
-		// positive case, inputs well over intended contribution
-		{
-			let expected_fee = if cfg!(feature = "grind_signatures") { 2278 } else { 2284 };
-			assert_eq!(
-				check_v2_funding_inputs_sufficient(
-					Amount::from_sat(220_000),
-					&[
-						funding_input_sats(200_000),
-						funding_input_sats(100_000),
-					],
-					&[],
-					true,
-					true,
-					2000,
-				).unwrap(),
-				Amount::from_sat(expected_fee),
-			);
-		}
-
-		// Net splice-in
-		{
-			let expected_fee = if cfg!(feature = "grind_signatures") { 2526 } else { 2532 };
-			assert_eq!(
-				check_v2_funding_inputs_sufficient(
-					Amount::from_sat(220_000),
-					&[
-						funding_input_sats(200_000),
-						funding_input_sats(100_000),
-					],
-					&[
-						funding_output_sats(200_000),
-					],
-					true,
-					true,
-					2000,
-				).unwrap(),
-				Amount::from_sat(expected_fee),
-			);
-		}
-
-		// Net splice-out
-		{
-			let expected_fee = if cfg!(feature = "grind_signatures") { 2526 } else { 2532 };
-			assert_eq!(
-				check_v2_funding_inputs_sufficient(
-					Amount::from_sat(220_000),
-					&[
-						funding_input_sats(200_000),
-						funding_input_sats(100_000),
-					],
-					&[
-						funding_output_sats(400_000),
-					],
-					true,
-					true,
-					2000,
-				).unwrap(),
-				Amount::from_sat(expected_fee),
-			);
-		}
-
-		// Net splice-out, inputs insufficient to cover fees
-		{
-			let expected_fee = if cfg!(feature = "grind_signatures") { 113670 } else { 113940 };
-			assert_eq!(
-				check_v2_funding_inputs_sufficient(
-					Amount::from_sat(220_000),
-					&[
-						funding_input_sats(200_000),
-						funding_input_sats(100_000),
-					],
-					&[
-						funding_output_sats(400_000),
-					],
-					true,
-					true,
-					90000,
-				),
-				Err(format!(
-					"Total input amount 0.00300000 BTC is lower than needed for splice-in contribution 0.00220000 BTC, considering fees of {}. Need more inputs.",
-					Amount::from_sat(expected_fee),
-				)),
-			);
-		}
-
-		// negative case, inputs clearly insufficient
-		{
-			let expected_fee = if cfg!(feature = "grind_signatures") { 1736 } else { 1740 };
-			assert_eq!(
-				check_v2_funding_inputs_sufficient(
-					Amount::from_sat(220_000),
-					&[
-						funding_input_sats(100_000),
-					],
-					&[],
-					true,
-					true,
-					2000,
-				),
-				Err(format!(
-					"Total input amount 0.00100000 BTC is lower than needed for splice-in contribution 0.00220000 BTC, considering fees of {}. Need more inputs.",
-					Amount::from_sat(expected_fee),
-				)),
-			);
-		}
-
-		// barely covers
-		{
-			let expected_fee = if cfg!(feature = "grind_signatures") { 2278 } else { 2284 };
-			assert_eq!(
-				check_v2_funding_inputs_sufficient(
-					Amount::from_sat(300_000 - expected_fee - 20),
-					&[
-						funding_input_sats(200_000),
-						funding_input_sats(100_000),
-					],
-					&[],
-					true,
-					true,
-					2000,
-				).unwrap(),
-				Amount::from_sat(expected_fee),
-			);
-		}
-
-		// higher fee rate, does not cover
-		{
-			let expected_fee = if cfg!(feature = "grind_signatures") { 2506 } else { 2513 };
-			assert_eq!(
-				check_v2_funding_inputs_sufficient(
-					Amount::from_sat(298032),
-					&[
-						funding_input_sats(200_000),
-						funding_input_sats(100_000),
-					],
-					&[],
-					true,
-					true,
-					2200,
-				),
-				Err(format!(
-					"Total input amount 0.00300000 BTC is lower than needed for splice-in contribution 0.00298032 BTC, considering fees of {}. Need more inputs.",
-					Amount::from_sat(expected_fee),
-				)),
-			);
-		}
-
-		// barely covers, less fees (no extra weight, not initiator)
-		{
-			let expected_fee = if cfg!(feature = "grind_signatures") { 1084 } else { 1088 };
-			assert_eq!(
-				check_v2_funding_inputs_sufficient(
-					Amount::from_sat(300_000 - expected_fee - 20),
-					&[
-						funding_input_sats(200_000),
-						funding_input_sats(100_000),
-					],
-					&[],
-					false,
-					false,
-					2000,
-				).unwrap(),
-				Amount::from_sat(expected_fee),
-			);
-		}
-	}
-
-	fn get_pre_and_post(
-		pre_channel_value: u64, our_funding_contribution: i64, their_funding_contribution: i64,
-	) -> (u64, u64) {
-		use crate::ln::channel::{FundingScope, PredictedNextFee};
-
-		let funding = FundingScope {
-			value_to_self_msat: 0,
-			counterparty_selected_channel_reserve_satoshis: None,
-			holder_selected_channel_reserve_satoshis: 0,
-
-			#[cfg(debug_assertions)]
-			holder_max_commitment_tx_output: Mutex::new((0, 0)),
-			#[cfg(debug_assertions)]
-			counterparty_max_commitment_tx_output: Mutex::new((0, 0)),
-
-			#[cfg(any(test, fuzzing))]
-			next_local_fee: Mutex::new(PredictedNextFee::default()),
-			#[cfg(any(test, fuzzing))]
-			next_remote_fee: Mutex::new(PredictedNextFee::default()),
-
-			channel_transaction_parameters: ChannelTransactionParameters::test_dummy(
-				pre_channel_value,
-			),
-			funding_transaction: None,
-			funding_tx_confirmed_in: None,
-			funding_tx_confirmation_height: 0,
-			short_channel_id: None,
-			minimum_depth_override: None,
-		};
-		let post_channel_value =
-			funding.compute_post_splice_value(our_funding_contribution, their_funding_contribution);
-		(pre_channel_value, post_channel_value)
-	}
-
-	#[test]
-	fn test_compute_post_splice_value() {
-		{
-			// increase, small amounts
-			let (pre_channel_value, post_channel_value) = get_pre_and_post(9_000, 6_000, 0);
-			assert_eq!(pre_channel_value, 9_000);
-			assert_eq!(post_channel_value, 15_000);
-		}
-		{
-			// increase, small amounts
-			let (pre_channel_value, post_channel_value) = get_pre_and_post(9_000, 4_000, 2_000);
-			assert_eq!(pre_channel_value, 9_000);
-			assert_eq!(post_channel_value, 15_000);
-		}
-		{
-			// increase, small amounts
-			let (pre_channel_value, post_channel_value) = get_pre_and_post(9_000, 0, 6_000);
-			assert_eq!(pre_channel_value, 9_000);
-			assert_eq!(post_channel_value, 15_000);
-		}
-		{
-			// decrease, small amounts
-			let (pre_channel_value, post_channel_value) = get_pre_and_post(15_000, -6_000, 0);
-			assert_eq!(pre_channel_value, 15_000);
-			assert_eq!(post_channel_value, 9_000);
-		}
-		{
-			// decrease, small amounts
-			let (pre_channel_value, post_channel_value) = get_pre_and_post(15_000, -4_000, -2_000);
-			assert_eq!(pre_channel_value, 15_000);
-			assert_eq!(post_channel_value, 9_000);
-		}
-		{
-			// increase and decrease
-			let (pre_channel_value, post_channel_value) = get_pre_and_post(15_000, 4_000, -2_000);
-			assert_eq!(pre_channel_value, 15_000);
-			assert_eq!(post_channel_value, 17_000);
-		}
-		let base2: u64 = 2;
-		let huge63i3 = (base2.pow(63) - 3) as i64;
-		assert_eq!(huge63i3, 9223372036854775805);
-		assert_eq!(-huge63i3, -9223372036854775805);
-		{
-			// increase, large amount
-			let (pre_channel_value, post_channel_value) = get_pre_and_post(9_000, huge63i3, 3);
-			assert_eq!(pre_channel_value, 9_000);
-			assert_eq!(post_channel_value, 9223372036854784807);
-		}
-		{
-			// increase, large amounts
-			let (pre_channel_value, post_channel_value) =
-				get_pre_and_post(9_000, huge63i3, huge63i3);
-			assert_eq!(pre_channel_value, 9_000);
-			assert_eq!(post_channel_value, 9223372036854784807);
-		}
 	}
 }

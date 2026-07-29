@@ -9,6 +9,8 @@
 
 //! Data structures and methods for constructing [`BlindedMessagePath`]s to send a message over.
 
+use alloc::collections::BTreeMap;
+
 use bitcoin::secp256k1::{self, PublicKey, Secp256k1, SecretKey};
 
 #[allow(unused_imports)]
@@ -29,7 +31,9 @@ use crate::routing::gossip::{NodeId, ReadOnlyNetworkGraph};
 use crate::sign::{EntropySource, NodeSigner, ReceiveAuthKey, Recipient};
 use crate::types::payment::PaymentHash;
 use crate::util::scid_utils;
-use crate::util::ser::{FixedLengthReader, LengthReadableArgs, Readable, Writeable, Writer};
+use crate::util::ser::{
+	BigSizeKeyedMap, FixedLengthReader, LengthReadableArgs, Readable, Writeable, Writer,
+};
 
 use core::time::Duration;
 use core::{cmp, mem};
@@ -143,10 +147,18 @@ impl BlindedMessagePath {
 		if let IntroductionNode::NodeId(pubkey) = &self.0.introduction_node {
 			let node_id = NodeId::from_pubkey(pubkey);
 			if let Some(node_info) = network_graph.node(&node_id) {
+				// We don't consider channels that are disabled in either direction, as it may be
+				// an indication that the channel has closed and simply hasn't been removed from
+				// our graph yet. If no such channel is found, the `NodeId` representation is
+				// kept.
 				if let Some((scid, channel_info)) = node_info
 					.channels
 					.iter()
 					.filter_map(|scid| network_graph.channel(*scid).map(|info| (*scid, info)))
+					.filter(|(_, info)| {
+						info.one_to_two.as_ref().map(|dir| dir.enabled).unwrap_or(false)
+							&& info.two_to_one.as_ref().map(|dir| dir.enabled).unwrap_or(false)
+					})
 					.min_by_key(|(scid, _)| scid_utils::block_from_scid(*scid))
 				{
 					let direction = if node_id == channel_info.node_one {
@@ -271,6 +283,11 @@ pub enum NextMessageHop {
 	ShortChannelId(u64),
 }
 
+impl_ser_tlv_based_enum!(NextMessageHop,
+	{0, NodeId} => (),
+	{2, ShortChannelId} => (),
+);
+
 /// An intermediate node, and possibly a short channel id leading to the next node.
 ///
 /// Note:
@@ -391,6 +408,28 @@ pub enum OffersContext {
 		/// [`InvoiceRequest`]: crate::offers::invoice_request::InvoiceRequest
 		/// [`Offer`]: crate::offers::offer::Offer
 		nonce: Nonce,
+
+		/// Additional data about this payment which is not used in LDK and can be used for any
+		/// purpose.
+		///
+		/// This is analogous to the BOLT 11 [`RecipientOnionFields::payment_metadata`] (which is
+		/// provided to payers via [`Bolt11Invoice::payment_metadata`]) and can be used any time data
+		/// needs to be "stored" by a payment recipient for their own internal use, provided back to
+		/// them with the payment.
+		///
+		/// Payment metadata is stored as a map from a numeric key to an arbitrary byte array value.
+		/// This allows for several types of metadata to be stored attached to a single payment. In the
+		/// future some optional features of LDK may use some keys. For the sake of conflict
+		/// reduction, those features will attempt to use keys in the range 128-256.
+		///
+		/// Note that because this is included in the payment onion, its size must be tightly
+		/// constrained. More than a few hundred bytes and the payment will be entirely unpayable (with
+		/// limited routing options as size increases). Further, any data placed here will increase
+		/// the size of the offer which may make it difficult to fit in QR codes.
+		///
+		/// [`RecipientOnionFields::payment_metadata`]: crate::ln::outbound_payment::RecipientOnionFields::payment_metadata
+		/// [`Bolt11Invoice::payment_metadata`]: lightning_invoice::Bolt11Invoice::payment_metadata
+		payment_metadata: Option<BTreeMap<u64, Vec<u8>>>,
 	},
 	/// Context used by a [`BlindedMessagePath`] within the [`Offer`] of an async recipient.
 	///
@@ -440,15 +479,17 @@ pub enum OffersContext {
 	OutboundPaymentForRefund {
 		/// Payment ID used when creating a [`Refund`].
 		///
-		/// [`Refund`]: crate::offers::refund::Refund
-		payment_id: PaymentId,
-
-		/// A nonce used for authenticating that a [`Bolt12Invoice`] is for a valid [`Refund`] and
-		/// for deriving its signing keys.
+		/// When a [`Bolt12Invoice`] is received, the payment id recovered from its payer metadata
+		/// must equal this one, confirming the invoice arrived over the blinded path included in the
+		/// refund for this payment. Without that check, an attacker holding that path could deliver
+		/// a different payment's invoice over it, and our paying it would reveal that both payments
+		/// came from us. That the invoice is for a refund we created is verified by
+		/// [`Bolt12Invoice::verify_using_metadata`] using its payer metadata.
 		///
-		/// [`Bolt12Invoice`]: crate::offers::invoice::Bolt12Invoice
 		/// [`Refund`]: crate::offers::refund::Refund
-		nonce: Nonce,
+		/// [`Bolt12Invoice`]: crate::offers::invoice::Bolt12Invoice
+		/// [`Bolt12Invoice::verify_using_metadata`]: crate::offers::invoice::Bolt12Invoice::verify_using_metadata
+		payment_id: PaymentId,
 	},
 	/// Context used by a [`BlindedMessagePath`] as a reply path for an [`InvoiceRequest`].
 	///
@@ -461,15 +502,17 @@ pub enum OffersContext {
 	OutboundPaymentForOffer {
 		/// Payment ID used when creating an [`InvoiceRequest`].
 		///
-		/// [`InvoiceRequest`]: crate::offers::invoice_request::InvoiceRequest
-		payment_id: PaymentId,
-
-		/// A nonce used for authenticating that a [`Bolt12Invoice`] is for a valid
-		/// [`InvoiceRequest`] and for deriving its signing keys.
+		/// When a [`Bolt12Invoice`] is received, the payment id recovered from its payer metadata
+		/// must equal this one, confirming the invoice arrived over the reply path created for this
+		/// payment. Without that check, an attacker holding this reply path could deliver a
+		/// different payment's invoice over it, and our paying it would reveal that both payments
+		/// came from us. That the invoice is for an invoice request we created is verified by
+		/// [`Bolt12Invoice::verify_using_metadata`] using its payer metadata.
 		///
-		/// [`Bolt12Invoice`]: crate::offers::invoice::Bolt12Invoice
 		/// [`InvoiceRequest`]: crate::offers::invoice_request::InvoiceRequest
-		nonce: Nonce,
+		/// [`Bolt12Invoice`]: crate::offers::invoice::Bolt12Invoice
+		/// [`Bolt12Invoice::verify_using_metadata`]: crate::offers::invoice::Bolt12Invoice::verify_using_metadata
+		payment_id: PaymentId,
 	},
 	/// Context used by a [`BlindedMessagePath`] as a reply path for a [`Bolt12Invoice`].
 	///
@@ -634,7 +677,7 @@ pub enum AsyncPaymentsContext {
 	},
 }
 
-impl_writeable_tlv_based_enum!(MessageContext,
+impl_ser_tlv_based_enum!(MessageContext,
 	{0, Offers} => (),
 	{1, Custom} => (),
 	{2, AsyncPayments} => (),
@@ -645,13 +688,13 @@ impl_writeable_tlv_based_enum!(MessageContext,
 // introduction of `ReceiveAuthKey`-based authentication for inbound `BlindedMessagePath`s. Because
 // we do not support receiving to those contexts anymore (they will fail the `ReceiveAuthKey`-based
 // authentication checks), we can reuse those fields here.
-impl_writeable_tlv_based_enum!(OffersContext,
+impl_ser_tlv_based_enum!(OffersContext,
 	(0, InvoiceRequest) => {
 		(0, nonce, required),
+		(1, payment_metadata, (option, encoding: (BTreeMap<u64, Vec<u8>>, BigSizeKeyedMap))),
 	},
 	(1, OutboundPaymentForRefund) => {
 		(0, payment_id, required),
-		(1, nonce, required),
 	},
 	(2, InboundPayment) => {
 		(0, payment_hash, required),
@@ -663,11 +706,10 @@ impl_writeable_tlv_based_enum!(OffersContext,
 	},
 	(4, OutboundPaymentForOffer) => {
 		(0, payment_id, required),
-		(1, nonce, required),
 	},
 );
 
-impl_writeable_tlv_based_enum!(AsyncPaymentsContext,
+impl_ser_tlv_based_enum!(AsyncPaymentsContext,
 	(0, OutboundPayment) => {
 		(0, payment_id, required),
 	},
@@ -710,7 +752,7 @@ pub struct DNSResolverContext {
 	pub nonce: [u8; 16],
 }
 
-impl_writeable_tlv_based!(DNSResolverContext, {
+impl_ser_tlv_based!(DNSResolverContext, {
 	(0, nonce, required),
 });
 
@@ -788,4 +830,157 @@ pub(super) fn blinded_hops<T: secp256k1::Signing + secp256k1::Verification>(
 
 	let path = pks.zip(tlvs);
 	utils::construct_blinded_hops(secp_ctx, path, session_priv)
+}
+
+#[cfg(test)]
+mod tests {
+	use bitcoin::constants::ChainHash;
+	use bitcoin::network::Network;
+	use bitcoin::secp256k1::{PublicKey, Secp256k1, SecretKey};
+
+	use crate::blinded_path::message::{BlindedMessagePath, MessageContext, MessageForwardNode};
+	use crate::blinded_path::IntroductionNode;
+	use crate::ln::msgs::{UnsignedChannelUpdate, MAX_VALUE_MSAT};
+	use crate::routing::gossip::{NetworkGraph, P2PGossipSync};
+	use crate::routing::test_utils::{add_channel, update_channel};
+	use crate::sign::ReceiveAuthKey;
+	use crate::sync::Arc;
+	use crate::types::features::ChannelFeatures;
+	use crate::util::test_utils::{TestKeysInterface, TestLogger};
+
+	fn channel_update(
+		short_channel_id: u64, timestamp: u32, channel_flags: u8,
+	) -> UnsignedChannelUpdate {
+		UnsignedChannelUpdate {
+			chain_hash: ChainHash::using_genesis_block(Network::Testnet),
+			short_channel_id,
+			timestamp,
+			message_flags: 1, // Only must_be_one
+			channel_flags,
+			cltv_expiry_delta: 0,
+			htlc_minimum_msat: 0,
+			htlc_maximum_msat: MAX_VALUE_MSAT,
+			fee_base_msat: 0,
+			fee_proportional_millionths: 0,
+			excess_data: Vec::new(),
+		}
+	}
+
+	fn one_hop_path(
+		secp_ctx: &Secp256k1<bitcoin::secp256k1::All>, introduction_node_id: PublicKey,
+		recipient_node_id: PublicKey, entropy: &TestKeysInterface,
+	) -> BlindedMessagePath {
+		let intermediate_nodes =
+			[MessageForwardNode { node_id: introduction_node_id, short_channel_id: None }];
+		BlindedMessagePath::new(
+			&intermediate_nodes,
+			recipient_node_id,
+			ReceiveAuthKey([42; 32]),
+			MessageContext::Custom(Vec::new()),
+			false,
+			entropy,
+			secp_ctx,
+		)
+	}
+
+	#[test]
+	fn compact_introduction_node_skips_disabled_channels() {
+		// The compact (DirectedShortChannelId) introduction node encoding must only use
+		// channels that are enabled in both directions: disabled or closed channels may
+		// linger in the local network graph (e.g., when sourcing gossip from rapid gossip
+		// sync, which never removes them), and must not be selected, as senders would be
+		// unable to resolve (or route to) the introduction node.
+		let secp_ctx = Secp256k1::new();
+		let logger = Arc::new(TestLogger::new());
+		let network_graph = Arc::new(NetworkGraph::new(Network::Testnet, Arc::clone(&logger)));
+		let gossip_sync = P2PGossipSync::new(Arc::clone(&network_graph), None, Arc::clone(&logger));
+		let entropy = TestKeysInterface::new(&[0; 32], Network::Testnet);
+
+		let node_a_privkey = SecretKey::from_slice(&[41; 32]).unwrap();
+		let node_b_privkey = SecretKey::from_slice(&[43; 32]).unwrap();
+		let node_a_pubkey = PublicKey::from_secret_key(&secp_ctx, &node_a_privkey);
+		let recipient_pubkey = PublicKey::from_secret_key(&secp_ctx, &node_b_privkey);
+
+		let disabled_scid = 100 << 40 | 1 << 16;
+		let enabled_scid = 200 << 40 | 1 << 16;
+
+		// Add an older channel which is disabled in both directions, as is the case for a
+		// closed channel lingering in the local graph.
+		add_channel(
+			&gossip_sync,
+			&secp_ctx,
+			&node_a_privkey,
+			&node_b_privkey,
+			ChannelFeatures::from_le_bytes(vec![1]),
+			disabled_scid,
+		);
+		update_channel(
+			&gossip_sync,
+			&secp_ctx,
+			&node_a_privkey,
+			channel_update(disabled_scid, 1, 2),
+		);
+		update_channel(
+			&gossip_sync,
+			&secp_ctx,
+			&node_b_privkey,
+			channel_update(disabled_scid, 1, 3),
+		);
+
+		// Add a newer channel which is enabled in both directions.
+		add_channel(
+			&gossip_sync,
+			&secp_ctx,
+			&node_a_privkey,
+			&node_b_privkey,
+			ChannelFeatures::from_le_bytes(vec![2]),
+			enabled_scid,
+		);
+		update_channel(
+			&gossip_sync,
+			&secp_ctx,
+			&node_a_privkey,
+			channel_update(enabled_scid, 2, 0),
+		);
+		update_channel(
+			&gossip_sync,
+			&secp_ctx,
+			&node_b_privkey,
+			channel_update(enabled_scid, 2, 1),
+		);
+
+		// Even though the disabled channel is older, the enabled one is selected.
+		{
+			let network_graph = network_graph.read_only();
+			let mut path = one_hop_path(&secp_ctx, node_a_pubkey, recipient_pubkey, &entropy);
+			path.use_compact_introduction_node(&network_graph);
+			match path.introduction_node() {
+				IntroductionNode::DirectedShortChannelId(_, scid) => {
+					assert_eq!(*scid, enabled_scid)
+				},
+				IntroductionNode::NodeId(..) => panic!("expected a compact introduction node"),
+			}
+		}
+
+		// Once the enabled channel is disabled as well, the `NodeId` encoding is kept.
+		update_channel(
+			&gossip_sync,
+			&secp_ctx,
+			&node_a_privkey,
+			channel_update(enabled_scid, 3, 2),
+		);
+		update_channel(
+			&gossip_sync,
+			&secp_ctx,
+			&node_b_privkey,
+			channel_update(enabled_scid, 3, 3),
+		);
+
+		let network_graph = network_graph.read_only();
+		let mut path = one_hop_path(&secp_ctx, node_a_pubkey, recipient_pubkey, &entropy);
+		path.use_compact_introduction_node(&network_graph);
+		assert!(
+			matches!(path.introduction_node(), IntroductionNode::NodeId(pubkey) if *pubkey == node_a_pubkey)
+		);
+	}
 }

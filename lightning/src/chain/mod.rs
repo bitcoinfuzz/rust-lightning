@@ -18,7 +18,9 @@ use bitcoin::network::Network;
 use bitcoin::script::{Script, ScriptBuf};
 use bitcoin::secp256k1::PublicKey;
 
-use crate::chain::channelmonitor::{ChannelMonitor, ChannelMonitorUpdate, MonitorEvent};
+use crate::chain::channelmonitor::{
+	ChannelMonitor, ChannelMonitorUpdate, MonitorEvent, ANTI_REORG_DELAY,
+};
 use crate::chain::transaction::{OutPoint, TransactionData};
 use crate::ln::types::ChannelId;
 use crate::sign::ecdsa::EcdsaChannelSigner;
@@ -36,34 +38,118 @@ pub(crate) mod onchaintx;
 pub(crate) mod package;
 pub mod transaction;
 
-/// The best known block as identified by its hash and height.
+/// Identifies a position in the chain by its block hash and height, along with recent ancestor
+/// hashes used to locate the fork point of a reorg.
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
-pub struct BestBlock {
-	/// The block's hash
+pub struct BlockLocator {
+	/// The block's hash.
 	pub block_hash: BlockHash,
-	/// The height at which the block was confirmed.
+	/// The block's height.
 	pub height: u32,
+	/// Ancestor block hashes immediately before [`Self::block_hash`], in reverse chronological
+	/// order.
+	///
+	/// These ensure we can find the fork point of a reorg if our block source no longer has the
+	/// previous tip after a restart.
+	pub previous_blocks: [Option<BlockHash>; ANTI_REORG_DELAY as usize * 2],
 }
 
-impl BestBlock {
-	/// Constructs a `BestBlock` that represents the genesis block at height 0 of the given
+impl BlockLocator {
+	/// Constructs a `BlockLocator` that represents the genesis block at height 0 of the given
 	/// network.
 	pub fn from_network(network: Network) -> Self {
-		BestBlock { block_hash: genesis_block(network).header.block_hash(), height: 0 }
+		let block_hash = genesis_block(network).header.block_hash();
+		let previous_blocks = [None; ANTI_REORG_DELAY as usize * 2];
+		BlockLocator { block_hash, height: 0, previous_blocks }
 	}
 
-	/// Returns a `BestBlock` as identified by the given block hash and height.
+	/// Returns a `BlockLocator` as identified by the given block hash and height.
 	///
 	/// This is not exported to bindings users directly as the bindings auto-generate an
 	/// equivalent `new`.
 	pub fn new(block_hash: BlockHash, height: u32) -> Self {
-		BestBlock { block_hash, height }
+		let previous_blocks = [None; ANTI_REORG_DELAY as usize * 2];
+		BlockLocator { block_hash, height, previous_blocks }
+	}
+
+	/// Advances to a new block at height [`Self::height`] + 1.
+	pub fn advance(&mut self, new_hash: BlockHash) {
+		// Shift all block hashes to the right (making room for the old tip at index 0)
+		for i in (1..self.previous_blocks.len()).rev() {
+			self.previous_blocks[i] = self.previous_blocks[i - 1];
+		}
+
+		// The old tip becomes the new index 0 (tip-1)
+		self.previous_blocks[0] = Some(self.block_hash);
+
+		// Update to the new tip
+		self.block_hash = new_hash;
+		self.height += 1;
+	}
+
+	/// Updates this locator for a new chain tip, either delegating to [`Self::advance`] if the new
+	/// block is simply one higher than the current tip and wiping [`Self::previous_blocks`] if a
+	/// few blocks have been skipped.
+	pub fn update_for_new_tip(&mut self, new_tip_hash: BlockHash, new_tip_height: u32) {
+		if new_tip_height == self.height + 1 {
+			self.advance(new_tip_hash);
+		} else {
+			*self = BlockLocator::new(new_tip_hash, new_tip_height);
+		}
+	}
+
+	/// Returns the block hash at the given height, if available in our history.
+	pub fn get_hash_at_height(&self, height: u32) -> Option<BlockHash> {
+		if height > self.height {
+			return None;
+		}
+		if height == self.height {
+			return Some(self.block_hash);
+		}
+
+		// offset = 1 means we want tip-1, which is block_hashes[0]
+		// offset = 2 means we want tip-2, which is block_hashes[1], etc.
+		let offset = self.height.saturating_sub(height) as usize;
+		if offset >= 1 && offset <= self.previous_blocks.len() {
+			self.previous_blocks[offset - 1]
+		} else {
+			None
+		}
+	}
+
+	/// Finds the most recent common ancestor between two [`BlockLocator`]s by searching their
+	/// ancestor hash histories.
+	///
+	/// Returns the common block hash and height, or None if no common block is found in the
+	/// available histories.
+	pub fn find_common_ancestor(&self, other: &BlockLocator) -> Option<(BlockHash, u32)> {
+		// First check if either tip matches
+		if self.block_hash == other.block_hash && self.height == other.height {
+			return Some((self.block_hash, self.height));
+		}
+
+		// Check all heights covered by self's history
+		let min_height = self.height.saturating_sub(self.previous_blocks.len() as u32);
+		for check_height in (min_height..=self.height).rev() {
+			if let Some(self_hash) = self.get_hash_at_height(check_height) {
+				if let Some(other_hash) = other.get_hash_at_height(check_height) {
+					if self_hash == other_hash {
+						return Some((self_hash, check_height));
+					}
+				}
+			}
+		}
+		None
 	}
 }
 
-impl_writeable_tlv_based!(BestBlock, {
+impl_ser_tlv_based!(BlockLocator, {
 	(0, block_hash, required),
+	// Note that any change to the previous_blocks array length will change the serialization
+	// format and thus it is specified without constants here.
+	(1, previous_blocks_read, (legacy, [Option<BlockHash>; 6 * 2], |_| Ok(()), |us: &BlockLocator| Some(us.previous_blocks))),
 	(2, height, required),
+	(unused, previous_blocks, (static_value, previous_blocks_read.unwrap_or([None; 6 * 2]))),
 });
 
 /// The `Listen` trait is used to notify when blocks have been connected or disconnected from the
@@ -93,8 +179,8 @@ impl_writeable_tlv_based!(BestBlock, {
 ///
 /// # Object Birthday
 ///
-/// Note that most implementations take a [`BestBlock`] on construction and blocks only need to be
-/// applied starting from that point.
+/// Note that most implementations take a [`BlockLocator`] on construction identifying the best
+/// block at that time, and blocks only need to be applied starting from that point.
 pub trait Listen {
 	/// Notifies the listener that a block was added at the given height, with the transaction data
 	/// possibly filtered.
@@ -108,11 +194,11 @@ pub trait Listen {
 
 	/// Notifies the listener that one or more blocks were removed in anticipation of a reorg.
 	///
-	/// The provided [`BestBlock`] is the new best block after disconnecting blocks in the reorg
-	/// but before connecting new ones (i.e. the "fork point" block). For backwards compatibility,
-	/// you may instead walk the chain backwards, calling `blocks_disconnected` for each block
-	/// that is disconnected in a reorg.
-	fn blocks_disconnected(&self, fork_point_block: BestBlock);
+	/// The provided [`BlockLocator`] identifies the new best block after disconnecting blocks in
+	/// the reorg but before connecting new ones (i.e. the "fork point" block). For backwards
+	/// compatibility, you may instead walk the chain backwards, calling `blocks_disconnected` for
+	/// each block that is disconnected in a reorg.
+	fn blocks_disconnected(&self, fork_point_block: BlockLocator);
 }
 
 /// The `Confirm` trait is used to notify LDK when relevant transactions have been confirmed on
@@ -233,11 +319,10 @@ pub enum ChannelMonitorUpdateStatus {
 	/// This includes performing any `fsync()` calls required to ensure the update is guaranteed to
 	/// be available on restart even if the application crashes.
 	///
-	/// If you return this variant, you cannot later return [`InProgress`] from the same instance of
-	/// [`Persist`]/[`Watch`] without first restarting.
+	/// You cannot switch from [`InProgress`] to this variant for the same channel without first
+	/// restarting. However, switching from this variant to [`InProgress`] is always allowed.
 	///
 	/// [`InProgress`]: ChannelMonitorUpdateStatus::InProgress
-	/// [`Persist`]: chainmonitor::Persist
 	Completed,
 	/// Indicates that the update will happen asynchronously in the background or that a transient
 	/// failure occurred which is being retried in the background and will eventually complete.
@@ -263,12 +348,7 @@ pub enum ChannelMonitorUpdateStatus {
 	/// reliable, this feature is considered beta, and a handful of edge-cases remain. Until the
 	/// remaining cases are fixed, in rare cases, *using this feature may lead to funds loss*.
 	///
-	/// If you return this variant, you cannot later return [`Completed`] from the same instance of
-	/// [`Persist`]/[`Watch`] without first restarting.
-	///
 	/// [`InProgress`]: ChannelMonitorUpdateStatus::InProgress
-	/// [`Completed`]: ChannelMonitorUpdateStatus::Completed
-	/// [`Persist`]: chainmonitor::Persist
 	InProgress,
 	/// Indicates that an update has failed and will not complete at any point in the future.
 	///
@@ -327,6 +407,8 @@ pub trait Watch<ChannelSigner: EcdsaChannelSigner> {
 	/// [`ChannelMonitorUpdateStatus::InProgress`] and eventually complete. If a failure truly
 	/// cannot be retried, the node should shut down immediately after returning
 	/// [`ChannelMonitorUpdateStatus::UnrecoverableError`], see its documentation for more info.
+	///
+	/// See [`ChannelMonitorUpdateStatus`] for requirements on when each variant may be returned.
 	///
 	/// [`ChannelManager`]: crate::ln::channelmanager::ChannelManager
 	fn update_channel(
@@ -452,7 +534,7 @@ impl<T: Listen> Listen for dyn core::ops::Deref<Target = T> {
 		(**self).filtered_block_connected(header, txdata, height);
 	}
 
-	fn blocks_disconnected(&self, fork_point: BestBlock) {
+	fn blocks_disconnected(&self, fork_point: BlockLocator) {
 		(**self).blocks_disconnected(fork_point);
 	}
 }
@@ -467,7 +549,7 @@ where
 		self.1.filtered_block_connected(header, txdata, height);
 	}
 
-	fn blocks_disconnected(&self, fork_point: BestBlock) {
+	fn blocks_disconnected(&self, fork_point: BlockLocator) {
 		self.0.blocks_disconnected(fork_point);
 		self.1.blocks_disconnected(fork_point);
 	}
@@ -493,5 +575,47 @@ impl ClaimId {
 		engine.input(&self.0);
 		engine.input(bytes);
 		ClaimId(Sha256::from_engine(engine).to_byte_array())
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use bitcoin::hashes::Hash;
+
+	#[test]
+	fn test_best_block() {
+		let hash1 = BlockHash::from_slice(&[1; 32]).unwrap();
+		let mut chain_a = BlockLocator::new(hash1, 100);
+		let mut chain_b = BlockLocator::new(hash1, 100);
+
+		// Test get_hash_at_height on initial block
+		assert_eq!(chain_a.get_hash_at_height(100), Some(hash1));
+		assert_eq!(chain_a.get_hash_at_height(101), None);
+		assert_eq!(chain_a.get_hash_at_height(99), None);
+
+		// Test find_common_ancestor with identical blocks
+		assert_eq!(chain_a.find_common_ancestor(&chain_b), Some((hash1, 100)));
+
+		let hash2 = BlockHash::from_slice(&[2; 32]).unwrap();
+		chain_a.advance(hash2);
+		assert_eq!(chain_a.height, 101);
+		assert_eq!(chain_a.block_hash, hash2);
+		assert_eq!(chain_a.previous_blocks[0], Some(hash1));
+		assert_eq!(chain_a.get_hash_at_height(101), Some(hash2));
+		assert_eq!(chain_a.get_hash_at_height(100), Some(hash1));
+
+		// Test find_common_ancestor with different heights
+		assert_eq!(chain_a.find_common_ancestor(&chain_b), Some((hash1, 100)));
+
+		// Test find_common_ancestor with diverged chains but the same height
+		let hash_b3 = BlockHash::from_slice(&[33; 32]).unwrap();
+		chain_b.advance(hash_b3);
+		assert_eq!(chain_a.find_common_ancestor(&chain_b), Some((hash1, 100)));
+
+		// Test find_common_ancestor with no common history
+		let hash_other = BlockHash::from_slice(&[99; 32]).unwrap();
+		let chain_c = BlockLocator::new(hash_other, 200);
+		assert_eq!(chain_a.find_common_ancestor(&chain_c), None);
 	}
 }

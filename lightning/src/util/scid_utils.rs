@@ -73,12 +73,12 @@ pub fn scid_from_parts(
 /// 3) payments intended to be intercepted will route using a fake scid (this is typically used so
 ///    the forwarding node can open a JIT channel to the next hop)
 pub(crate) mod fake_scid {
-	use crate::crypto::chacha20::ChaCha20;
 	use crate::prelude::*;
 	use crate::sign::EntropySource;
 	use crate::util::scid_utils;
 	use bitcoin::constants::ChainHash;
 	use bitcoin::Network;
+	use chacha20_poly1305::chacha20::{ChaCha20, Key, Nonce};
 
 	const TEST_SEGWIT_ACTIVATION_HEIGHT: u32 = 1;
 	const MAINNET_SEGWIT_ACTIVATION_HEIGHT: u32 = 481_824;
@@ -150,15 +150,15 @@ pub(crate) mod fake_scid {
 		fn get_encrypted_vout(
 			&self, block_height: u32, tx_index: u32, fake_scid_rand_bytes: &[u8; 32],
 		) -> u8 {
-			let mut salt = [0 as u8; 8];
+			let mut salt = [0 as u8; 12];
 			let block_height_bytes = block_height.to_be_bytes();
-			salt[0..4].copy_from_slice(&block_height_bytes);
+			salt[4..8].copy_from_slice(&block_height_bytes);
 			let tx_index_bytes = tx_index.to_be_bytes();
-			salt[4..8].copy_from_slice(&tx_index_bytes);
+			salt[8..12].copy_from_slice(&tx_index_bytes);
 
-			let mut chacha = ChaCha20::new(fake_scid_rand_bytes, &salt);
+			let mut chacha = ChaCha20::new(Key::new(*fake_scid_rand_bytes), Nonce::new(salt), 0);
 			let mut vout_byte = [*self as u8];
-			chacha.process_in_place(&mut vout_byte);
+			chacha.apply_keystream(&mut vout_byte);
 			vout_byte[0] & NAMESPACE_ID_BITMASK
 		}
 	}
@@ -180,7 +180,7 @@ pub(crate) mod fake_scid {
 		let namespace = Namespace::Phantom;
 		let valid_vout = namespace.get_encrypted_vout(block_height, tx_index, fake_scid_rand_bytes);
 		block_height >= segwit_activation_height(chain_hash)
-			&& valid_vout == scid_utils::vout_from_scid(scid) as u8
+			&& valid_vout as u16 == scid_utils::vout_from_scid(scid)
 	}
 
 	/// Returns whether the given fake scid falls into the intercept namespace.
@@ -192,7 +192,7 @@ pub(crate) mod fake_scid {
 		let namespace = Namespace::Intercept;
 		let valid_vout = namespace.get_encrypted_vout(block_height, tx_index, fake_scid_rand_bytes);
 		block_height >= segwit_activation_height(chain_hash)
-			&& valid_vout == scid_utils::vout_from_scid(scid) as u8
+			&& valid_vout as u16 == scid_utils::vout_from_scid(scid)
 	}
 
 	#[cfg(test)]
@@ -248,6 +248,15 @@ pub(crate) mod fake_scid {
 			assert!(is_valid_phantom(&fake_scid_rand_bytes, valid_fake_scid, &testnet_genesis));
 			let invalid_fake_scid = scid_utils::scid_from_parts(1, 0, 12).unwrap();
 			assert!(!is_valid_phantom(&fake_scid_rand_bytes, invalid_fake_scid, &testnet_genesis));
+			// A scid whose low byte matches the namespace value but whose high byte is set must be
+			// rejected (this was previously broken).
+			let high_byte_fake_scid =
+				scid_utils::scid_from_parts(1, 0, valid_encrypted_vout as u64 | 0x0100).unwrap();
+			assert!(!is_valid_phantom(
+				&fake_scid_rand_bytes,
+				high_byte_fake_scid,
+				&testnet_genesis
+			));
 		}
 
 		#[test]
@@ -263,6 +272,15 @@ pub(crate) mod fake_scid {
 			assert!(!is_valid_intercept(
 				&fake_scid_rand_bytes,
 				invalid_fake_scid,
+				&testnet_genesis
+			));
+			// A scid whose low byte matches the namespace value but whose high byte is set must be
+			// rejected (this was previously broken).
+			let high_byte_fake_scid =
+				scid_utils::scid_from_parts(1, 0, valid_encrypted_vout as u64 | 0x0100).unwrap();
+			assert!(!is_valid_intercept(
+				&fake_scid_rand_bytes,
+				high_byte_fake_scid,
 				&testnet_genesis
 			));
 		}

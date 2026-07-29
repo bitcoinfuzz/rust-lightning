@@ -25,8 +25,9 @@ use crate::ln::channel::{
 	EXPIRE_PREV_CONFIG_TICKS,
 };
 use crate::ln::channelmanager::{
-	HTLCForwardInfo, PaymentId, PendingAddHTLCInfo, PendingHTLCRouting, RecentPaymentDetails,
-	BREAKDOWN_TIMEOUT, MIN_CLTV_EXPIRY_DELTA, MPP_TIMEOUT_TICKS,
+	Bolt11InvoiceParameters, HTLCForwardInfo, OptionalBolt11PaymentParams, PaymentId,
+	PendingAddHTLCInfo, PendingHTLCRouting, RecentPaymentDetails, BREAKDOWN_TIMEOUT,
+	MIN_CLTV_EXPIRY_DELTA, MPP_TIMEOUT_TICKS,
 };
 use crate::ln::msgs;
 use crate::ln::msgs::{BaseMessageHandler, ChannelMessageHandler, MessageSendEvent};
@@ -38,23 +39,21 @@ use crate::ln::outbound_payment::{
 use crate::ln::types::ChannelId;
 use crate::routing::gossip::{EffectiveCapacity, RoutingFees};
 use crate::routing::router::{
-	get_route, Path, PaymentParameters, Route, RouteHint, RouteHintHop, RouteHop, RouteParameters,
-	Router,
+	Path, PaymentParameters, Route, RouteHint, RouteHintHop, RouteHop, RouteParameters, Router,
 };
 use crate::routing::scoring::ChannelUsage;
 use crate::sign::EntropySource;
 use crate::types::features::{Bolt11InvoiceFeatures, ChannelTypeFeatures};
 use crate::types::payment::{PaymentHash, PaymentPreimage, PaymentSecret};
 use crate::types::string::UntrustedString;
-use crate::util::config::HTLCInterceptionFlags;
+use crate::util::config::{HTLCInterceptionFlags, UserConfig};
 use crate::util::errors::APIError;
 use crate::util::ser::Writeable;
-use crate::util::test_utils;
-
 use bitcoin::hashes::sha256::Hash as Sha256;
 use bitcoin::hashes::Hash;
-use bitcoin::network::Network;
 use bitcoin::secp256k1::{Secp256k1, SecretKey};
+
+use lightning_invoice::{Bolt11InvoiceDescription, Description};
 
 use crate::prelude::*;
 
@@ -97,6 +96,8 @@ fn mpp_failure() {
 	route.paths[1].hops[0].pubkey = node_c_id;
 	route.paths[1].hops[0].short_channel_id = chan_2_id;
 	route.paths[1].hops[1].short_channel_id = chan_4_id;
+	route.route_params.final_value_msat *= 2;
+
 	let paths: &[&[_]] = &[&[&nodes[1], &nodes[3]], &[&nodes[2], &nodes[3]]];
 	send_along_route_with_secret(&nodes[0], route, paths, 200_000, payment_hash, payment_secret);
 	fail_payment_along_route(&nodes[0], paths, false, payment_hash);
@@ -137,13 +138,14 @@ fn mpp_retry() {
 	route.paths[1].hops[0].pubkey = node_c_id;
 	route.paths[1].hops[0].short_channel_id = chan_2_update.contents.short_channel_id;
 	route.paths[1].hops[1].short_channel_id = chan_4_update.contents.short_channel_id;
+	route.route_params.final_value_msat *= 2;
 
 	// Initiate the MPP payment.
 	let id = PaymentId(hash.0);
-	let mut route_params = route.route_params.clone().unwrap();
+	let mut route_params = route.route_params.clone();
 
 	nodes[0].router.expect_find_route(route_params.clone(), Ok(route.clone()));
-	let onion = RecipientOnionFields::secret_only(pay_secret);
+	let onion = RecipientOnionFields::secret_only(pay_secret, amt_msat * 2);
 	let retry = Retry::Attempts(1);
 	nodes[0].node.send_payment(hash, onion, id, route_params.clone(), retry).unwrap();
 	check_added_monitors(&nodes[0], 2); // one monitor per path
@@ -190,7 +192,7 @@ fn mpp_retry() {
 	// Check the remaining max total routing fee for the second attempt is 50_000 - 1_000 msat fee
 	// used by the first path
 	route_params.max_total_routing_fee_msat = Some(max_fee - 1_000);
-	route.route_params = Some(route_params.clone());
+	route.route_params = route_params.clone();
 	nodes[0].router.expect_find_route(route_params, Ok(route));
 	expect_and_process_pending_htlcs(&nodes[0], false);
 	check_added_monitors(&nodes[0], 1);
@@ -213,7 +215,9 @@ fn mpp_retry_overpay() {
 	let node_cfgs = create_node_cfgs(4, &chanmon_cfgs);
 
 	let mut user_config = test_legacy_channel_config();
-	user_config.channel_handshake_config.max_inbound_htlc_value_in_flight_percent_of_channel = 100;
+	user_config
+		.channel_handshake_config
+		.announced_channel_max_inbound_htlc_value_in_flight_percentage = 100;
 	let mut limited_1 = user_config.clone();
 	limited_1.channel_handshake_config.our_htlc_minimum_msat = 35_000_000;
 	let mut limited_2 = user_config.clone();
@@ -246,22 +250,25 @@ fn mpp_retry_overpay() {
 	let (mut route, hash, payment_preimage, pay_secret) =
 		get_route_and_payment_hash!(nodes[0], nodes[3], payment_params, amt_msat, max_fee);
 
-	// Check we overpay on the second path which we're about to fail.
+	// Check we overpay on the second path which we're about to fail. Path ordering is not fixed,
+	// so we identify paths by first-hop pubkey.
 	assert_eq!(chan_1_update.contents.fee_proportional_millionths, 0);
-	let overpaid_amount_1 = route.paths[0].fee_msat() as u32 - chan_1_update.contents.fee_base_msat;
+	let path_via_b = route.paths.iter().find(|p| p.hops[0].pubkey == node_b_id).unwrap();
+	let overpaid_amount_1 = path_via_b.fee_msat() as u32 - chan_1_update.contents.fee_base_msat;
 	assert_eq!(overpaid_amount_1, 0);
 
 	assert_eq!(chan_2_update.contents.fee_proportional_millionths, 0);
-	let overpaid_amount_2 = route.paths[1].fee_msat() as u32 - chan_2_update.contents.fee_base_msat;
+	let path_via_c = route.paths.iter().find(|p| p.hops[0].pubkey == node_c_id).unwrap();
+	let overpaid_amount_2 = path_via_c.fee_msat() as u32 - chan_2_update.contents.fee_base_msat;
 
 	let total_overpaid_amount = overpaid_amount_1 + overpaid_amount_2;
 
 	// Initiate the payment.
 	let id = PaymentId(hash.0);
-	let mut route_params = route.route_params.clone().unwrap();
+	let mut route_params = route.route_params.clone();
 
 	nodes[0].router.expect_find_route(route_params.clone(), Ok(route.clone()));
-	let onion = RecipientOnionFields::secret_only(pay_secret);
+	let onion = RecipientOnionFields::secret_only(pay_secret, amt_msat);
 	let retry = Retry::Attempts(1);
 	nodes[0].node.send_payment(hash, onion, id, route_params.clone(), retry).unwrap();
 	check_added_monitors(&nodes[0], 2); // one monitor per path
@@ -300,11 +307,13 @@ fn mpp_retry_overpay() {
 	// Rebalance the channel so the second half of the payment can succeed.
 	send_payment(&nodes[3], &[&nodes[2]], 38_000_000);
 
-	// Retry the second half of the payment and make sure it succeeds.
-	let first_path_value = route.paths[0].final_value_msat();
+	// Retry the second half of the payment and make sure it succeeds. Identify the successful
+	// path (through nodes[1]) by first-hop pubkey, since path ordering is not stable.
+	let path_via_b_idx = route.paths.iter().position(|p| p.hops[0].pubkey == node_b_id).unwrap();
+	let first_path_value = route.paths[path_via_b_idx].final_value_msat();
 	assert_eq!(first_path_value, 36_000_000);
 
-	route.paths.remove(0);
+	route.paths.remove(path_via_b_idx);
 	route_params.final_value_msat -= first_path_value;
 	let chan_4_scid = chan_4_update.contents.short_channel_id;
 	route_params.payment_params.previously_failed_channels.push(chan_4_scid);
@@ -312,7 +321,7 @@ fn mpp_retry_overpay() {
 	// base fee, but not for overpaid value of the first try.
 	route_params.max_total_routing_fee_msat.as_mut().map(|m| *m -= 1000);
 
-	route.route_params = Some(route_params.clone());
+	route.route_params = route_params.clone();
 	nodes[0].router.expect_find_route(route_params, Ok(route));
 	nodes[0].node.process_pending_htlc_forwards();
 
@@ -334,7 +343,7 @@ fn mpp_retry_overpay() {
 	expect_payment_sent!(&nodes[0], payment_preimage, Some(expected_total_fee_msat));
 }
 
-fn do_mpp_receive_timeout(send_partial_mpp: bool) {
+fn do_mpp_receive_timeout(send_partial_mpp: bool, keysend: bool) {
 	let chanmon_cfgs = create_chanmon_cfgs(4);
 	let node_cfgs = create_node_cfgs(4, &chanmon_cfgs);
 	let node_chanmgrs = create_node_chanmgrs(4, &node_cfgs, &[None, None, None, None]);
@@ -350,8 +359,12 @@ fn do_mpp_receive_timeout(send_partial_mpp: bool) {
 	let (chan_3_update, _, chan_3_id, _) = create_announced_chan_between_nodes(&nodes, 1, 3);
 	let (chan_4_update, _, _, _) = create_announced_chan_between_nodes(&nodes, 2, 3);
 
-	let (mut route, hash, payment_preimage, payment_secret) =
-		get_route_and_payment_hash!(nodes[0], nodes[3], 100_000);
+	let (mut route, hash, payment_preimage, payment_secret) = if keysend {
+		let payment_params = PaymentParameters::for_keysend(node_d_id, TEST_FINAL_CLTV, true);
+		get_route_and_payment_hash!(nodes[0], nodes[3], payment_params, 100_000)
+	} else {
+		get_route_and_payment_hash!(nodes[0], nodes[3], 100_000)
+	};
 	let path = route.paths[0].clone();
 	route.paths.push(path);
 	route.paths[0].hops[0].pubkey = node_b_id;
@@ -360,10 +373,26 @@ fn do_mpp_receive_timeout(send_partial_mpp: bool) {
 	route.paths[1].hops[0].pubkey = node_c_id;
 	route.paths[1].hops[0].short_channel_id = chan_2_update.contents.short_channel_id;
 	route.paths[1].hops[1].short_channel_id = chan_4_update.contents.short_channel_id;
+	route.route_params.final_value_msat *= 2;
 
 	// Initiate the MPP payment.
-	let onion = RecipientOnionFields::secret_only(payment_secret);
-	nodes[0].node.send_payment_with_route(route, hash, onion, PaymentId(hash.0)).unwrap();
+	let onion = RecipientOnionFields::secret_only(payment_secret, 200_000);
+	if keysend {
+		let route_params = route.route_params.clone();
+		nodes[0].router.expect_find_route(route_params.clone(), Ok(route.clone()));
+		nodes[0]
+			.node
+			.send_spontaneous_payment(
+				Some(payment_preimage),
+				onion,
+				PaymentId(hash.0),
+				route_params,
+				Retry::Attempts(0),
+			)
+			.unwrap();
+	} else {
+		nodes[0].node.send_payment_with_route(route, hash, onion, PaymentId(hash.0)).unwrap();
+	}
 	check_added_monitors(&nodes[0], 2); // one monitor per path
 	let mut events = nodes[0].node.get_and_clear_pending_msg_events();
 	assert_eq!(events.len(), 2);
@@ -412,7 +441,17 @@ fn do_mpp_receive_timeout(send_partial_mpp: bool) {
 		let node_2_msgs = remove_first_msg_event_to_node(&node_c_id, &mut events);
 		let path = &[&nodes[2], &nodes[3]];
 		let payment_secret = Some(payment_secret);
-		pass_along_path(&nodes[0], path, 200_000, hash, payment_secret, node_2_msgs, true, None);
+		let expected_preimage = if keysend { Some(payment_preimage) } else { None };
+		pass_along_path(
+			&nodes[0],
+			path,
+			200_000,
+			hash,
+			payment_secret,
+			node_2_msgs,
+			true,
+			expected_preimage,
+		);
 
 		// Even after MPP_TIMEOUT_TICKS we should not timeout the MPP if we have all the parts
 		for _ in 0..MPP_TIMEOUT_TICKS {
@@ -426,8 +465,14 @@ fn do_mpp_receive_timeout(send_partial_mpp: bool) {
 
 #[test]
 fn mpp_receive_timeout() {
-	do_mpp_receive_timeout(true);
-	do_mpp_receive_timeout(false);
+	do_mpp_receive_timeout(true, false);
+	do_mpp_receive_timeout(false, false);
+}
+
+#[test]
+fn keysend_mpp_receive_timeout() {
+	do_mpp_receive_timeout(true, true);
+	do_mpp_receive_timeout(false, true);
 }
 
 #[test]
@@ -457,7 +502,7 @@ fn do_test_keysend_payments(public_node: bool) {
 
 	{
 		let preimage = Some(PaymentPreimage([42; 32]));
-		let onion = RecipientOnionFields::spontaneous_empty();
+		let onion = RecipientOnionFields::spontaneous_empty(10000);
 		let retry = Retry::Attempts(1);
 		let id = PaymentId([42; 32]);
 		nodes[0].node.send_spontaneous_payment(preimage, onion, id, route_params, retry).unwrap();
@@ -487,7 +532,12 @@ fn do_test_keysend_payments(public_node: bool) {
 fn test_mpp_keysend() {
 	let chanmon_cfgs = create_chanmon_cfgs(4);
 	let node_cfgs = create_node_cfgs(4, &chanmon_cfgs);
-	let node_chanmgrs = create_node_chanmgrs(4, &node_cfgs, &[None, None, None, None]);
+	let mut config = test_default_channel_config();
+	// Set the percentage to the default value at the time this test was written
+	config.channel_handshake_config.announced_channel_max_inbound_htlc_value_in_flight_percentage =
+		10;
+	let configs: [Option<UserConfig>; 4] = core::array::from_fn(|_| Some(config.clone()));
+	let node_chanmgrs = create_node_chanmgrs(4, &node_cfgs, &configs);
 	let nodes = create_network(4, &node_cfgs, &node_chanmgrs);
 
 	let node_b_id = nodes[1].node.get_our_node_id();
@@ -507,7 +557,7 @@ fn test_mpp_keysend() {
 
 	let preimage = Some(PaymentPreimage([42; 32]));
 	let payment_secret = PaymentSecret([42; 32]);
-	let onion = RecipientOnionFields::secret_only(payment_secret);
+	let onion = RecipientOnionFields::secret_only(payment_secret, recv_value);
 	let retry = Retry::Attempts(0);
 	let id = PaymentId([42; 32]);
 	let hash =
@@ -550,7 +600,7 @@ fn test_fulfill_hold_times() {
 
 	let preimage = Some(PaymentPreimage([42; 32]));
 	let payment_secret = PaymentSecret([42; 32]);
-	let onion = RecipientOnionFields::secret_only(payment_secret);
+	let onion = RecipientOnionFields::secret_only(payment_secret, recv_value);
 	let retry = Retry::Attempts(0);
 	let id = PaymentId([42; 32]);
 	let hash =
@@ -618,9 +668,9 @@ fn test_reject_mpp_keysend_htlc_mismatching_secret() {
 	route.paths[0].hops[1].short_channel_id = chan_3_id;
 
 	let payment_id_0 = PaymentId(nodes[0].keys_manager.backing.get_secure_random_bytes());
-	nodes[0].router.expect_find_route(route.route_params.clone().unwrap(), Ok(route.clone()));
-	let params = route.route_params.clone().unwrap();
-	let onion = RecipientOnionFields::spontaneous_empty();
+	nodes[0].router.expect_find_route(route.route_params.clone(), Ok(route.clone()));
+	let params = route.route_params.clone();
+	let onion = RecipientOnionFields::spontaneous_empty(amount);
 	let retry = Retry::Attempts(0);
 	nodes[0].node.send_spontaneous_payment(preimage, onion, payment_id_0, params, retry).unwrap();
 	check_added_monitors(&nodes[0], 1);
@@ -666,10 +716,10 @@ fn test_reject_mpp_keysend_htlc_mismatching_secret() {
 	route.paths[0].hops[1].short_channel_id = chan_4_id;
 
 	let payment_id_1 = PaymentId(nodes[0].keys_manager.backing.get_secure_random_bytes());
-	nodes[0].router.expect_find_route(route.route_params.clone().unwrap(), Ok(route.clone()));
+	nodes[0].router.expect_find_route(route.route_params.clone(), Ok(route.clone()));
 
-	let onion = RecipientOnionFields::spontaneous_empty();
-	let params = route.route_params.clone().unwrap();
+	let onion = RecipientOnionFields::spontaneous_empty(amount);
+	let params = route.route_params.clone();
 	let retry = Retry::Attempts(0);
 	nodes[0].node.send_spontaneous_payment(preimage, onion, payment_id_1, params, retry).unwrap();
 	check_added_monitors(&nodes[0], 1);
@@ -757,7 +807,7 @@ fn no_pending_leak_on_initial_send_failure() {
 	nodes[0].node.peer_disconnected(node_b_id);
 	nodes[1].node.peer_disconnected(node_a_id);
 
-	let onion = RecipientOnionFields::secret_only(payment_secret);
+	let onion = RecipientOnionFields::secret_only(payment_secret, 100_000);
 	let payment_id = PaymentId(payment_hash.0);
 	let res = nodes[0].node.send_payment_with_route(route, payment_hash, onion, payment_id);
 	unwrap_send_err!(nodes[0], res, true, APIError::ChannelUnavailable { ref err },
@@ -809,8 +859,8 @@ fn do_retry_with_no_persist(confirm_before_reload: bool) {
 	let (payment_preimage_1, payment_hash_1, _, payment_id_1) =
 		send_along_route(&nodes[0], route.clone(), &[&nodes[1], &nodes[2]], 1_000_000);
 
-	let route_params = route.route_params.unwrap().clone();
-	let onion = RecipientOnionFields::secret_only(payment_secret);
+	let route_params = route.route_params.clone();
+	let onion = RecipientOnionFields::secret_only(payment_secret, amt_msat);
 	let id = PaymentId(payment_hash.0);
 	nodes[0].node.send_payment(payment_hash, onion, id, route_params, Retry::Attempts(1)).unwrap();
 	check_added_monitors(&nodes[0], 1);
@@ -895,15 +945,20 @@ fn do_retry_with_no_persist(confirm_before_reload: bool) {
 		} => {
 			assert_eq!(node_id, node_b_id);
 			nodes[1].node.handle_error(node_a_id, msg);
-			check_closed_event(&nodes[1], 1, ClosureReason::CounterpartyForceClosed { peer_msg: UntrustedString(format!("Got a message for a channel from the wrong node! No such channel for the passed counterparty_node_id {}",
-				&node_b_id)) }, &[node_a_id], 100000);
+			let peer_msg = format!(
+				"Got a message for a channel from the wrong node! No such channel_id {} for the passed counterparty_node_id {}",
+				chan_id, node_b_id
+			);
+			let reason =
+				ClosureReason::CounterpartyForceClosed { peer_msg: UntrustedString(peer_msg) };
+			check_closed_event(&nodes[1], 1, reason, &[node_a_id], 100000);
 			check_added_monitors(&nodes[1], 1);
 			assert_eq!(nodes[1].tx_broadcaster.txn_broadcasted.lock().unwrap().len(), 1);
 			nodes[1].tx_broadcaster.clear();
 		},
 		_ => panic!("Unexpected event"),
 	}
-	check_closed_broadcast!(nodes[1], false);
+	check_closed_broadcast(&nodes[1], 1, false);
 
 	// Now claim the first payment, which should allow nodes[1] to claim the payment on-chain when
 	// we close in a moment.
@@ -987,7 +1042,7 @@ fn do_retry_with_no_persist(confirm_before_reload: bool) {
 		nodes[1].node.timer_tick_occurred();
 	}
 
-	let onion = RecipientOnionFields::secret_only(payment_secret);
+	let onion = RecipientOnionFields::secret_only(payment_secret, 1_000_000);
 	// Check that we cannot retry a fulfilled payment
 	nodes[0]
 		.node
@@ -995,7 +1050,7 @@ fn do_retry_with_no_persist(confirm_before_reload: bool) {
 		.unwrap_err();
 	// ...but if we send with a different PaymentId the payment should fly
 	let id = PaymentId(payment_hash.0);
-	let onion = RecipientOnionFields::secret_only(payment_secret);
+	let onion = RecipientOnionFields::secret_only(payment_secret, 1_000_000);
 	nodes[0].node.send_payment_with_route(new_route.clone(), payment_hash, onion, id).unwrap();
 	check_added_monitors(&nodes[0], 1);
 
@@ -1101,18 +1156,19 @@ fn do_test_completed_payment_not_retryable_on_reload(use_dust: bool) {
 		} => {
 			assert_eq!(node_id, node_b_id);
 			nodes[1].node.handle_error(node_a_id, msg);
-			let msg = format!(
-				"Got a message for a channel from the wrong node! No such channel for the passed counterparty_node_id {}",
-				&node_b_id
+			let peer_msg = format!(
+				"Got a message for a channel from the wrong node! No such channel_id {} for the passed counterparty_node_id {}",
+				chan_id, node_b_id
 			);
-			let reason = ClosureReason::CounterpartyForceClosed { peer_msg: UntrustedString(msg) };
+			let reason =
+				ClosureReason::CounterpartyForceClosed { peer_msg: UntrustedString(peer_msg) };
 			check_closed_event(&nodes[1], 1, reason, &[node_a_id], 100000);
 			check_added_monitors(&nodes[1], 1);
 			bs_commitment_tx = nodes[1].tx_broadcaster.txn_broadcasted.lock().unwrap().split_off(0);
 		},
 		_ => panic!("Unexpected event"),
 	}
-	check_closed_broadcast!(nodes[1], false);
+	check_closed_broadcast(&nodes[1], 1, false);
 
 	// Now fail back the payment from nodes[2] to nodes[1]. This doesn't really matter as the
 	// previous hop channel is already on-chain, but it makes nodes[2] willing to see additional
@@ -1163,7 +1219,7 @@ fn do_test_completed_payment_not_retryable_on_reload(use_dust: bool) {
 	// If we attempt to retry prior to the HTLC-Timeout (or commitment transaction, for dust HTLCs)
 	// confirming, we will fail as it's considered still-pending...
 	let (new_route, _, _, _) = get_route_and_payment_hash!(nodes[0], nodes[2], amt);
-	let onion = RecipientOnionFields::secret_only(payment_secret);
+	let onion = RecipientOnionFields::secret_only(payment_secret, amt);
 	match nodes[0].node.send_payment_with_route(new_route.clone(), hash, onion, payment_id) {
 		Err(RetryableSendFailure::DuplicatePayment) => {},
 		_ => panic!("Unexpected error"),
@@ -1183,7 +1239,7 @@ fn do_test_completed_payment_not_retryable_on_reload(use_dust: bool) {
 	node_a_ser = nodes[0].node.encode();
 
 	// After the payment failed, we're free to send it again.
-	let onion = RecipientOnionFields::secret_only(payment_secret);
+	let onion = RecipientOnionFields::secret_only(payment_secret, amt);
 	nodes[0].node.send_payment_with_route(new_route.clone(), hash, onion, payment_id).unwrap();
 	assert!(!nodes[0].node.get_and_clear_pending_msg_events().is_empty());
 
@@ -1200,13 +1256,13 @@ fn do_test_completed_payment_not_retryable_on_reload(use_dust: bool) {
 
 	// Now resend the payment, delivering the HTLC and actually claiming it this time. This ensures
 	// the payment is not (spuriously) listed as still pending.
-	let onion = RecipientOnionFields::secret_only(payment_secret);
+	let onion = RecipientOnionFields::secret_only(payment_secret, amt);
 	nodes[0].node.send_payment_with_route(new_route.clone(), hash, onion, payment_id).unwrap();
 	check_added_monitors(&nodes[0], 1);
 	pass_along_route(&nodes[0], &[&[&nodes[1], &nodes[2]]], amt, hash, payment_secret);
 	claim_payment(&nodes[0], &[&nodes[1], &nodes[2]], payment_preimage);
 
-	let onion = RecipientOnionFields::secret_only(payment_secret);
+	let onion = RecipientOnionFields::secret_only(payment_secret, amt);
 	match nodes[0].node.send_payment_with_route(new_route.clone(), hash, onion, payment_id) {
 		Err(RetryableSendFailure::DuplicatePayment) => {},
 		_ => panic!("Unexpected error"),
@@ -1228,7 +1284,7 @@ fn do_test_completed_payment_not_retryable_on_reload(use_dust: bool) {
 
 	reconnect_nodes(ReconnectArgs::new(&nodes[0], &nodes[1]));
 
-	let onion = RecipientOnionFields::secret_only(payment_secret);
+	let onion = RecipientOnionFields::secret_only(payment_secret, amt);
 	match nodes[0].node.send_payment_with_route(new_route, hash, onion, payment_id) {
 		Err(RetryableSendFailure::DuplicatePayment) => {},
 		_ => panic!("Unexpected error"),
@@ -1277,7 +1333,7 @@ fn do_test_dup_htlc_onchain_doesnt_fail_on_reload(
 		.node
 		.force_close_broadcasting_latest_txn(&chan_id, &node_b_id, message.clone())
 		.unwrap();
-	check_closed_broadcast!(nodes[0], true);
+	check_closed_broadcast(&nodes[0], 1, true);
 	check_added_monitors(&nodes[0], 1);
 	let reason = ClosureReason::HolderForceClosed { broadcasted_latest_txn: Some(true), message };
 	check_closed_event(&nodes[0], 1, reason, &[node_b_id], 100000);
@@ -1493,41 +1549,31 @@ fn get_ldk_payment_preimage() {
 	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
 	let mut nodes = create_network(2, &node_cfgs, &node_chanmgrs);
 
-	let node_a_id = nodes[0].node.get_our_node_id();
 	let node_b_id = nodes[1].node.get_our_node_id();
 
 	create_announced_chan_between_nodes(&nodes, 0, 1);
 
 	let amt_msat = 60_000;
 	let expiry_secs = 60 * 60;
-	let (payment_hash, payment_secret) =
-		nodes[1].node.create_inbound_payment(Some(amt_msat), expiry_secs, None).unwrap();
+	let (payment_hash, payment_secret, _) =
+		nodes[1].node.create_inbound_payment(Some(amt_msat), expiry_secs, None, None).unwrap();
 
 	let payment_params = PaymentParameters::from_node_id(node_b_id, TEST_FINAL_CLTV)
 		.with_bolt11_features(nodes[1].node.bolt11_invoice_features())
 		.unwrap();
-	let scorer = test_utils::TestScorer::new();
-	let keys_manager = test_utils::TestKeysInterface::new(&[0u8; 32], Network::Testnet);
-	let random_seed_bytes = keys_manager.get_secure_random_bytes();
 	let route_params = RouteParameters::from_payment_params_and_value(payment_params, amt_msat);
-	let first_hops = nodes[0].node.list_usable_channels();
-	let route = get_route(
-		&node_a_id,
-		&route_params,
-		&nodes[0].network_graph.read_only(),
-		Some(&first_hops.iter().collect::<Vec<_>>()),
-		nodes[0].logger,
-		&scorer,
-		&Default::default(),
-		&random_seed_bytes,
-	);
-	let onion = RecipientOnionFields::secret_only(payment_secret);
+	let route = get_route(&nodes[0], &route_params).unwrap();
+	let onion = RecipientOnionFields::secret_only(payment_secret, amt_msat);
 	let id = PaymentId(payment_hash.0);
-	nodes[0].node.send_payment_with_route(route.unwrap(), payment_hash, onion, id).unwrap();
+	nodes[0].node.send_payment_with_route(route, payment_hash, onion, id).unwrap();
 	check_added_monitors(&nodes[0], 1);
 
-	// Make sure to use `get_payment_preimage`
-	let preimage = Some(nodes[1].node.get_payment_preimage(payment_hash, payment_secret).unwrap());
+	let preimage = Some(
+		nodes[1]
+			.node
+			.get_payment_preimage_decrypt_metadata(payment_hash, payment_secret, None)
+			.unwrap(),
+	);
 	let mut events = nodes[0].node.get_and_clear_pending_msg_events();
 	assert_eq!(events.len(), 1);
 	let event = events.pop().unwrap();
@@ -1535,6 +1581,182 @@ fn get_ldk_payment_preimage() {
 	let path = &[&nodes[1]];
 	pass_along_path(&nodes[0], path, amt_msat, payment_hash, payment_secret, event, true, preimage);
 	claim_payment_along_route(ClaimAlongRouteArgs::new(&nodes[0], &[path], preimage.unwrap()));
+}
+
+#[derive(Clone, Copy)]
+enum PaymentMetadataSource {
+	Bolt11Invoice,
+	CreateInboundPayment,
+	CreateInboundPaymentForHash,
+}
+
+fn do_payment_metadata_end_to_end(source: PaymentMetadataSource) {
+	// Generate a payment under each source, send a payment for it from another node, and verify
+	// that the `PaymentClaimable` event sees the (decrypted) payment_metadata that was originally
+	// provided. For sources which generate the preimage on our behalf, also check that
+	// `get_payment_preimage_decrypt_metadata` recovers the preimage and decrypts the metadata.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	create_announced_chan_between_nodes(&nodes, 0, 1);
+
+	let amt_msat = 50_000;
+	let node_b_id = nodes[1].node.get_our_node_id();
+	let plaintext_metadata = vec![0xde, 0xad, 0xbe, 0xef, 0x01, 0x02, 0x03, 0x04, 0x05];
+
+	// Whenever LDK is computing the preimage itself (the `Bolt11Invoice` and
+	// `CreateInboundPayment` cases), `encrypted_metadata` holds the encrypted bytes so we can feed
+	// them back into `get_payment_preimage_decrypt_metadata` below. For the user-hash case we know
+	// the preimage up front so we stash it in `provided_preimage` instead.
+	let (payment_hash, payment_secret, encrypted_metadata, provided_preimage) = match source {
+		PaymentMetadataSource::Bolt11Invoice => {
+			let description =
+				Bolt11InvoiceDescription::Direct(Description::new("test".to_string()).unwrap());
+			let invoice_params = Bolt11InvoiceParameters {
+				amount_msats: Some(amt_msat),
+				description,
+				payment_metadata: Some(plaintext_metadata.clone()),
+				..Default::default()
+			};
+			let invoice = nodes[1].node.create_bolt11_invoice(invoice_params).unwrap();
+			let payment_hash = invoice.payment_hash();
+			let payment_secret = *invoice.payment_secret();
+			let encrypted_metadata = invoice.payment_metadata().unwrap().clone();
+			// The encryption must produce different bytes than the plaintext for this test to be
+			// meaningful (otherwise the decryption could be a no-op and we wouldn't notice).
+			assert_ne!(encrypted_metadata, plaintext_metadata);
+
+			nodes[0]
+				.node
+				.pay_for_bolt11_invoice(
+					&invoice,
+					PaymentId(payment_hash.0),
+					None,
+					OptionalBolt11PaymentParams::default(),
+				)
+				.unwrap();
+			(payment_hash, payment_secret, encrypted_metadata, None)
+		},
+		PaymentMetadataSource::CreateInboundPayment => {
+			let (payment_hash, payment_secret, encrypted_metadata) = nodes[1]
+				.node
+				.create_inbound_payment(
+					Some(amt_msat),
+					7200,
+					None,
+					Some(plaintext_metadata.clone()),
+				)
+				.unwrap();
+			let encrypted_metadata = encrypted_metadata.unwrap();
+			assert_ne!(encrypted_metadata, plaintext_metadata);
+
+			let payment_params = PaymentParameters::from_node_id(node_b_id, TEST_FINAL_CLTV)
+				.with_bolt11_features(nodes[1].node.bolt11_invoice_features())
+				.unwrap();
+			let route_params =
+				RouteParameters::from_payment_params_and_value(payment_params, amt_msat);
+			let route = get_route(&nodes[0], &route_params).unwrap();
+			let onion = RecipientOnionFields {
+				payment_secret: Some(payment_secret),
+				payment_metadata: Some(encrypted_metadata.clone()),
+				custom_tlvs: vec![],
+				total_mpp_amount_msat: amt_msat,
+			};
+			nodes[0]
+				.node
+				.send_payment_with_route(route, payment_hash, onion, PaymentId(payment_hash.0))
+				.unwrap();
+			(payment_hash, payment_secret, encrypted_metadata, None)
+		},
+		PaymentMetadataSource::CreateInboundPaymentForHash => {
+			let payment_preimage = PaymentPreimage([0x77; 32]);
+			let payment_hash = PaymentHash(Sha256::hash(&payment_preimage.0).to_byte_array());
+			let (payment_secret, encrypted_metadata) = nodes[1]
+				.node
+				.create_inbound_payment_for_hash(
+					payment_hash,
+					Some(amt_msat),
+					7200,
+					None,
+					Some(plaintext_metadata.clone()),
+				)
+				.unwrap();
+			let encrypted_metadata = encrypted_metadata.unwrap();
+			assert_ne!(encrypted_metadata, plaintext_metadata);
+
+			let payment_params = PaymentParameters::from_node_id(node_b_id, TEST_FINAL_CLTV)
+				.with_bolt11_features(nodes[1].node.bolt11_invoice_features())
+				.unwrap();
+			let route_params =
+				RouteParameters::from_payment_params_and_value(payment_params, amt_msat);
+			let route = get_route(&nodes[0], &route_params).unwrap();
+			let onion = RecipientOnionFields {
+				payment_secret: Some(payment_secret),
+				payment_metadata: Some(encrypted_metadata.clone()),
+				custom_tlvs: vec![],
+				total_mpp_amount_msat: amt_msat,
+			};
+			nodes[0]
+				.node
+				.send_payment_with_route(route, payment_hash, onion, PaymentId(payment_hash.0))
+				.unwrap();
+			(payment_hash, payment_secret, encrypted_metadata, Some(payment_preimage))
+		},
+	};
+
+	check_added_monitors(&nodes[0], 1);
+
+	// For sources where LDK derived the preimage, exercise
+	// `get_payment_preimage_decrypt_metadata`: it must recover the preimage *and* decrypt the
+	// metadata buffer in place. For the user-hash source we just use the preimage we picked.
+	let preimage = if let Some(preimage) = provided_preimage {
+		preimage
+	} else {
+		let mut decrypted_metadata = encrypted_metadata.clone();
+		let preimage = nodes[1]
+			.node
+			.get_payment_preimage_decrypt_metadata(
+				payment_hash,
+				payment_secret,
+				Some(decrypted_metadata.as_mut_slice()),
+			)
+			.unwrap();
+		assert_eq!(decrypted_metadata, plaintext_metadata);
+		preimage
+	};
+	assert_eq!(PaymentHash(Sha256::hash(&preimage.0).to_byte_array()), payment_hash);
+
+	let mut events = nodes[0].node.get_and_clear_pending_msg_events();
+	assert_eq!(events.len(), 1);
+	let ev = events.pop().unwrap();
+	let path = &[&nodes[1]];
+	let mut args = PassAlongPathArgs::new(&nodes[0], path, amt_msat, payment_hash, ev)
+		.with_payment_secret(payment_secret)
+		.with_payment_metadata(plaintext_metadata.clone());
+	// Only set the expected preimage when LDK is responsible for surfacing it on the receiver
+	// side (i.e. LDK-derived hashes). For user-supplied hashes, `PaymentClaimable` carries
+	// `payment_preimage: None`.
+	if provided_preimage.is_none() {
+		args = args.with_payment_preimage(preimage);
+	}
+	do_pass_along_path(args);
+	claim_payment_along_route(ClaimAlongRouteArgs::new(&nodes[0], &[path], preimage));
+}
+
+#[test]
+fn payment_metadata_end_to_end_bolt11_invoice() {
+	do_payment_metadata_end_to_end(PaymentMetadataSource::Bolt11Invoice);
+}
+
+#[test]
+fn payment_metadata_end_to_end_create_inbound_payment() {
+	do_payment_metadata_end_to_end(PaymentMetadataSource::CreateInboundPayment);
+}
+
+#[test]
+fn payment_metadata_end_to_end_create_inbound_payment_for_hash() {
+	do_payment_metadata_end_to_end(PaymentMetadataSource::CreateInboundPaymentForHash);
 }
 
 #[test]
@@ -1557,17 +1779,32 @@ fn sent_probe_is_probe_of_sending_node() {
 	// Then build an actual two-hop probing path
 	let (route, _, _, _) = get_route_and_payment_hash!(&nodes[0], nodes[2], 100_000);
 
-	match nodes[0].node.send_probe(route.paths[0].clone()) {
-		Ok((payment_hash, payment_id)) => {
-			assert!(nodes[0].node.payment_is_probe(&payment_hash, &payment_id));
-			assert!(!nodes[1].node.payment_is_probe(&payment_hash, &payment_id));
-			assert!(!nodes[2].node.payment_is_probe(&payment_hash, &payment_id));
-		},
-		_ => panic!(),
-	}
+	let (payment_hash, payment_id) = nodes[0].node.send_probe(route.paths[0].clone()).unwrap();
+	assert!(nodes[0].node.payment_is_probe(&payment_hash, &payment_id));
+	assert!(!nodes[1].node.payment_is_probe(&payment_hash, &payment_id));
+	assert!(!nodes[2].node.payment_is_probe(&payment_hash, &payment_id));
+	assert!(matches!(
+		nodes[0].node.list_recent_payments().as_slice(),
+		[RecentPaymentDetails::Pending {
+			payment_id: listed_payment_id,
+			payment_hash: listed_payment_hash,
+			is_probe: true,
+			..
+		}] if *listed_payment_id == payment_id && *listed_payment_hash == payment_hash
+	));
 
 	get_htlc_update_msgs(&nodes[0], &node_b_id);
 	check_added_monitors(&nodes[0], 1);
+
+	nodes[0].node.abandon_payment(payment_id);
+	assert!(matches!(
+		nodes[0].node.list_recent_payments().as_slice(),
+		[RecentPaymentDetails::Abandoned {
+			payment_id: listed_payment_id,
+			payment_hash: listed_payment_hash,
+			is_probe: true,
+		}] if *listed_payment_id == payment_id && *listed_payment_hash == payment_hash
+	));
 }
 
 #[test]
@@ -1680,7 +1917,7 @@ fn onchain_failed_probe_yields_event() {
 	// Node A, which after 6 confirmations should result in a probe failure event.
 	let bs_txn = get_local_commitment_txn!(nodes[1], chan_id);
 	confirm_transaction(&nodes[0], &bs_txn[0]);
-	check_closed_broadcast!(&nodes[0], true);
+	check_closed_broadcast(&nodes[0], 1, true);
 	check_added_monitors(&nodes[0], 1);
 
 	check_added_monitors(&nodes[0], 0);
@@ -1710,7 +1947,8 @@ fn preflight_probes_yield_event_skip_private_hop() {
 
 	// We alleviate the HTLC max-in-flight limit, as otherwise we'd always be limited through that.
 	let mut config = test_default_channel_config();
-	config.channel_handshake_config.max_inbound_htlc_value_in_flight_percent_of_channel = 100;
+	config.channel_handshake_config.announced_channel_max_inbound_htlc_value_in_flight_percentage =
+		100;
 	let config = Some(config);
 
 	let configs = [config.clone(), config.clone(), config.clone(), config.clone(), config];
@@ -1757,7 +1995,8 @@ fn preflight_probes_yield_event() {
 
 	// We alleviate the HTLC max-in-flight limit, as otherwise we'd always be limited through that.
 	let mut config = test_default_channel_config();
-	config.channel_handshake_config.max_inbound_htlc_value_in_flight_percent_of_channel = 100;
+	config.channel_handshake_config.announced_channel_max_inbound_htlc_value_in_flight_percentage =
+		100;
 	let config = Some(config);
 
 	let configs = [config.clone(), config.clone(), config.clone(), config];
@@ -1789,8 +2028,18 @@ fn preflight_probes_yield_event() {
 	let route_params = RouteParameters::from_payment_params_and_value(payment_params, recv_value);
 	let res = nodes[0].node.send_preflight_probes(route_params, None).unwrap();
 
+	// Path ordering depends on outbound SCID selection. Determine which res entry corresponds
+	// to which path by comparing the alias SCIDs of the two channels.
+	let node_b_id = nodes[1].node.get_our_node_id();
+	let node_c_id = nodes[2].node.get_our_node_id();
+	let chans = nodes[0].node.list_usable_channels();
+	let chan_to_b = chans.iter().find(|c| c.counterparty.node_id == node_b_id).unwrap();
+	let chan_to_c = chans.iter().find(|c| c.counterparty.node_id == node_c_id).unwrap();
+	let b_first = chan_to_b.get_outbound_payment_scid() < chan_to_c.get_outbound_payment_scid();
+	let (hash_b, hash_c) = if b_first { (res[0].0, res[1].0) } else { (res[1].0, res[0].0) };
+
 	let expected_route: &[(&[&Node], PaymentHash)] =
-		&[(&[&nodes[1], &nodes[3]], res[0].0), (&[&nodes[2], &nodes[3]], res[1].0)];
+		&[(&[&nodes[1], &nodes[3]], hash_b), (&[&nodes[2], &nodes[3]], hash_c)];
 
 	assert_eq!(res.len(), expected_route.len());
 
@@ -1808,7 +2057,8 @@ fn preflight_probes_yield_event_and_skip() {
 
 	// We alleviate the HTLC max-in-flight limit, as otherwise we'd always be limited through that.
 	let mut config = test_default_channel_config();
-	config.channel_handshake_config.max_inbound_htlc_value_in_flight_percent_of_channel = 100;
+	config.channel_handshake_config.announced_channel_max_inbound_htlc_value_in_flight_percentage =
+		100;
 	let config = Some(config);
 
 	let configs =
@@ -1874,7 +2124,7 @@ fn claimed_send_payment_idempotent() {
 		() => {
 			// If we try to resend a new payment with a different payment_hash but with the same
 			// payment_id, it should be rejected.
-			let onion = RecipientOnionFields::secret_only(second_payment_secret);
+			let onion = RecipientOnionFields::secret_only(second_payment_secret, 100_000);
 			let send_result =
 				nodes[0].node.send_payment_with_route(route.clone(), hash_b, onion, payment_id);
 			match send_result {
@@ -1886,9 +2136,9 @@ fn claimed_send_payment_idempotent() {
 			// also be rejected.
 			let send_result = nodes[0].node.send_spontaneous_payment(
 				None,
-				RecipientOnionFields::spontaneous_empty(),
+				RecipientOnionFields::spontaneous_empty(100_000),
 				payment_id,
-				route.route_params.clone().unwrap(),
+				route.route_params.clone(),
 				Retry::Attempts(0),
 			);
 			match send_result {
@@ -1930,7 +2180,7 @@ fn claimed_send_payment_idempotent() {
 		nodes[0].node.timer_tick_occurred();
 	}
 
-	let onion = RecipientOnionFields::secret_only(second_payment_secret);
+	let onion = RecipientOnionFields::secret_only(second_payment_secret, 100_000);
 	nodes[0].node.send_payment_with_route(route, hash_b, onion, payment_id).unwrap();
 	check_added_monitors(&nodes[0], 1);
 	pass_along_route(&nodes[0], &[&[&nodes[1]]], 100_000, hash_b, second_payment_secret);
@@ -1957,7 +2207,7 @@ fn abandoned_send_payment_idempotent() {
 		() => {
 			// If we try to resend a new payment with a different payment_hash but with the same
 			// payment_id, it should be rejected.
-			let onion = RecipientOnionFields::secret_only(second_payment_secret);
+			let onion = RecipientOnionFields::secret_only(second_payment_secret, 100_000);
 			let send_result =
 				nodes[0].node.send_payment_with_route(route.clone(), hash_b, onion, payment_id);
 			match send_result {
@@ -1969,9 +2219,9 @@ fn abandoned_send_payment_idempotent() {
 			// also be rejected.
 			let send_result = nodes[0].node.send_spontaneous_payment(
 				None,
-				RecipientOnionFields::spontaneous_empty(),
+				RecipientOnionFields::spontaneous_empty(100_000),
 				payment_id,
-				route.route_params.clone().unwrap(),
+				route.route_params.clone(),
 				Retry::Attempts(0),
 			);
 			match send_result {
@@ -1999,11 +2249,41 @@ fn abandoned_send_payment_idempotent() {
 
 	// However, we can reuse the PaymentId immediately after we `abandon_payment` upon passing the
 	// failed payment back.
-	let onion = RecipientOnionFields::secret_only(second_payment_secret);
+	let onion = RecipientOnionFields::secret_only(second_payment_secret, 100_000);
 	nodes[0].node.send_payment_with_route(route, hash_b, onion, payment_id).unwrap();
 	check_added_monitors(&nodes[0], 1);
 	pass_along_route(&nodes[0], &[&[&nodes[1]]], 100_000, hash_b, second_payment_secret);
 	claim_payment(&nodes[0], &[&nodes[1]], second_payment_preimage);
+}
+
+#[test]
+fn abandoned_payment_fulfilled_preserves_fee_paid_msat() {
+	// Previously, if we abandoned a payment with HTLCs in-flight and the payment eventually
+	// succeeded, we would set the `Event::PaymentSent::fee_paid_msat` to None, even though we had
+	// docs guaranteeing that it would always be Some after 0.0.103.
+	let chanmon_cfgs = create_chanmon_cfgs(3);
+	let node_cfgs = create_node_cfgs(3, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(3, &node_cfgs, &[None, None, None]);
+	let nodes = create_network(3, &node_cfgs, &node_chanmgrs);
+
+	create_announced_chan_between_nodes(&nodes, 0, 1);
+	create_announced_chan_between_nodes(&nodes, 1, 2);
+
+	let amt_msat = 10_000_000;
+	let (route, payment_hash, payment_preimage, payment_secret) =
+		get_route_and_payment_hash!(&nodes[0], nodes[2], amt_msat);
+	let payment_id = PaymentId(payment_hash.0);
+	let onion = RecipientOnionFields::secret_only(payment_secret, amt_msat);
+	nodes[0].node.send_payment_with_route(route, payment_hash, onion, payment_id).unwrap();
+	check_added_monitors(&nodes[0], 1);
+
+	let path: &[&Node] = &[&nodes[1], &nodes[2]];
+	pass_along_route(&nodes[0], &[path], amt_msat, payment_hash, payment_secret);
+
+	nodes[0].node.abandon_payment(payment_id);
+	assert!(nodes[0].node.get_and_clear_pending_events().is_empty());
+
+	claim_payment_along_route(ClaimAlongRouteArgs::new(&nodes[0], &[path], payment_preimage));
 }
 
 #[derive(PartialEq)]
@@ -2063,7 +2343,11 @@ fn test_trivial_inflight_htlc_tracking() {
 	}
 	let pending_payments = nodes[0].node.list_recent_payments();
 	assert_eq!(pending_payments.len(), 1);
-	let details = RecentPaymentDetails::Fulfilled { payment_hash: Some(payment_hash), payment_id };
+	let details = RecentPaymentDetails::Fulfilled {
+		payment_hash: Some(payment_hash),
+		payment_id,
+		fee_paid_msat: Some(1000),
+	};
 	assert_eq!(pending_payments[0], details);
 
 	// Remove fulfilled payment
@@ -2084,7 +2368,7 @@ fn test_trivial_inflight_htlc_tracking() {
 		let chan_1_used_liquidity = inflight_htlcs.used_liquidity_msat(
 			&NodeId::from_pubkey(&node_a_id),
 			&NodeId::from_pubkey(&node_b_id),
-			channel_1.funding().get_short_channel_id().unwrap(),
+			channel_1.context().outbound_scid_alias(),
 		);
 		// First hop accounts for expected 1000 msat fee
 		assert_eq!(chan_1_used_liquidity, Some(501000));
@@ -2105,7 +2389,13 @@ fn test_trivial_inflight_htlc_tracking() {
 	}
 	let pending_payments = nodes[0].node.list_recent_payments();
 	assert_eq!(pending_payments.len(), 1);
-	let details = RecentPaymentDetails::Pending { payment_id, payment_hash, total_msat: 500000 };
+	let details = RecentPaymentDetails::Pending {
+		payment_id,
+		payment_hash,
+		total_msat: 500000,
+		pending_fee_msat: Some(1000),
+		is_probe: false,
+	};
 	assert_eq!(pending_payments[0], details);
 
 	// Now, let's claim the payment. This should result in the used liquidity to return `None`.
@@ -2162,17 +2452,17 @@ fn test_holding_cell_inflight_htlcs() {
 
 	let (route, payment_hash_1, _, payment_secret_1) =
 		get_route_and_payment_hash!(nodes[0], nodes[1], 1000000);
-	let (_, payment_hash_2, payment_secret_2) = get_payment_preimage_hash!(nodes[1]);
+	let (_, payment_hash_2, payment_secret_2) = get_payment_preimage_hash(&nodes[1], None, None);
 
 	// Queue up two payments - one will be delivered right away, one immediately goes into the
 	// holding cell as nodes[0] is AwaitingRAA.
 	{
-		let onion = RecipientOnionFields::secret_only(payment_secret_1);
+		let onion = RecipientOnionFields::secret_only(payment_secret_1, 1000000);
 		let id = PaymentId(payment_hash_1.0);
 		nodes[0].node.send_payment_with_route(route.clone(), payment_hash_1, onion, id).unwrap();
 		check_added_monitors(&nodes[0], 1);
 
-		let onion = RecipientOnionFields::secret_only(payment_secret_2);
+		let onion = RecipientOnionFields::secret_only(payment_secret_2, 1000000);
 		let id = PaymentId(payment_hash_2.0);
 		nodes[0].node.send_payment_with_route(route, payment_hash_2, onion, id).unwrap();
 		check_added_monitors(&nodes[0], 0);
@@ -2189,7 +2479,7 @@ fn test_holding_cell_inflight_htlcs() {
 		let used_liquidity = inflight_htlcs.used_liquidity_msat(
 			&NodeId::from_pubkey(&node_a_id),
 			&NodeId::from_pubkey(&node_b_id),
-			channel.funding().get_short_channel_id().unwrap(),
+			channel.context().outbound_scid_alias(),
 		);
 
 		assert_eq!(used_liquidity, Some(2000000));
@@ -2228,9 +2518,6 @@ fn do_test_intercepted_payment(test: InterceptTest) {
 	let node_b_id = nodes[1].node.get_our_node_id();
 	let node_c_id = nodes[2].node.get_our_node_id();
 
-	let scorer = test_utils::TestScorer::new();
-	let random_seed_bytes = chanmon_cfgs[0].keys_manager.get_secure_random_bytes();
-
 	let _ = create_announced_chan_between_nodes(&nodes, 0, 1).2;
 
 	let amt_msat = 100_000;
@@ -2248,21 +2535,11 @@ fn do_test_intercepted_payment(test: InterceptTest) {
 		.with_bolt11_features(nodes[2].node.bolt11_invoice_features())
 		.unwrap();
 	let route_params = RouteParameters::from_payment_params_and_value(payment_params, amt_msat);
-	let route = get_route(
-		&node_a_id,
-		&route_params,
-		&nodes[0].network_graph.read_only(),
-		None,
-		nodes[0].logger,
-		&scorer,
-		&Default::default(),
-		&random_seed_bytes,
-	)
-	.unwrap();
+	let route = get_route(&nodes[0], &route_params).unwrap();
 
-	let (hash, payment_secret) =
-		nodes[2].node.create_inbound_payment(Some(amt_msat), 60 * 60, None).unwrap();
-	let onion = RecipientOnionFields::secret_only(payment_secret);
+	let (hash, payment_secret, _) =
+		nodes[2].node.create_inbound_payment(Some(amt_msat), 60 * 60, None, None).unwrap();
+	let onion = RecipientOnionFields::secret_only(payment_secret, amt_msat);
 	let id = PaymentId(hash.0);
 	nodes[0].node.send_payment_with_route(route.clone(), hash, onion, id).unwrap();
 	let payment_event = {
@@ -2306,7 +2583,7 @@ fn do_test_intercepted_payment(test: InterceptTest) {
 	let unknown_chan_id_err =
 		nodes[1].node.forward_intercepted_htlc(intercept_id, &chan_id, node_c_id, outbound_amt);
 	let err = format!(
-		"Channel with id {} not found for the passed counterparty node_id {}",
+		"No such channel_id {} for the passed counterparty_node_id {}",
 		chan_id, node_c_id,
 	);
 	assert_eq!(unknown_chan_id_err, Err(APIError::ChannelUnavailable { err }));
@@ -2370,7 +2647,12 @@ fn do_test_intercepted_payment(test: InterceptTest) {
 		do_commitment_signed_dance(&nodes[2], &nodes[1], commitment, false, true);
 		expect_and_process_pending_htlcs(&nodes[2], false);
 
-		let preimage = Some(nodes[2].node.get_payment_preimage(hash, payment_secret).unwrap());
+		let preimage = Some(
+			nodes[2]
+				.node
+				.get_payment_preimage_decrypt_metadata(hash, payment_secret, None)
+				.unwrap(),
+		);
 		expect_payment_claimable!(&nodes[2], hash, payment_secret, amt_msat, preimage, node_c_id);
 
 		let path: &[&[_]] = &[&[&nodes[1], &nodes[2]]];
@@ -2450,11 +2732,12 @@ fn do_accept_underpaying_htlcs_config(num_mpp_parts: usize) {
 		HTLCInterceptionFlags::ToInterceptSCIDs as u8;
 	intercept_forwards_config
 		.channel_handshake_config
-		.max_inbound_htlc_value_in_flight_percent_of_channel = max_in_flight_percent;
+		.announced_channel_max_inbound_htlc_value_in_flight_percentage = max_in_flight_percent;
 	let mut underpay_config = test_default_channel_config();
 	underpay_config.channel_config.accept_underpaying_htlcs = true;
-	underpay_config.channel_handshake_config.max_inbound_htlc_value_in_flight_percent_of_channel =
-		max_in_flight_percent;
+	underpay_config
+		.channel_handshake_config
+		.unannounced_channel_max_inbound_htlc_value_in_flight_percentage = max_in_flight_percent;
 
 	let configs = [None, Some(intercept_forwards_config), Some(underpay_config)];
 	let node_chanmgrs = create_node_chanmgrs(3, &node_cfgs, &configs);
@@ -2495,10 +2778,10 @@ fn do_accept_underpaying_htlcs_config(num_mpp_parts: usize) {
 		.with_bolt11_features(nodes[2].node.bolt11_invoice_features())
 		.unwrap();
 	let route_params = RouteParameters::from_payment_params_and_value(payment_params, amt_msat);
-	let (payment_hash, payment_secret) =
-		nodes[2].node.create_inbound_payment(Some(amt_msat), 60 * 60, None).unwrap();
+	let (payment_hash, payment_secret, _) =
+		nodes[2].node.create_inbound_payment(Some(amt_msat), 60 * 60, None, None).unwrap();
 
-	let onion = RecipientOnionFields::secret_only(payment_secret);
+	let onion = RecipientOnionFields::secret_only(payment_secret, amt_msat);
 	let id = PaymentId(payment_hash.0);
 	nodes[0].node.send_payment(payment_hash, onion, id, route_params, Retry::Attempts(0)).unwrap();
 
@@ -2551,8 +2834,10 @@ fn do_accept_underpaying_htlcs_config(num_mpp_parts: usize) {
 	}
 
 	// Claim the payment and check that the skimmed fee is as expected.
-	let payment_preimage =
-		nodes[2].node.get_payment_preimage(payment_hash, payment_secret).unwrap();
+	let payment_preimage = nodes[2]
+		.node
+		.get_payment_preimage_decrypt_metadata(payment_hash, payment_secret, None)
+		.unwrap();
 	let events = nodes[2].node.get_and_clear_pending_events();
 	assert_eq!(events.len(), 1);
 	match events[0] {
@@ -2710,7 +2995,7 @@ fn do_automatic_retries(test: AutoRetry) {
 
 	if test == AutoRetry::Success {
 		// Test that we can succeed on the first retry.
-		let onion = RecipientOnionFields::secret_only(payment_secret);
+		let onion = RecipientOnionFields::secret_only(payment_secret, amt_msat);
 		let id = PaymentId(hash.0);
 		let retry = Retry::Attempts(1);
 		nodes[0].node.send_payment(hash, onion, id, route_params, retry).unwrap();
@@ -2736,7 +3021,7 @@ fn do_automatic_retries(test: AutoRetry) {
 			preimage,
 		));
 	} else if test == AutoRetry::Spontaneous {
-		let onion = RecipientOnionFields::spontaneous_empty();
+		let onion = RecipientOnionFields::spontaneous_empty(amt_msat);
 		let id = PaymentId(hash.0);
 		nodes[0]
 			.node
@@ -2761,7 +3046,7 @@ fn do_automatic_retries(test: AutoRetry) {
 		claim_payment_along_route(ClaimAlongRouteArgs::new(&nodes[0], &[path], preimage));
 	} else if test == AutoRetry::FailAttempts {
 		// Ensure ChannelManager will not retry a payment if it has run out of payment attempts.
-		let onion = RecipientOnionFields::secret_only(payment_secret);
+		let onion = RecipientOnionFields::secret_only(payment_secret, amt_msat);
 		let id = PaymentId(hash.0);
 		nodes[0].node.send_payment(hash, onion, id, route_params, Retry::Attempts(1)).unwrap();
 		pass_failed_attempt_with_retry_along_path!(channel_id_2, true);
@@ -2782,7 +3067,7 @@ fn do_automatic_retries(test: AutoRetry) {
 		#[cfg(feature = "std")]
 		{
 			// Ensure ChannelManager will not retry a payment if it times out due to Retry::Timeout.
-			let onion = RecipientOnionFields::secret_only(payment_secret);
+			let onion = RecipientOnionFields::secret_only(payment_secret, amt_msat);
 			let id = PaymentId(hash.0);
 			let retry = Retry::Timeout(Duration::from_secs(60));
 			nodes[0].node.send_payment(hash, onion, id, route_params, retry).unwrap();
@@ -2810,7 +3095,7 @@ fn do_automatic_retries(test: AutoRetry) {
 	} else if test == AutoRetry::FailOnRestart {
 		// Ensure ChannelManager will not retry a payment after restart, even if there were retry
 		// attempts remaining prior to restart.
-		let onion = RecipientOnionFields::secret_only(payment_secret);
+		let onion = RecipientOnionFields::secret_only(payment_secret, amt_msat);
 		let id = PaymentId(hash.0);
 		nodes[0].node.send_payment(hash, onion, id, route_params, Retry::Attempts(2)).unwrap();
 		pass_failed_attempt_with_retry_along_path!(channel_id_2, true);
@@ -2844,7 +3129,7 @@ fn do_automatic_retries(test: AutoRetry) {
 			_ => panic!("Unexpected event"),
 		}
 	} else if test == AutoRetry::FailOnRetry {
-		let onion = RecipientOnionFields::secret_only(payment_secret);
+		let onion = RecipientOnionFields::secret_only(payment_secret, amt_msat);
 		let id = PaymentId(hash.0);
 		nodes[0].node.send_payment(hash, onion, id, route_params, Retry::Attempts(1)).unwrap();
 		pass_failed_attempt_with_retry_along_path!(channel_id_2, true);
@@ -2939,7 +3224,7 @@ fn auto_retry_partial_failure() {
 				blinded_tail: None,
 			},
 		],
-		route_params: Some(route_params.clone()),
+		route_params: route_params.clone(),
 	};
 	nodes[0].router.expect_find_route(route_params.clone(), Ok(send_route));
 
@@ -2977,7 +3262,7 @@ fn auto_retry_partial_failure() {
 				blinded_tail: None,
 			},
 		],
-		route_params: Some(retry_1_params.clone()),
+		route_params: retry_1_params.clone(),
 	};
 	nodes[0].router.expect_find_route(retry_1_params.clone(), Ok(retry_1_route));
 
@@ -3001,12 +3286,12 @@ fn auto_retry_partial_failure() {
 			}],
 			blinded_tail: None,
 		}],
-		route_params: Some(retry_2_params.clone()),
+		route_params: retry_2_params.clone(),
 	};
 	nodes[0].router.expect_find_route(retry_2_params, Ok(retry_2_route));
 
 	// Send a payment that will partially fail on send, then partially fail on retry, then succeed.
-	let onion = RecipientOnionFields::secret_only(payment_secret);
+	let onion = RecipientOnionFields::secret_only(payment_secret, amt_msat);
 	let id = PaymentId(payment_hash.0);
 	nodes[0].node.send_payment(payment_hash, onion, id, route_params, Retry::Attempts(3)).unwrap();
 
@@ -3164,11 +3449,11 @@ fn auto_retry_zero_attempts_send_error() {
 			}],
 			blinded_tail: None,
 		}],
-		route_params: Some(route_params.clone()),
+		route_params: route_params.clone(),
 	};
 	nodes[0].router.expect_find_route(route_params.clone(), Ok(send_route));
 
-	let onion = RecipientOnionFields::secret_only(payment_secret);
+	let onion = RecipientOnionFields::secret_only(payment_secret, amt_msat);
 	let id = PaymentId(payment_hash.0);
 	nodes[0].node.send_payment(payment_hash, onion, id, route_params, Retry::Attempts(0)).unwrap();
 
@@ -3216,7 +3501,7 @@ fn fails_paying_after_rejected_by_payee() {
 		.unwrap();
 	let route_params = RouteParameters::from_payment_params_and_value(payment_params, amt_msat);
 
-	let onion = RecipientOnionFields::secret_only(payment_secret);
+	let onion = RecipientOnionFields::secret_only(payment_secret, amt_msat);
 	let id = PaymentId(payment_hash.0);
 	nodes[0].node.send_payment(payment_hash, onion, id, route_params, Retry::Attempts(1)).unwrap();
 	check_added_monitors(&nodes[0], 1);
@@ -3241,7 +3526,12 @@ fn retry_multi_path_single_failed_payment() {
 	// Tests that we can/will retry after a single path of an MPP payment failed immediately
 	let chanmon_cfgs = create_chanmon_cfgs(2);
 	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
-	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None, None]);
+	let mut config = test_default_channel_config();
+	// Set the percentage to the default value at the time this test was written
+	config.channel_handshake_config.announced_channel_max_inbound_htlc_value_in_flight_percentage =
+		10;
+	let node_chanmgrs =
+		create_node_chanmgrs(2, &node_cfgs, &[Some(config.clone()), Some(config.clone())]);
 	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
 
 	let node_b_id = nodes[1].node.get_our_node_id();
@@ -3297,18 +3587,18 @@ fn retry_multi_path_single_failed_payment() {
 				blinded_tail: None,
 			},
 		],
-		route_params: Some(route_params.clone()),
+		route_params: route_params.clone(),
 	};
 	nodes[0].router.expect_find_route(route_params.clone(), Ok(route.clone()));
 	// On retry, split the payment across both channels.
 	route.paths[0].hops[0].fee_msat = 50_000_001;
 	route.paths[1].hops[0].fee_msat = 50_000_000;
-	let mut pay_params = route.route_params.clone().unwrap().payment_params;
+	let mut pay_params = route.route_params.clone().payment_params;
 	pay_params.previously_failed_channels.push(chans[1].short_channel_id.unwrap());
 
 	let mut retry_params = RouteParameters::from_payment_params_and_value(pay_params, 100_000_000);
 	retry_params.max_total_routing_fee_msat = None;
-	route.route_params = Some(retry_params.clone());
+	route.route_params = retry_params.clone();
 	nodes[0].router.expect_find_route(retry_params, Ok(route.clone()));
 
 	{
@@ -3332,7 +3622,7 @@ fn retry_multi_path_single_failed_payment() {
 		scorer.expect_usage(chans[1].short_channel_id.unwrap(), usage);
 	}
 
-	let onion = RecipientOnionFields::secret_only(payment_secret);
+	let onion = RecipientOnionFields::secret_only(payment_secret, amt_msat);
 	let id = PaymentId(payment_hash.0);
 	nodes[0].node.send_payment(payment_hash, onion, id, route_params, Retry::Attempts(1)).unwrap();
 	let events = nodes[0].node.get_and_clear_pending_events();
@@ -3360,7 +3650,12 @@ fn immediate_retry_on_failure() {
 	// Tests that we can/will retry immediately after a failure
 	let chanmon_cfgs = create_chanmon_cfgs(2);
 	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
-	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None, None]);
+	let mut config = test_default_channel_config();
+	// Set the percentage to the default value at the time this test was written
+	config.channel_handshake_config.announced_channel_max_inbound_htlc_value_in_flight_percentage =
+		10;
+	let node_chanmgrs =
+		create_node_chanmgrs(2, &node_cfgs, &[Some(config.clone()), Some(config.clone())]);
 	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
 
 	let node_b_id = nodes[1].node.get_our_node_id();
@@ -3399,7 +3694,7 @@ fn immediate_retry_on_failure() {
 			}],
 			blinded_tail: None,
 		}],
-		route_params: Some(route_params.clone()),
+		route_params: route_params.clone(),
 	};
 	nodes[0].router.expect_find_route(route_params.clone(), Ok(route.clone()));
 	// On retry, split the payment across both channels.
@@ -3410,10 +3705,10 @@ fn immediate_retry_on_failure() {
 	let mut pay_params = route_params.payment_params.clone();
 	pay_params.previously_failed_channels.push(chans[0].short_channel_id.unwrap());
 	let retry_params = RouteParameters::from_payment_params_and_value(pay_params, amt_msat);
-	route.route_params = Some(retry_params.clone());
+	route.route_params = retry_params.clone();
 	nodes[0].router.expect_find_route(retry_params, Ok(route.clone()));
 
-	let onion = RecipientOnionFields::secret_only(payment_secret);
+	let onion = RecipientOnionFields::secret_only(payment_secret, amt_msat);
 	let id = PaymentId(payment_hash.0);
 	nodes[0].node.send_payment(payment_hash, onion, id, route_params, Retry::Attempts(1)).unwrap();
 	let events = nodes[0].node.get_and_clear_pending_events();
@@ -3534,9 +3829,9 @@ fn no_extra_retries_on_back_to_back_fail() {
 				blinded_tail: None,
 			},
 		],
-		route_params: Some(route_params.clone()),
+		route_params: route_params.clone(),
 	};
-	route.route_params.as_mut().unwrap().max_total_routing_fee_msat = None;
+	route.route_params.max_total_routing_fee_msat = None;
 	nodes[0].router.expect_find_route(route_params.clone(), Ok(route.clone()));
 	let mut second_payment_params = route_params.payment_params.clone();
 	second_payment_params.previously_failed_channels = vec![chan_2_scid, chan_2_scid];
@@ -3546,13 +3841,13 @@ fn no_extra_retries_on_back_to_back_fail() {
 	let mut retry_params =
 		RouteParameters::from_payment_params_and_value(second_payment_params, amt_msat);
 	retry_params.max_total_routing_fee_msat = None;
-	route.route_params = Some(retry_params.clone());
+	route.route_params = retry_params.clone();
 	nodes[0].router.expect_find_route(retry_params, Ok(route.clone()));
 
 	// We can't use the commitment_signed_dance macro helper because in this test we'll be sending
 	// two HTLCs back-to-back on the same channel, and the macro only expects to handle one at a
 	// time.
-	let onion = RecipientOnionFields::secret_only(payment_secret);
+	let onion = RecipientOnionFields::secret_only(payment_secret, amt_msat);
 	let id = PaymentId(payment_hash.0);
 	nodes[0].node.send_payment(payment_hash, onion, id, route_params, Retry::Attempts(1)).unwrap();
 
@@ -3779,7 +4074,7 @@ fn test_simple_partial_retry() {
 				blinded_tail: None,
 			},
 		],
-		route_params: Some(route_params.clone()),
+		route_params: route_params.clone(),
 	};
 
 	nodes[0].router.expect_find_route(route_params.clone(), Ok(route.clone()));
@@ -3791,13 +4086,13 @@ fn test_simple_partial_retry() {
 	let mut retry_params =
 		RouteParameters::from_payment_params_and_value(second_payment_params, amt_msat / 2);
 	retry_params.max_total_routing_fee_msat = None;
-	route.route_params = Some(retry_params.clone());
+	route.route_params = retry_params.clone();
 	nodes[0].router.expect_find_route(retry_params, Ok(route.clone()));
 
 	// We can't use the commitment_signed_dance macro helper because in this test we'll be sending
 	// two HTLCs back-to-back on the same channel, and the macro only expects to handle one at a
 	// time.
-	let onion = RecipientOnionFields::secret_only(payment_secret);
+	let onion = RecipientOnionFields::secret_only(payment_secret, amt_msat);
 	let id = PaymentId(payment_hash.0);
 	nodes[0].node.send_payment(payment_hash, onion, id, route_params, Retry::Attempts(1)).unwrap();
 	let first_htlc = SendEvent::from_node(&nodes[0]);
@@ -3995,11 +4290,11 @@ fn test_threaded_payment_retries() {
 				blinded_tail: None,
 			},
 		],
-		route_params: Some(route_params.clone()),
+		route_params: route_params.clone(),
 	};
 	nodes[0].router.expect_find_route(route_params.clone(), Ok(route.clone()));
 
-	let onion = RecipientOnionFields::secret_only(payment_secret);
+	let onion = RecipientOnionFields::secret_only(payment_secret, amt_msat);
 	let id = PaymentId(payment_hash.0);
 	let retry = Retry::Attempts(0xdeadbeef);
 	nodes[0].node.send_payment(payment_hash, onion, id, route_params.clone(), retry).unwrap();
@@ -4018,7 +4313,7 @@ fn test_threaded_payment_retries() {
 
 	// from here on out, the retry `RouteParameters` amount will be amt/1000
 	route_params.final_value_msat /= 1000;
-	route.route_params = Some(route_params.clone());
+	route.route_params = route_params.clone();
 	route.paths.pop();
 
 	let end_time = Instant::now() + Duration::from_secs(1);
@@ -4072,7 +4367,7 @@ fn test_threaded_payment_retries() {
 			previously_failed_channels.clone();
 		new_route_params.max_total_routing_fee_msat.as_mut().map(|m| *m -= 100_000);
 		route.paths[0].hops[1].short_channel_id += 1;
-		route.route_params = Some(new_route_params.clone());
+		route.route_params = new_route_params.clone();
 		nodes[0].router.expect_find_route(new_route_params, Ok(route.clone()));
 
 		let bs_fail_updates = get_htlc_update_msgs(&nodes[1], &node_a_id);
@@ -4261,17 +4556,13 @@ fn do_claim_from_closed_chan(fail_payment: bool) {
 	// CLTVs on the paths to different value resulting in a different claim deadline.
 	let chanmon_cfgs = create_chanmon_cfgs(4);
 	let node_cfgs = create_node_cfgs(4, &chanmon_cfgs);
-	let legacy_cfg = test_legacy_channel_config();
-	let node_chanmgrs = create_node_chanmgrs(
-		4,
-		&node_cfgs,
-		&[
-			Some(legacy_cfg.clone()),
-			Some(legacy_cfg.clone()),
-			Some(legacy_cfg.clone()),
-			Some(legacy_cfg),
-		],
-	);
+	let mut legacy_cfg = test_legacy_channel_config();
+	// Set the percentage to the default value at the time this test was written
+	legacy_cfg
+		.channel_handshake_config
+		.announced_channel_max_inbound_htlc_value_in_flight_percentage = 10;
+	let configs: [Option<UserConfig>; 4] = core::array::from_fn(|_| Some(legacy_cfg.clone()));
+	let node_chanmgrs = create_node_chanmgrs(4, &node_cfgs, &configs);
 	let mut nodes = create_network(4, &node_cfgs, &node_chanmgrs);
 
 	let node_a_id = nodes[0].node.get_our_node_id();
@@ -4284,7 +4575,7 @@ fn do_claim_from_closed_chan(fail_payment: bool) {
 	let chan_bd = create_announced_chan_between_nodes_with_value(&nodes, 1, 3, 1_000_000, 0).2;
 	create_announced_chan_between_nodes(&nodes, 2, 3);
 
-	let (payment_preimage, hash, payment_secret) = get_payment_preimage_hash!(nodes[3]);
+	let (payment_preimage, hash, payment_secret) = get_payment_preimage_hash(&nodes[3], None, None);
 	let payment_params = PaymentParameters::from_node_id(node_d_id, TEST_FINAL_CLTV)
 		.with_bolt11_features(nodes[1].node.bolt11_invoice_features())
 		.unwrap();
@@ -4310,7 +4601,7 @@ fn do_claim_from_closed_chan(fail_payment: bool) {
 	let final_cltv = nodes[0].best_block_info().1 + TEST_FINAL_CLTV + 8 + 1;
 
 	nodes[0].router.expect_find_route(route_params.clone(), Ok(route.clone()));
-	let onion = RecipientOnionFields::secret_only(payment_secret);
+	let onion = RecipientOnionFields::secret_only(payment_secret, amt_msat);
 	let id = PaymentId(hash.0);
 	nodes[0].node.send_payment(hash, onion, id, route_params, Retry::Attempts(1)).unwrap();
 
@@ -4479,9 +4770,10 @@ fn do_test_custom_tlvs(spontaneous: bool, even_tlvs: bool, known_tlvs: bool) {
 		payment_secret: if spontaneous { None } else { Some(payment_secret) },
 		payment_metadata: None,
 		custom_tlvs: custom_tlvs.clone(),
+		total_mpp_amount_msat: amt_msat,
 	};
 	if spontaneous {
-		let params = route.route_params.unwrap();
+		let params = route.route_params;
 		let retry = Retry::Attempts(0);
 		nodes[0].node.send_spontaneous_payment(Some(preimage), onion, id, params, retry).unwrap();
 	} else {
@@ -4556,10 +4848,10 @@ fn test_retry_custom_tlvs() {
 
 	// Initiate the payment
 	let id = PaymentId(hash.0);
-	let mut route_params = route.route_params.clone().unwrap();
+	let mut route_params = route.route_params.clone();
 
 	let custom_tlvs = vec![((1 << 16) + 1, vec![0x42u8; 16])];
-	let onion = RecipientOnionFields::secret_only(payment_secret);
+	let onion = RecipientOnionFields::secret_only(payment_secret, amt_msat);
 	let onion = onion.with_custom_tlvs(RecipientCustomTlvs::new(custom_tlvs.clone()).unwrap());
 
 	nodes[0].router.expect_find_route(route_params.clone(), Ok(route.clone()));
@@ -4596,7 +4888,7 @@ fn test_retry_custom_tlvs() {
 	// Retry the payment and make sure it succeeds
 	let chan_2_scid = chan_2_update.contents.short_channel_id;
 	route_params.payment_params.previously_failed_channels.push(chan_2_scid);
-	route.route_params = Some(route_params.clone());
+	route.route_params = route_params.clone();
 	nodes[0].router.expect_find_route(route_params, Ok(route));
 	nodes[0].node.process_pending_htlc_forwards();
 	check_added_monitors(&nodes[0], 1);
@@ -4655,7 +4947,12 @@ fn do_test_custom_tlvs_consistency(
 ) {
 	let chanmon_cfgs = create_chanmon_cfgs(4);
 	let node_cfgs = create_node_cfgs(4, &chanmon_cfgs);
-	let node_chanmgrs = create_node_chanmgrs(4, &node_cfgs, &[None, None, None, None]);
+	let mut config = test_default_channel_config();
+	// Set the percentage to the default value at the time this test was written
+	config.channel_handshake_config.announced_channel_max_inbound_htlc_value_in_flight_percentage =
+		10;
+	let configs: [Option<UserConfig>; 4] = core::array::from_fn(|_| Some(config.clone()));
+	let node_chanmgrs = create_node_chanmgrs(4, &node_cfgs, &configs);
 	let nodes = create_network(4, &node_cfgs, &node_chanmgrs);
 
 	let node_a_id = nodes[0].node.get_our_node_id();
@@ -4682,7 +4979,7 @@ fn do_test_custom_tlvs_consistency(
 		}
 	});
 
-	let (preimage, hash, payment_secret) = get_payment_preimage_hash!(&nodes[3]);
+	let (preimage, hash, payment_secret) = get_payment_preimage_hash(&nodes[3], None, None);
 	let id = PaymentId([42; 32]);
 	let amt_msat = 15_000_000;
 
@@ -4691,6 +4988,7 @@ fn do_test_custom_tlvs_consistency(
 		payment_secret: Some(payment_secret),
 		payment_metadata: None,
 		custom_tlvs: first_tlvs,
+		total_mpp_amount_msat: amt_msat,
 	};
 	let session_privs =
 		nodes[0].node.test_add_new_pending_payment(hash, onion.clone(), id, &route).unwrap();
@@ -4699,7 +4997,7 @@ fn do_test_custom_tlvs_consistency(
 	let priv_a = session_privs[0];
 	nodes[0]
 		.node
-		.test_send_payment_along_path(path_a, &hash, onion, amt_msat, cur_height, id, &None, priv_a)
+		.test_send_payment_along_path(path_a, &hash, onion, cur_height, id, &None, priv_a)
 		.unwrap();
 	check_added_monitors(&nodes[0], 1);
 
@@ -4716,12 +5014,13 @@ fn do_test_custom_tlvs_consistency(
 		payment_secret: Some(payment_secret),
 		payment_metadata: None,
 		custom_tlvs: second_tlvs,
+		total_mpp_amount_msat: amt_msat,
 	};
 	let path_b = &route.paths[1];
 	let priv_b = session_privs[1];
 	nodes[0]
 		.node
-		.test_send_payment_along_path(path_b, &hash, onion, amt_msat, cur_height, id, &None, priv_b)
+		.test_send_payment_along_path(path_b, &hash, onion, cur_height, id, &None, priv_b)
 		.unwrap();
 	check_added_monitors(&nodes[0], 1);
 
@@ -4806,7 +5105,8 @@ fn do_test_payment_metadata_consistency(do_reload: bool, do_modify: bool) {
 	let chain_mon;
 
 	let mut config = test_default_channel_config();
-	config.channel_handshake_config.max_inbound_htlc_value_in_flight_percent_of_channel = 50;
+	config.channel_handshake_config.announced_channel_max_inbound_htlc_value_in_flight_percentage =
+		50;
 	let configs = [None, Some(config.clone()), Some(config.clone()), Some(config.clone())];
 	let node_chanmgrs = create_node_chanmgrs(4, &node_cfgs, &configs);
 	let node_d_reload;
@@ -4825,10 +5125,20 @@ fn do_test_payment_metadata_consistency(do_reload: bool, do_modify: bool) {
 
 	// Pay more than half of each channel's max, requiring MPP
 	let amt_msat = 750_000_000;
-	let (payment_preimage, payment_hash, payment_secret) =
-		get_payment_preimage_hash!(nodes[3], Some(amt_msat));
-	let payment_id = PaymentId(payment_hash.0);
 	let payment_metadata = vec![44, 49, 52, 142];
+	let payment_preimage = PaymentPreimage([42; 32]);
+	let payment_hash: PaymentHash = payment_preimage.into();
+	let (payment_secret, encrypted_metadata) = nodes[3]
+		.node
+		.create_inbound_payment_for_hash(
+			payment_hash,
+			Some(amt_msat),
+			7200,
+			None,
+			Some(payment_metadata.clone()),
+		)
+		.unwrap();
+	let payment_id = PaymentId(payment_hash.0);
 
 	let payment_params = PaymentParameters::from_node_id(node_d_id, TEST_FINAL_CLTV)
 		.with_bolt11_features(nodes[1].node.bolt11_invoice_features())
@@ -4838,8 +5148,9 @@ fn do_test_payment_metadata_consistency(do_reload: bool, do_modify: bool) {
 	// Send the MPP payment, delivering the updated commitment state to nodes[1].
 	let onion = RecipientOnionFields {
 		payment_secret: Some(payment_secret),
-		payment_metadata: Some(payment_metadata),
+		payment_metadata: encrypted_metadata,
 		custom_tlvs: vec![],
+		total_mpp_amount_msat: amt_msat,
 	};
 	let retry = Retry::Attempts(1);
 	nodes[0].node.send_payment(payment_hash, onion, payment_id, route_params, retry).unwrap();
@@ -5002,7 +5313,7 @@ fn test_htlc_forward_considers_anchor_outputs_value() {
 		create_announced_chan_between_nodes_with_value(&nodes, 1, 2, CHAN_AMT, PUSH_MSAT);
 
 	let channel_reserve_msat =
-		get_holder_selected_channel_reserve_satoshis(CHAN_AMT, &config) * 1000;
+		get_holder_selected_channel_reserve_satoshis(CHAN_AMT, 0, &config, false).unwrap() * 1000;
 	let commitment_fee_msat = chan_utils::commit_tx_fee_sat(
 		*nodes[1].fee_estimator.sat_per_kw.lock().unwrap(),
 		2,
@@ -5033,7 +5344,10 @@ fn test_htlc_forward_considers_anchor_outputs_value() {
 		nodes[2],
 		sendable_balance_msat + anchor_outpus_value_msat
 	);
-	let onion = RecipientOnionFields::secret_only(payment_secret);
+	let onion = RecipientOnionFields::secret_only(
+		payment_secret,
+		sendable_balance_msat + anchor_outpus_value_msat,
+	);
 	let id = PaymentId(payment_hash.0);
 	nodes[0].node.send_payment_with_route(route, payment_hash, onion, id).unwrap();
 	check_added_monitors(&nodes[0], 1);
@@ -5098,7 +5412,7 @@ fn peel_payment_onion_custom_tlvs() {
 	let payment_params = PaymentParameters::for_keysend(node_b_id, TEST_FINAL_CLTV, false);
 	let route_params = RouteParameters::from_payment_params_and_value(payment_params, amt_msat);
 	let route = functional_test_utils::get_route(&nodes[0], &route_params).unwrap();
-	let mut recipient_onion = RecipientOnionFields::spontaneous_empty()
+	let mut recipient_onion = RecipientOnionFields::spontaneous_empty(amt_msat)
 		.with_custom_tlvs(RecipientCustomTlvs::new(vec![(414141, vec![42; 1200])]).unwrap());
 	let prng_seed = chanmon_cfgs[0].keys_manager.get_secure_random_bytes();
 	let session_priv = SecretKey::from_slice(&prng_seed[..]).expect("RNG is busted");
@@ -5109,7 +5423,6 @@ fn peel_payment_onion_custom_tlvs() {
 		&secp_ctx,
 		&route.paths[0],
 		&session_priv,
-		amt_msat,
 		&recipient_onion,
 		nodes[0].best_block_info().1,
 		&payment_hash,
@@ -5162,7 +5475,8 @@ fn test_non_strict_forwarding() {
 	let node_cfgs = create_node_cfgs(3, &chanmon_cfgs);
 
 	let mut config = test_legacy_channel_config();
-	config.channel_handshake_config.max_inbound_htlc_value_in_flight_percent_of_channel = 100;
+	config.channel_handshake_config.announced_channel_max_inbound_htlc_value_in_flight_percentage =
+		100;
 	let configs = [Some(config.clone()), Some(config.clone()), Some(config)];
 
 	let node_chanmgrs = create_node_chanmgrs(3, &node_cfgs, &configs);
@@ -5193,7 +5507,7 @@ fn test_non_strict_forwarding() {
 	for i in 0..4 {
 		let (payment_preimage, payment_hash, payment_secret) =
 			get_payment_preimage_hash(&nodes[2], Some(payment_value), None);
-		let onion = RecipientOnionFields::secret_only(payment_secret);
+		let onion = RecipientOnionFields::secret_only(payment_secret, payment_value);
 		let id = PaymentId(payment_hash.0);
 		nodes[0].node.send_payment_with_route(route.clone(), payment_hash, onion, id).unwrap();
 		check_added_monitors(&nodes[0], 1);
@@ -5232,7 +5546,7 @@ fn test_non_strict_forwarding() {
 	// Send a 5th payment which will fail.
 	let (_, payment_hash, payment_secret) =
 		get_payment_preimage_hash(&nodes[2], Some(payment_value), None);
-	let onion = RecipientOnionFields::secret_only(payment_secret);
+	let onion = RecipientOnionFields::secret_only(payment_secret, payment_value);
 	let id = PaymentId(payment_hash.0);
 	nodes[0].node.send_payment_with_route(route.clone(), payment_hash, onion, id).unwrap();
 
@@ -5289,11 +5603,11 @@ fn remove_pending_outbounds_on_buggy_router() {
 	// Extend the path by itself, essentially simulating route going through same channel twice
 	let cloned_hops = route.paths[0].hops.clone();
 	route.paths[0].hops.extend_from_slice(&cloned_hops);
-	let route_params = route.route_params.clone().unwrap();
+	let route_params = route.route_params.clone();
 	nodes[0].router.expect_find_route(route_params.clone(), Ok(route.clone()));
 
 	// Send the payment with one retry allowed, but the payment should still fail
-	let onion = RecipientOnionFields::secret_only(payment_secret);
+	let onion = RecipientOnionFields::secret_only(payment_secret, amt_msat);
 	let retry = Retry::Attempts(1);
 	nodes[0].node.send_payment(payment_hash, onion, payment_id, route_params, retry).unwrap();
 	let events = nodes[0].node.get_and_clear_pending_events();
@@ -5349,40 +5663,6 @@ fn remove_pending_outbound_probe_on_buggy_path() {
 }
 
 #[test]
-fn pay_route_without_params() {
-	// Make sure we can use ChannelManager::send_payment_with_route to pay a route where
-	// Route::route_parameters is None.
-	let chanmon_cfgs = create_chanmon_cfgs(2);
-	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
-	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
-	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
-
-	let node_b_id = nodes[1].node.get_our_node_id();
-
-	create_announced_chan_between_nodes(&nodes, 0, 1);
-
-	let amt_msat = 10_000;
-	let payment_params = PaymentParameters::from_node_id(node_b_id, TEST_FINAL_CLTV)
-		.with_bolt11_features(nodes[1].node.bolt11_invoice_features())
-		.unwrap();
-	let (mut route, hash, preimage, payment_secret) =
-		get_route_and_payment_hash!(nodes[0], nodes[1], payment_params, amt_msat);
-	route.route_params.take();
-
-	let onion = RecipientOnionFields::secret_only(payment_secret);
-	let id = PaymentId(hash.0);
-	nodes[0].node.send_payment_with_route(route, hash, onion, id).unwrap();
-
-	check_added_monitors(&nodes[0], 1);
-	let mut events = nodes[0].node.get_and_clear_pending_msg_events();
-	assert_eq!(events.len(), 1);
-	let node_1_msgs = remove_first_msg_event_to_node(&node_b_id, &mut events);
-	let path = &[&nodes[1]];
-	pass_along_path(&nodes[0], path, amt_msat, hash, Some(payment_secret), node_1_msgs, true, None);
-	claim_payment_along_route(ClaimAlongRouteArgs::new(&nodes[0], &[path], preimage));
-}
-
-#[test]
 fn max_out_mpp_path() {
 	// In this setup, the sender is attempting to route an MPP payment split across the two channels
 	// that it has with its LSP, where the LSP has a single large channel to the recipient.
@@ -5401,11 +5681,15 @@ fn max_out_mpp_path() {
 
 	let mut user_cfg = test_default_channel_config();
 	user_cfg.channel_config.forwarding_fee_base_msat = 0;
-	user_cfg.channel_handshake_config.max_inbound_htlc_value_in_flight_percent_of_channel = 100;
+	user_cfg
+		.channel_handshake_config
+		.unannounced_channel_max_inbound_htlc_value_in_flight_percentage = 100;
 	let mut lsp_cfg = test_default_channel_config();
 	lsp_cfg.channel_config.forwarding_fee_base_msat = 0;
 	lsp_cfg.channel_config.forwarding_fee_proportional_millionths = 3000;
-	lsp_cfg.channel_handshake_config.max_inbound_htlc_value_in_flight_percent_of_channel = 100;
+	lsp_cfg
+		.channel_handshake_config
+		.unannounced_channel_max_inbound_htlc_value_in_flight_percentage = 100;
 
 	let chanmon_cfgs = create_chanmon_cfgs(3);
 	let node_cfgs = create_node_cfgs(3, &chanmon_cfgs);
@@ -5431,4 +5715,450 @@ fn max_out_mpp_path() {
 	assert!(nodes[0].node.list_recent_payments().len() == 1);
 	check_added_monitors(&nodes[0], 2); // one monitor update per MPP part
 	nodes[0].node.get_and_clear_pending_msg_events();
+}
+
+fn do_bolt11_multi_node_mpp(use_bolt11_pay: bool) {
+	// Test that multiple nodes can collaborate to pay a single BOLT 11 invoice, with each node
+	// paying a portion of the total invoice amount. This is useful for scenarios like:
+	// - Paying from multiple wallets (e.g., ecash wallets with funds in multiple mints)
+	// - Graduated wallets (funds split between trusted and self-custodial wallets)
+
+	let chanmon_cfgs = create_chanmon_cfgs(3);
+	let node_cfgs = create_node_cfgs(3, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(3, &node_cfgs, &[None, None, None]);
+	let nodes = create_network(3, &node_cfgs, &node_chanmgrs);
+
+	// Create channels: A<>C and B<>C
+	create_announced_chan_between_nodes(&nodes, 0, 2);
+	create_announced_chan_between_nodes(&nodes, 1, 2);
+
+	// Node C creates a BOLT 11 invoice for 100_000 msat
+	let invoice_amt_msat = 100_000;
+	let invoice_params = crate::ln::channelmanager::Bolt11InvoiceParameters {
+		amount_msats: Some(invoice_amt_msat),
+		..Default::default()
+	};
+	let invoice = nodes[2].node.create_bolt11_invoice(invoice_params).unwrap();
+	let pmt_hash = invoice.payment_hash();
+
+	// Node A pays 60_000 msat (part of the total)
+	let node_a_payment_amt = 60_000;
+	let payment_id_a = PaymentId([1; 32]);
+	if use_bolt11_pay {
+		let params = crate::ln::channelmanager::OptionalBolt11PaymentParams {
+			declared_total_mpp_value_msat_override: Some(invoice_amt_msat),
+			..Default::default()
+		};
+		nodes[0]
+			.node
+			.pay_for_bolt11_invoice(&invoice, payment_id_a, Some(node_a_payment_amt), params)
+			.unwrap();
+	} else {
+		let onion = RecipientOnionFields::secret_only(*invoice.payment_secret(), invoice_amt_msat);
+		let pay_params = PaymentParameters::from_bolt11_invoice(&invoice);
+		let route_params =
+			RouteParameters::from_payment_params_and_value(pay_params, node_a_payment_amt);
+		let retry = Retry::Attempts(0);
+		nodes[0].node.send_payment(pmt_hash, onion, payment_id_a, route_params, retry).unwrap();
+	}
+	check_added_monitors(&nodes[0], 1);
+
+	// Node B pays 40_000 msat (the remaining part)
+	let node_b_payment_amt = 40_000;
+	let payment_id_b = PaymentId([2; 32]);
+	let optional_params_b = crate::ln::channelmanager::OptionalBolt11PaymentParams {
+		declared_total_mpp_value_msat_override: Some(invoice_amt_msat),
+		..Default::default()
+	};
+	nodes[1]
+		.node
+		.pay_for_bolt11_invoice(&invoice, payment_id_b, Some(node_b_payment_amt), optional_params_b)
+		.unwrap();
+	check_added_monitors(&nodes[1], 1);
+
+	let payment_event_a = SendEvent::from_node(&nodes[0]);
+	nodes[2].node.handle_update_add_htlc(nodes[0].node.get_our_node_id(), &payment_event_a.msgs[0]);
+	do_commitment_signed_dance(&nodes[2], &nodes[0], &payment_event_a.commitment_msg, false, false);
+
+	let payment_event_b = SendEvent::from_node(&nodes[1]);
+	nodes[2].node.handle_update_add_htlc(nodes[1].node.get_our_node_id(), &payment_event_b.msgs[0]);
+	do_commitment_signed_dance(&nodes[2], &nodes[1], &payment_event_b.commitment_msg, false, false);
+
+	// Process the pending HTLCs on node C and generate the PaymentClaimable event
+	assert!(nodes[2].node.get_and_clear_pending_events().is_empty());
+	expect_and_process_pending_htlcs(&nodes[2], false);
+	let events = nodes[2].node.get_and_clear_pending_events();
+	assert_eq!(events.len(), 1);
+	let payment_preimage = match &events[0] {
+		Event::PaymentClaimable {
+			payment_hash,
+			amount_msat,
+			onion_fields,
+			purpose: PaymentPurpose::Bolt11InvoicePayment { payment_preimage, .. },
+			..
+		} => {
+			assert_eq!(*payment_hash, invoice.payment_hash());
+			assert_eq!(*amount_msat, invoice_amt_msat);
+			assert_eq!(onion_fields.as_ref().unwrap().total_mpp_amount_msat, invoice_amt_msat);
+			payment_preimage.unwrap()
+		},
+		_ => panic!("Unexpected event: {:?}", events[0]),
+	};
+
+	nodes[2].node.claim_funds(payment_preimage);
+
+	expect_payment_claimed!(nodes[2], invoice.payment_hash(), invoice_amt_msat);
+	check_added_monitors(&nodes[2], 2);
+
+	// Get the fulfill messages from C to both A and B
+	let mut events_c = nodes[2].node.get_and_clear_pending_msg_events();
+	assert_eq!(events_c.len(), 2);
+
+	// Handle fulfill message from C to A
+	let fulfill_idx_a = events_c
+		.iter()
+		.position(|ev| {
+			if let MessageSendEvent::UpdateHTLCs { node_id, .. } = ev {
+				*node_id == nodes[0].node.get_our_node_id()
+			} else {
+				false
+			}
+		})
+		.unwrap();
+	let fulfill_idx_b = 1 - fulfill_idx_a;
+
+	if let MessageSendEvent::UpdateHTLCs { ref updates, .. } = events_c[fulfill_idx_a] {
+		nodes[0].node.handle_update_fulfill_htlc(
+			nodes[2].node.get_our_node_id(),
+			updates.update_fulfill_htlcs[0].clone(),
+		);
+		do_commitment_signed_dance(&nodes[0], &nodes[2], &updates.commitment_signed, false, false);
+	}
+
+	let payment_sent = nodes[0].node.get_and_clear_pending_events();
+	check_added_monitors(&nodes[0], 1);
+
+	assert_eq!(payment_sent.len(), 2, "{payment_sent:?}");
+	if let Event::PaymentSent { payment_id, payment_hash, amount_msat, fee_paid_msat, .. } =
+		&payment_sent[0]
+	{
+		assert_eq!(*payment_id, Some(payment_id_a));
+		assert_eq!(*payment_hash, invoice.payment_hash());
+		assert_eq!(*amount_msat, Some(node_a_payment_amt));
+		assert_eq!(*fee_paid_msat, Some(0));
+	} else {
+		panic!("{payment_sent:?}");
+	}
+	if let Event::PaymentPathSuccessful { payment_id, .. } = &payment_sent[1] {
+		assert_eq!(*payment_id, payment_id_a);
+	} else {
+		panic!("{payment_sent:?}");
+	}
+
+	// Handle fulfill message from C to B
+	if let MessageSendEvent::UpdateHTLCs { ref updates, .. } = events_c[fulfill_idx_b] {
+		nodes[1].node.handle_update_fulfill_htlc(
+			nodes[2].node.get_our_node_id(),
+			updates.update_fulfill_htlcs[0].clone(),
+		);
+		do_commitment_signed_dance(&nodes[1], &nodes[2], &updates.commitment_signed, false, false);
+	}
+
+	let payment_sent = nodes[1].node.get_and_clear_pending_events();
+	check_added_monitors(&nodes[1], 1);
+
+	assert_eq!(payment_sent.len(), 2, "{payment_sent:?}");
+	if let Event::PaymentSent { payment_id, payment_hash, amount_msat, fee_paid_msat, .. } =
+		&payment_sent[0]
+	{
+		assert_eq!(*payment_id, Some(payment_id_b));
+		assert_eq!(*payment_hash, invoice.payment_hash());
+		assert_eq!(*amount_msat, Some(node_b_payment_amt));
+		assert_eq!(*fee_paid_msat, Some(0));
+	} else {
+		panic!("{payment_sent:?}");
+	}
+	if let Event::PaymentPathSuccessful { payment_id, .. } = &payment_sent[1] {
+		assert_eq!(*payment_id, payment_id_b);
+	} else {
+		panic!("{payment_sent:?}");
+	}
+}
+
+#[test]
+fn bolt11_multi_node_mpp() {
+	do_bolt11_multi_node_mpp(true);
+	do_bolt11_multi_node_mpp(false);
+}
+
+#[test]
+fn bolt11_multi_node_mpp_with_retry() {
+	// Test that multi-node MPP payments work correctly when one node's initial payment attempt
+	// fails and needs to be retried. Node A pays through an intermediate node C, whose first
+	// forwarding attempt fails (due to insufficient fee on the injected route). After A
+	// automatically retries with a corrected route, and B's direct payment also arrives at D,
+	// D can claim the full payment.
+	//
+	// Network topology: A(0) -> C(2) -> D(3), B(1) -> D(3)
+
+	let chanmon_cfgs = create_chanmon_cfgs(4);
+	let node_cfgs = create_node_cfgs(4, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(4, &node_cfgs, &[None, None, None, None]);
+	let nodes = create_network(4, &node_cfgs, &node_chanmgrs);
+
+	let node_a_id = nodes[0].node.get_our_node_id();
+	let node_b_id = nodes[1].node.get_our_node_id();
+	let node_c_id = nodes[2].node.get_our_node_id();
+	let node_d_id = nodes[3].node.get_our_node_id();
+
+	// Create channels: A<>C, C<>D, B<>D
+	create_announced_chan_between_nodes_with_value(&nodes, 0, 2, 10_000_000, 0);
+	let chan_c_d = create_announced_chan_between_nodes_with_value(&nodes, 2, 3, 10_000_000, 0);
+	let chan_c_d_scid = chan_c_d.0.contents.short_channel_id;
+	create_announced_chan_between_nodes(&nodes, 1, 3);
+
+	// Sync all nodes to the same block height, since create_announced_chan_between_nodes only
+	// connects blocks on the two nodes involved in each channel.
+	let max_height = nodes.iter().map(|n| n.best_block_info().1).max().unwrap();
+	for node in &nodes {
+		let height = node.best_block_info().1;
+		if height < max_height {
+			connect_blocks(node, max_height - height);
+		}
+	}
+
+	// Node D creates a BOLT 11 invoice for 100_000 msat
+	let invoice_amt_msat = 100_000;
+	let invoice_params = crate::ln::channelmanager::Bolt11InvoiceParameters {
+		amount_msats: Some(invoice_amt_msat),
+		..Default::default()
+	};
+	let invoice = nodes[3].node.create_bolt11_invoice(invoice_params).unwrap();
+
+	// Construct the RouteParameters that pay_for_bolt11_invoice will generate internally,
+	// then use get_route to compute a natural route from A through C to D.
+	let node_a_payment_amt = 60_000;
+	let payment_params = PaymentParameters::from_bolt11_invoice(&invoice);
+	let route_params =
+		RouteParameters::from_payment_params_and_value(payment_params.clone(), node_a_payment_amt);
+
+	let mut route = get_route(&nodes[0], &route_params).unwrap();
+	assert_eq!(route.paths.len(), 1);
+	assert_eq!(route.paths[0].hops.len(), 2); // A -> C -> D
+	let expected_fee = route.paths[0].hops[0].fee_msat;
+
+	// First route for A: same path but with fee_msat=0 at C to trigger a forwarding failure
+	let mut first_route = route.clone();
+	first_route.paths[0].hops[0].fee_msat = 0;
+	first_route.route_params = route_params.clone();
+	nodes[0].router.expect_find_route(route_params.clone(), Ok(first_route));
+
+	// Retry route for A: the natural route with correct fees (will succeed)
+	let mut retry_payment_params = payment_params.clone();
+	retry_payment_params.previously_failed_channels = vec![chan_c_d_scid];
+	let retry_route_params = RouteParameters {
+		final_value_msat: node_a_payment_amt,
+		payment_params: retry_payment_params,
+		max_total_routing_fee_msat: route_params.max_total_routing_fee_msat,
+	};
+	route.route_params = retry_route_params.clone();
+	nodes[0].router.expect_find_route(retry_route_params, Ok(route));
+
+	// Node A pays 60_000 msat (part of the total) with retry enabled
+	let payment_id_a = PaymentId([1; 32]);
+	let optional_params_a = crate::ln::channelmanager::OptionalBolt11PaymentParams {
+		declared_total_mpp_value_msat_override: Some(invoice_amt_msat),
+		retry_strategy: Retry::Attempts(1),
+		..Default::default()
+	};
+	nodes[0]
+		.node
+		.pay_for_bolt11_invoice(&invoice, payment_id_a, Some(node_a_payment_amt), optional_params_a)
+		.unwrap();
+	check_added_monitors(&nodes[0], 1);
+
+	// Node B pays 40_000 msat (the remaining part)
+	let node_b_payment_amt = 40_000;
+	let payment_id_b = PaymentId([2; 32]);
+	let optional_params_b = crate::ln::channelmanager::OptionalBolt11PaymentParams {
+		declared_total_mpp_value_msat_override: Some(invoice_amt_msat),
+		..Default::default()
+	};
+	nodes[1]
+		.node
+		.pay_for_bolt11_invoice(&invoice, payment_id_b, Some(node_b_payment_amt), optional_params_b)
+		.unwrap();
+	check_added_monitors(&nodes[1], 1);
+
+	// Forward B's HTLC directly to D first (it will be held pending at D)
+	let payment_event_b = SendEvent::from_node(&nodes[1]);
+	nodes[3].node.handle_update_add_htlc(node_b_id, &payment_event_b.msgs[0]);
+	do_commitment_signed_dance(&nodes[3], &nodes[1], &payment_event_b.commitment_msg, false, false);
+
+	// Forward A's first HTLC to C
+	let payment_event_a = SendEvent::from_node(&nodes[0]);
+	nodes[2].node.handle_update_add_htlc(node_a_id, &payment_event_a.msgs[0]);
+	do_commitment_signed_dance(&nodes[2], &nodes[0], &payment_event_a.commitment_msg, false, false);
+
+	// C tries to forward to D but fails (fee too low)
+	expect_and_process_pending_htlcs(&nodes[2], false);
+	let next_hop_failure =
+		HTLCHandlingFailureType::Forward { node_id: Some(node_d_id), channel_id: chan_c_d.2 };
+	expect_htlc_handling_failed_destinations!(
+		nodes[2].node.get_and_clear_pending_events(),
+		core::slice::from_ref(&next_hop_failure)
+	);
+	check_added_monitors(&nodes[2], 1);
+
+	// C sends update_fail_htlc back to A
+	let c_fail_updates = get_htlc_update_msgs(&nodes[2], &node_a_id);
+	assert_eq!(c_fail_updates.update_fail_htlcs.len(), 1);
+	nodes[0].node.handle_update_fail_htlc(node_c_id, &c_fail_updates.update_fail_htlcs[0]);
+	do_commitment_signed_dance(
+		&nodes[0],
+		&nodes[2],
+		&c_fail_updates.commitment_signed,
+		false,
+		false,
+	);
+
+	// A receives PaymentPathFailed (not permanent, can retry)
+	let events = nodes[0].node.get_and_clear_pending_events();
+	assert_eq!(events.len(), 1);
+	match &events[0] {
+		Event::PaymentPathFailed { payment_hash, payment_failed_permanently, .. } => {
+			assert_eq!(*payment_hash, invoice.payment_hash());
+			assert!(!payment_failed_permanently);
+		},
+		_ => panic!("Expected PaymentPathFailed, got: {:?}", events[0]),
+	}
+
+	// A automatically retries by processing pending HTLC forwards
+	nodes[0].node.process_pending_htlc_forwards();
+	let retry_event = SendEvent::from_node(&nodes[0]);
+	check_added_monitors(&nodes[0], 1);
+
+	// Forward retry HTLC from A to C
+	nodes[2].node.handle_update_add_htlc(node_a_id, &retry_event.msgs[0]);
+	do_commitment_signed_dance(&nodes[2], &nodes[0], &retry_event.commitment_msg, false, false);
+
+	// C successfully forwards to D this time
+	expect_and_process_pending_htlcs(&nodes[2], false);
+	check_added_monitors(&nodes[2], 1);
+	let c_forward = get_htlc_update_msgs(&nodes[2], &node_d_id);
+	nodes[3].node.handle_update_add_htlc(node_c_id, &c_forward.update_add_htlcs[0]);
+	do_commitment_signed_dance(&nodes[3], &nodes[2], &c_forward.commitment_signed, false, false);
+
+	// D now has both HTLCs (A's retry via C and B's direct). Process and claim.
+	assert!(nodes[3].node.get_and_clear_pending_events().is_empty());
+	expect_and_process_pending_htlcs(&nodes[3], false);
+	let events = nodes[3].node.get_and_clear_pending_events();
+	assert_eq!(events.len(), 1);
+	let payment_preimage = match &events[0] {
+		Event::PaymentClaimable {
+			payment_hash,
+			amount_msat,
+			onion_fields,
+			purpose: PaymentPurpose::Bolt11InvoicePayment { payment_preimage, .. },
+			..
+		} => {
+			assert_eq!(*payment_hash, invoice.payment_hash());
+			assert_eq!(*amount_msat, invoice_amt_msat);
+			assert_eq!(onion_fields.as_ref().unwrap().total_mpp_amount_msat, invoice_amt_msat);
+			payment_preimage.unwrap()
+		},
+		_ => panic!("Unexpected event: {:?}", events[0]),
+	};
+
+	nodes[3].node.claim_funds(payment_preimage);
+
+	expect_payment_claimed!(nodes[3], invoice.payment_hash(), invoice_amt_msat);
+	check_added_monitors(&nodes[3], 2);
+
+	// Get the fulfill messages from D to both C (for A) and B
+	let mut events_d = nodes[3].node.get_and_clear_pending_msg_events();
+	assert_eq!(events_d.len(), 2);
+
+	// Find which event goes to C and which to B
+	let fulfill_idx_c = events_d
+		.iter()
+		.position(|ev| {
+			if let MessageSendEvent::UpdateHTLCs { node_id, .. } = ev {
+				*node_id == node_c_id
+			} else {
+				false
+			}
+		})
+		.unwrap();
+	let fulfill_idx_b = 1 - fulfill_idx_c;
+
+	// Handle fulfill from D to C (intermediate node). C persists the preimage to
+	// the upstream A<>C channel monitor, generates a PaymentForwarded event, and
+	// queues a fulfill message for A.
+	if let MessageSendEvent::UpdateHTLCs { ref updates, .. } = events_d[fulfill_idx_c] {
+		nodes[2]
+			.node
+			.handle_update_fulfill_htlc(node_d_id, updates.update_fulfill_htlcs[0].clone());
+		expect_payment_forwarded!(nodes[2], nodes[0], nodes[3], Some(expected_fee), false, false);
+		check_added_monitors(&nodes[2], 1);
+
+		// C has a pending fulfill to send to A; retrieve it before the C<>D dance
+		let c_fulfill = get_htlc_update_msgs(&nodes[2], &node_a_id);
+
+		do_commitment_signed_dance(&nodes[2], &nodes[3], &updates.commitment_signed, false, false);
+
+		// Forward the fulfill from C to A
+		nodes[0]
+			.node
+			.handle_update_fulfill_htlc(node_c_id, c_fulfill.update_fulfill_htlcs[0].clone());
+		do_commitment_signed_dance(
+			&nodes[0],
+			&nodes[2],
+			&c_fulfill.commitment_signed,
+			false,
+			false,
+		);
+	}
+
+	let payment_sent_a = nodes[0].node.get_and_clear_pending_events();
+	check_added_monitors(&nodes[0], 1);
+
+	assert_eq!(payment_sent_a.len(), 2, "{payment_sent_a:?}");
+	if let Event::PaymentSent { payment_id, payment_hash, amount_msat, .. } = &payment_sent_a[0] {
+		assert_eq!(*payment_id, Some(payment_id_a));
+		assert_eq!(*payment_hash, invoice.payment_hash());
+		assert_eq!(*amount_msat, Some(node_a_payment_amt));
+	} else {
+		panic!("{payment_sent_a:?}");
+	}
+	if let Event::PaymentPathSuccessful { payment_id, .. } = &payment_sent_a[1] {
+		assert_eq!(*payment_id, payment_id_a);
+	} else {
+		panic!("{payment_sent_a:?}");
+	}
+
+	// Handle fulfill from D to B
+	if let MessageSendEvent::UpdateHTLCs { ref updates, .. } = events_d[fulfill_idx_b] {
+		nodes[1]
+			.node
+			.handle_update_fulfill_htlc(node_d_id, updates.update_fulfill_htlcs[0].clone());
+		do_commitment_signed_dance(&nodes[1], &nodes[3], &updates.commitment_signed, false, false);
+	}
+
+	let payment_sent_b = nodes[1].node.get_and_clear_pending_events();
+	check_added_monitors(&nodes[1], 1);
+
+	assert_eq!(payment_sent_b.len(), 2, "{payment_sent_b:?}");
+	if let Event::PaymentSent { payment_id, payment_hash, amount_msat, .. } = &payment_sent_b[0] {
+		assert_eq!(*payment_id, Some(payment_id_b));
+		assert_eq!(*payment_hash, invoice.payment_hash());
+		assert_eq!(*amount_msat, Some(node_b_payment_amt));
+	} else {
+		panic!("{payment_sent_b:?}");
+	}
+	if let Event::PaymentPathSuccessful { payment_id, .. } = &payment_sent_b[1] {
+		assert_eq!(*payment_id, payment_id_b);
+	} else {
+		panic!("{payment_sent_b:?}");
+	}
 }

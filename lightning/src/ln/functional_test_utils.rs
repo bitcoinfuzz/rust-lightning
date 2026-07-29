@@ -10,26 +10,26 @@
 //! A bunch of useful utilities for building networks of nodes and exchanging messages between
 //! nodes for functional tests.
 
-use crate::blinded_path::payment::DummyTlvs;
-use crate::chain::channelmonitor::ChannelMonitor;
-use crate::chain::transaction::OutPoint;
-use crate::chain::{BestBlock, ChannelMonitorUpdateStatus, Confirm, Listen, Watch};
-use crate::events::bump_transaction::sync::{
-	BumpTransactionEventHandlerSync, WalletSourceSync, WalletSync,
+use crate::blinded_path::payment::{
+	BlindedPaymentPath, DummyTlvs, ForwardNode, ReceiveTlvs, TrampolineForwardTlvs,
 };
+use crate::chain::channelmonitor::{ChannelMonitor, HTLC_FAIL_BACK_BUFFER};
+use crate::chain::transaction::OutPoint;
+use crate::chain::{BlockLocator, ChannelMonitorUpdateStatus, Confirm, Listen, Watch};
+use crate::events::bump_transaction::sync::BumpTransactionEventHandlerSync;
 use crate::events::bump_transaction::BumpTransactionEvent;
 use crate::events::{
-	ClaimedHTLC, ClosureReason, Event, HTLCHandlingFailureType, PaidBolt12Invoice, PathFailure,
-	PaymentFailureReason, PaymentPurpose,
+	ClaimedHTLC, ClosureReason, Event, FundingInfo, HTLCHandlingFailureType,
+	NegotiationFailureReason, PathFailure, PaymentFailureReason, PaymentPurpose,
 };
 use crate::ln::chan_utils::{
 	commitment_tx_base_weight, COMMITMENT_TX_WEIGHT_PER_HTLC, TRUC_MAX_WEIGHT,
 };
 use crate::ln::channelmanager::{
 	AChannelManager, ChainParameters, ChannelManager, ChannelManagerReadArgs, PaymentId,
-	RAACommitmentOrder, MIN_CLTV_EXPIRY_DELTA,
+	RAACommitmentOrder, TrustedChannelFeatures, TxSignaturesOrder, MIN_CLTV_EXPIRY_DELTA,
 };
-use crate::ln::funding::FundingTxInput;
+use crate::ln::funding::FundingContribution;
 use crate::ln::msgs::{self, OpenChannel};
 use crate::ln::msgs::{
 	BaseMessageHandler, ChannelMessageHandler, MessageSendEvent, RoutingMessageHandler,
@@ -39,10 +39,12 @@ use crate::ln::outbound_payment::RecipientOnionFields;
 use crate::ln::outbound_payment::Retry;
 use crate::ln::peer_handler::IgnoringMessageHandler;
 use crate::ln::types::ChannelId;
+use crate::offers::payer_proof::PaidBolt12Invoice;
 use crate::onion_message::messenger::OnionMessenger;
 use crate::routing::gossip::{NetworkGraph, NetworkUpdate, P2PGossipSync};
 use crate::routing::router::{self, PaymentParameters, Route, RouteParameters};
-use crate::sign::{EntropySource, RandomBytes};
+use crate::routing::router::{compute_fees, BlindedTail, TrampolineHop};
+use crate::sign::{EntropySource, RandomBytes, ReceiveAuthKey};
 use crate::types::features::ChannelTypeFeatures;
 use crate::types::features::InitFeatures;
 use crate::types::payment::{PaymentHash, PaymentPreimage, PaymentSecret};
@@ -54,6 +56,7 @@ use crate::util::test_channel_signer::SignerOp;
 use crate::util::test_channel_signer::TestChannelSigner;
 use crate::util::test_utils::{self, TestLogger};
 use crate::util::test_utils::{TestChainMonitor, TestKeysInterface, TestScorer};
+use crate::util::wallet_utils::{ConfirmedUtxo, WalletSourceSync, WalletSync};
 
 use bitcoin::amount::Amount;
 use bitcoin::block::{Block, Header, Version as BlockVersion};
@@ -397,18 +400,17 @@ fn do_connect_block_without_consistency_checks<'a, 'b, 'c, 'd>(
 		let wallet_script = node.wallet_source.get_change_script().unwrap();
 		for (idx, output) in tx.output.iter().enumerate() {
 			if output.script_pubkey == wallet_script {
-				let outpoint = bitcoin::OutPoint { txid: tx.compute_txid(), vout: idx as u32 };
-				node.wallet_source.add_utxo(outpoint, output.value);
+				node.wallet_source.add_utxo(tx.clone(), idx as u32);
 			}
 		}
 	}
 }
 
 pub fn provide_anchor_reserves<'a, 'b, 'c>(nodes: &[Node<'a, 'b, 'c>]) -> Transaction {
-	provide_anchor_utxo_reserves(nodes, 1, Amount::ONE_BTC)
+	provide_utxo_reserves(nodes, 1, Amount::ONE_BTC)
 }
 
-pub fn provide_anchor_utxo_reserves<'a, 'b, 'c>(
+pub fn provide_utxo_reserves<'a, 'b, 'c>(
 	nodes: &[Node<'a, 'b, 'c>], utxos: usize, amount: Amount,
 ) -> Transaction {
 	let mut output = Vec::with_capacity(nodes.len());
@@ -446,13 +448,13 @@ pub fn disconnect_blocks<'a, 'b, 'c, 'd>(node: &'a Node<'b, 'c, 'd>, count: u32)
 
 		match *node.connect_style.borrow() {
 			ConnectStyle::FullBlockViaListen => {
-				let best_block = BestBlock::new(orig.0.header.prev_blockhash, orig.1 - 1);
+				let best_block = BlockLocator::new(orig.0.header.prev_blockhash, orig.1 - 1);
 				node.chain_monitor.chain_monitor.blocks_disconnected(best_block);
 				Listen::blocks_disconnected(node.node, best_block);
 			},
 			ConnectStyle::FullBlockDisconnectionsSkippingViaListen => {
 				if i == count - 1 {
-					let best_block = BestBlock::new(orig.0.header.prev_blockhash, orig.1 - 1);
+					let best_block = BlockLocator::new(orig.0.header.prev_blockhash, orig.1 - 1);
 					node.chain_monitor.chain_monitor.blocks_disconnected(best_block);
 					Listen::blocks_disconnected(node.node, best_block);
 				}
@@ -523,7 +525,6 @@ pub type TestChannelManager<'node_cfg, 'chan_mon_cfg> = ChannelManager<
 	&'chan_mon_cfg test_utils::TestLogger,
 >;
 
-#[cfg(not(feature = "dnssec"))]
 type TestOnionMessenger<'chan_man, 'node_cfg, 'chan_mon_cfg> = OnionMessenger<
 	DedicatedEntropy,
 	&'node_cfg test_utils::TestKeysInterface,
@@ -533,19 +534,6 @@ type TestOnionMessenger<'chan_man, 'node_cfg, 'chan_mon_cfg> = OnionMessenger<
 	&'chan_man TestChannelManager<'node_cfg, 'chan_mon_cfg>,
 	&'chan_man TestChannelManager<'node_cfg, 'chan_mon_cfg>,
 	IgnoringMessageHandler,
-	IgnoringMessageHandler,
->;
-
-#[cfg(feature = "dnssec")]
-type TestOnionMessenger<'chan_man, 'node_cfg, 'chan_mon_cfg> = OnionMessenger<
-	DedicatedEntropy,
-	&'node_cfg test_utils::TestKeysInterface,
-	&'chan_mon_cfg test_utils::TestLogger,
-	&'chan_man TestChannelManager<'node_cfg, 'chan_mon_cfg>,
-	&'node_cfg test_utils::TestMessageRouter<'chan_mon_cfg>,
-	&'chan_man TestChannelManager<'node_cfg, 'chan_mon_cfg>,
-	&'chan_man TestChannelManager<'node_cfg, 'chan_mon_cfg>,
-	&'chan_man TestChannelManager<'node_cfg, 'chan_mon_cfg>,
 	IgnoringMessageHandler,
 >;
 
@@ -600,6 +588,14 @@ impl<'a, 'b, 'c> Node<'a, 'b, 'c> {
 			self.node.init_features() | self.onion_messenger.provided_init_features(peer_node_id)
 		})
 	}
+
+	/// Disables the panic when `Watch::update_channel` returns `Completed` while prior updates
+	/// are still `InProgress`. Some legacy tests switch the persister between modes mid-flight,
+	/// which violates this contract but is otherwise harmless.
+	#[cfg(test)]
+	pub fn disable_monitor_completeness_assertion(&self) {
+		self.node.skip_monitor_update_assertion.store(true, core::sync::atomic::Ordering::Relaxed);
+	}
 }
 
 impl<'a, 'b, 'c> std::panic::UnwindSafe for Node<'a, 'b, 'c> {}
@@ -613,6 +609,10 @@ impl<'a, 'b, 'c> Node<'a, 'b, 'c> {
 	}
 	pub fn get_block_header(&self, height: u32) -> Header {
 		self.blocks.lock().unwrap()[height as usize].0.header
+	}
+
+	pub fn provide_funding_utxos(&self, utxos: usize, amount: Amount) -> Transaction {
+		provide_utxo_reserves(core::slice::from_ref(self), utxos, amount)
 	}
 
 	/// Executes `enable_channel_signer_op` for every single signer operation for this channel.
@@ -675,7 +675,7 @@ impl<'a, 'b, 'c> Node<'a, 'b, 'c> {
 		if let Some(context) =
 			chan_lock.channel_by_id.get_mut(chan_id).map(|chan| chan.context_mut())
 		{
-			let signer = context.get_mut_signer().as_mut_ecdsa().unwrap();
+			let signer = context.get_mut_signer();
 			if available {
 				signer.enable_op(signer_op);
 			} else {
@@ -849,7 +849,7 @@ impl<'a, 'b, 'c> Drop for Node<'a, 'b, 'c> {
 					let mon = self.chain_monitor.chain_monitor.get_monitor(channel_id).unwrap();
 					mon.write(&mut w).unwrap();
 					let (_, deserialized_monitor) =
-						<(BlockHash, ChannelMonitor<TestChannelSigner>)>::read(
+						<(BlockLocator, ChannelMonitor<TestChannelSigner>)>::read(
 							&mut io::Cursor::new(&w.0),
 							(self.keys_manager, self.keys_manager),
 						)
@@ -878,7 +878,7 @@ impl<'a, 'b, 'c> Drop for Node<'a, 'b, 'c> {
 				let mut w = test_utils::TestVecWriter(Vec::new());
 				self.node.write(&mut w).unwrap();
 				<(
-					BlockHash,
+					BlockLocator,
 					ChannelManager<
 						&test_utils::TestChainMonitor,
 						&test_utils::TestBroadcaster,
@@ -1024,7 +1024,7 @@ pub fn get_updates_and_revoke<CM: AChannelManager, H: NodeHolder<CM = CM>>(
 macro_rules! get_event_msg {
 	($node: expr, $event_type: path, $node_id: expr) => {{
 		let events = $node.node.get_and_clear_pending_msg_events();
-		assert_eq!(events.len(), 1);
+		assert_eq!(events.len(), 1, "{events:?}");
 		match events[0] {
 			$event_type { ref node_id, ref msg } => {
 				assert_eq!(*node_id, $node_id);
@@ -1086,7 +1086,8 @@ pub fn get_warning_msg(node: &Node, recipient: &PublicKey) -> msgs::WarningMessa
 macro_rules! get_event {
 	($node: expr, $event_type: path) => {{
 		let mut events = $node.node.get_and_clear_pending_events();
-		assert_eq!(events.len(), 1);
+		assert!(!events.is_empty(), "Expected an event");
+		assert_eq!(events.len(), 1, "Unexpected events {events:?}");
 		let ev = events.pop().unwrap();
 		match ev {
 			$event_type { .. } => ev,
@@ -1110,10 +1111,6 @@ pub fn get_htlc_update_msgs(node: &Node, recipient: &PublicKey) -> msgs::Commitm
 
 /// Fetches the first `msg_event` to the passed `node_id` in the passed `msg_events` vec.
 /// Returns the `msg_event`.
-///
-/// Note that even though `BroadcastChannelAnnouncement` and `BroadcastChannelUpdate`
-/// `msg_events` are stored under specific peers, this function does not fetch such `msg_events` as
-/// such messages are intended to all peers.
 pub fn remove_first_msg_event_to_node(
 	msg_node_id: &PublicKey, msg_events: &mut Vec<MessageSendEvent>,
 ) -> MessageSendEvent {
@@ -1316,7 +1313,7 @@ pub fn _reload_node<'a, 'b, 'c>(
 	let mut monitors_read = Vec::with_capacity(monitors_encoded.len());
 	for encoded in monitors_encoded {
 		let mut monitor_read = &encoded[..];
-		let (_, monitor) = <(BlockHash, ChannelMonitor<TestChannelSigner>)>::read(
+		let (_, monitor) = <(BlockLocator, ChannelMonitor<TestChannelSigner>)>::read(
 			&mut monitor_read,
 			(node.keys_manager, node.keys_manager),
 		)
@@ -1331,7 +1328,7 @@ pub fn _reload_node<'a, 'b, 'c>(
 		for monitor in monitors_read.iter() {
 			assert!(channel_monitors.insert(monitor.channel_id(), monitor).is_none());
 		}
-		<(BlockHash, TestChannelManager<'b, 'c>)>::read(
+		<(BlockLocator, TestChannelManager<'b, 'c>)>::read(
 			&mut node_read,
 			ChannelManagerReadArgs {
 				config,
@@ -1383,7 +1380,7 @@ macro_rules! _reload_node_inner {
 		);
 		$node.chain_monitor = &$new_chain_monitor;
 
-		$new_channelmanager = _reload_node(
+		$new_channelmanager = $crate::ln::functional_test_utils::_reload_node(
 			&$node,
 			$new_config,
 			&chanman_encoded,
@@ -1401,7 +1398,7 @@ macro_rules! reload_node {
 	// Reload the node using the node's current config
 	($node: expr, $chanman_encoded: expr, $monitors_encoded: expr, $persister: ident, $new_chain_monitor: ident, $new_channelmanager: ident) => {
 		let config = $node.node.get_current_config();
-		_reload_node_inner!(
+		$crate::_reload_node_inner!(
 			$node,
 			config,
 			$chanman_encoded,
@@ -1414,7 +1411,7 @@ macro_rules! reload_node {
 	};
 	// Reload the node with the new provided config
 	($node: expr, $new_config: expr, $chanman_encoded: expr, $monitors_encoded: expr, $persister: ident, $new_chain_monitor: ident, $new_channelmanager: ident) => {
-		_reload_node_inner!(
+		$crate::_reload_node_inner!(
 			$node,
 			$new_config,
 			$chanman_encoded,
@@ -1431,7 +1428,7 @@ macro_rules! reload_node {
 	 ident, $new_chain_monitor: ident, $new_channelmanager: ident, $reconstruct_pending_htlcs: expr
 	) => {
 		let config = $node.node.get_current_config();
-		_reload_node_inner!(
+		$crate::_reload_node_inner!(
 			$node,
 			config,
 			$chanman_encoded,
@@ -1516,7 +1513,7 @@ fn internal_create_funding_transaction<'a, 'b, 'c>(
 /// Return the inputs (with prev tx), and the total witness weight for these inputs
 pub fn create_dual_funding_utxos_with_prev_txs(
 	node: &Node<'_, '_, '_>, utxo_values_in_satoshis: &[u64],
-) -> Vec<FundingTxInput> {
+) -> Vec<ConfirmedUtxo> {
 	// Ensure we have unique transactions per node by using the locktime.
 	let tx = Transaction {
 		version: TxVersion::TWO,
@@ -1540,7 +1537,7 @@ pub fn create_dual_funding_utxos_with_prev_txs(
 		.iter()
 		.enumerate()
 		.map(|(index, _)| index as u32)
-		.map(|vout| FundingTxInput::new_p2wpkh(tx.clone(), vout).unwrap())
+		.map(|vout| ConfirmedUtxo::new_p2wpkh(tx.clone(), vout).unwrap())
 		.collect()
 }
 
@@ -1635,10 +1632,11 @@ pub fn exchange_open_accept_zero_conf_chan<'a, 'b, 'c, 'd>(
 		Event::OpenChannelRequest { temporary_channel_id, .. } => {
 			receiver
 				.node
-				.accept_inbound_channel_from_trusted_peer_0conf(
+				.accept_inbound_channel_from_trusted_peer(
 					&temporary_channel_id,
 					&initiator_node_id,
 					0,
+					TrustedChannelFeatures::ZeroConf,
 					None,
 				)
 				.unwrap();
@@ -2207,31 +2205,31 @@ macro_rules! check_spends {
 	}
 }
 
-macro_rules! get_closing_signed_broadcast {
-	($node: expr, $dest_pubkey: expr) => {{
-		let events = $node.get_and_clear_pending_msg_events();
-		assert!(events.len() == 1 || events.len() == 2);
-		(
-			match events[events.len() - 1] {
-				MessageSendEvent::BroadcastChannelUpdate { ref msg, .. } => {
-					assert_eq!(msg.contents.channel_flags & 2, 2);
-					msg.clone()
+pub fn get_closing_signed_broadcast(
+	node: &Node, dest_pubkey: PublicKey,
+) -> (msgs::ChannelUpdate, Option<msgs::ClosingSigned>) {
+	let events = node.node.get_and_clear_pending_msg_events();
+	assert!(events.len() == 1 || events.len() == 2);
+	(
+		match events[events.len() - 1] {
+			MessageSendEvent::BroadcastChannelUpdate { ref msg, .. } => {
+				assert_eq!(msg.contents.channel_flags & 2, 2);
+				msg.clone()
+			},
+			_ => panic!("Unexpected event"),
+		},
+		if events.len() == 2 {
+			match events[0] {
+				MessageSendEvent::SendClosingSigned { ref node_id, ref msg } => {
+					assert_eq!(*node_id, dest_pubkey);
+					Some(msg.clone())
 				},
 				_ => panic!("Unexpected event"),
-			},
-			if events.len() == 2 {
-				match events[0] {
-					MessageSendEvent::SendClosingSigned { ref node_id, ref msg } => {
-						assert_eq!(*node_id, $dest_pubkey);
-						Some(msg.clone())
-					},
-					_ => panic!("Unexpected event"),
-				}
-			} else {
-				None
-			},
-		)
-	}};
+			}
+		} else {
+			None
+		},
+	)
 }
 
 #[cfg(test)]
@@ -2310,17 +2308,6 @@ pub fn check_closed_broadcast(
 		.collect()
 }
 
-/// Check that a channel's closing channel update has been broadcasted, and optionally
-/// check whether an error message event has occurred.
-///
-/// Don't use this, use the identically-named function instead.
-#[macro_export]
-macro_rules! check_closed_broadcast {
-	($node: expr, $with_error_msg: expr) => {
-		$crate::ln::functional_test_utils::check_closed_broadcast(&$node, 1, $with_error_msg).pop()
-	};
-}
-
 #[derive(Default)]
 pub struct ExpectedCloseEvent {
 	pub channel_capacity_sats: Option<u64>,
@@ -2392,7 +2379,7 @@ pub fn check_closed_events(node: &Node, expected_close_events: &[ExpectedCloseEv
 		discard_events_count
 	);
 	assert_eq!(
-		events.iter().filter(|e| matches!(e, Event::SpliceFailed { .. },)).count(),
+		events.iter().filter(|e| matches!(e, Event::SpliceNegotiationFailed { .. },)).count(),
 		splice_events_count
 	);
 }
@@ -2527,10 +2514,10 @@ pub fn close_channel<'a, 'b, 'c>(
 		assert_eq!(broadcaster_b.txn_broadcasted.lock().unwrap().len(), 1);
 		tx_b = broadcaster_b.txn_broadcasted.lock().unwrap().remove(0);
 		let (bs_update, closing_signed_b) =
-			get_closing_signed_broadcast!(node_b, node_a.get_our_node_id());
+			get_closing_signed_broadcast(struct_b, node_a.get_our_node_id());
 
 		node_a.handle_closing_signed(node_b.get_our_node_id(), &closing_signed_b.unwrap());
-		let (as_update, none_a) = get_closing_signed_broadcast!(node_a, node_b.get_our_node_id());
+		let (as_update, none_a) = get_closing_signed_broadcast(struct_a, node_b.get_our_node_id());
 		assert!(none_a.is_none());
 		assert_eq!(broadcaster_a.txn_broadcasted.lock().unwrap().len(), 1);
 		tx_a = broadcaster_a.txn_broadcasted.lock().unwrap().remove(0);
@@ -2547,10 +2534,10 @@ pub fn close_channel<'a, 'b, 'c>(
 		assert_eq!(broadcaster_a.txn_broadcasted.lock().unwrap().len(), 1);
 		tx_a = broadcaster_a.txn_broadcasted.lock().unwrap().remove(0);
 		let (as_update, closing_signed_a) =
-			get_closing_signed_broadcast!(node_a, node_b.get_our_node_id());
+			get_closing_signed_broadcast(struct_a, node_b.get_our_node_id());
 
 		node_b.handle_closing_signed(node_a.get_our_node_id(), &closing_signed_a.unwrap());
-		let (bs_update, none_b) = get_closing_signed_broadcast!(node_b, node_a.get_our_node_id());
+		let (bs_update, none_b) = get_closing_signed_broadcast(struct_b, node_a.get_our_node_id());
 		assert!(none_b.is_none());
 		assert_eq!(broadcaster_b.txn_broadcasted.lock().unwrap().len(), 1);
 		tx_b = broadcaster_b.txn_broadcasted.lock().unwrap().remove(0);
@@ -2672,20 +2659,23 @@ pub fn commitment_signed_dance_through_cp_raa(
 	node_a: &Node<'_, '_, '_>, node_b: &Node<'_, '_, '_>, fail_backwards: bool,
 	includes_claim: bool,
 ) -> Option<MessageSendEvent> {
-	let (extra_msg_option, bs_revoke_and_ack) =
+	let (extra_msg_option, bs_revoke_and_ack, node_b_holding_cell_htlcs) =
 		do_main_commitment_signed_dance(node_a, node_b, fail_backwards);
+	assert!(node_b_holding_cell_htlcs.is_empty());
 	node_a.node.handle_revoke_and_ack(node_b.node.get_our_node_id(), &bs_revoke_and_ack);
 	check_added_monitors(node_a, if includes_claim { 0 } else { 1 });
 	extra_msg_option
 }
 
 /// Does the main logic in the commitment_signed dance. After the first `commitment_signed` has
-/// been delivered, this method picks up and delivers the response `revoke_and_ack` and
-/// `commitment_signed`, returning the recipient's `revoke_and_ack` and any extra message it may
-/// have included.
+/// been delivered, delivers the response `revoke_and_ack` and `commitment_signed`, and returns:
+/// - The recipient's `revoke_and_ack`
+/// - The recipient's extra message (if any) after handling the commitment_signed
+/// - Any messages released from the initiator's holding cell after handling the `revoke_and_ack`
+///   (e.g., a second HTLC on the same channel)
 pub fn do_main_commitment_signed_dance(
 	node_a: &Node<'_, '_, '_>, node_b: &Node<'_, '_, '_>, fail_backwards: bool,
-) -> (Option<MessageSendEvent>, msgs::RevokeAndACK) {
+) -> (Option<MessageSendEvent>, msgs::RevokeAndACK, Vec<MessageSendEvent>) {
 	let node_a_id = node_a.node.get_our_node_id();
 	let node_b_id = node_b.node.get_our_node_id();
 
@@ -2693,7 +2683,9 @@ pub fn do_main_commitment_signed_dance(
 	check_added_monitors(&node_b, 0);
 	assert!(node_b.node.get_and_clear_pending_msg_events().is_empty());
 	node_b.node.handle_revoke_and_ack(node_a_id, &as_revoke_and_ack);
-	assert!(node_b.node.get_and_clear_pending_msg_events().is_empty());
+	// Handling the RAA may release HTLCs from node_b's holding cell (e.g., if multiple HTLCs
+	// were sent over the same channel and the second was queued behind the first).
+	let node_b_holding_cell_htlcs = node_b.node.get_and_clear_pending_msg_events();
 	check_added_monitors(&node_b, 1);
 	node_b.node.handle_commitment_signed_batch_test(node_a_id, &as_commitment_signed);
 	let (bs_revoke_and_ack, extra_msg_option) = {
@@ -2716,7 +2708,7 @@ pub fn do_main_commitment_signed_dance(
 		assert!(node_a.node.get_and_clear_pending_events().is_empty());
 		assert!(node_a.node.get_and_clear_pending_msg_events().is_empty());
 	}
-	(extra_msg_option, bs_revoke_and_ack)
+	(extra_msg_option, bs_revoke_and_ack, node_b_holding_cell_htlcs)
 }
 
 /// Runs the commitment_signed dance by delivering the commitment_signed and handling the
@@ -2733,9 +2725,10 @@ pub fn commitment_signed_dance_return_raa(
 		.node
 		.handle_commitment_signed_batch_test(node_b.node.get_our_node_id(), commitment_signed);
 	check_added_monitors(&node_a, 1);
-	let (extra_msg_option, bs_revoke_and_ack) =
+	let (extra_msg_option, bs_revoke_and_ack, node_b_holding_cell_htlcs) =
 		do_main_commitment_signed_dance(&node_a, &node_b, fail_backwards);
 	assert!(extra_msg_option.is_none());
+	assert!(node_b_holding_cell_htlcs.is_empty());
 	bs_revoke_and_ack
 }
 
@@ -2808,36 +2801,17 @@ pub fn get_payment_preimage_hash(
 	let payment_preimage = PaymentPreimage([*payment_count; 32]);
 	*payment_count += 1;
 	let payment_hash = PaymentHash(Sha256::hash(&payment_preimage.0[..]).to_byte_array());
-	let payment_secret = recipient
+	let (payment_secret, _) = recipient
 		.node
 		.create_inbound_payment_for_hash(
 			payment_hash,
 			min_value_msat,
 			7200,
 			min_final_cltv_expiry_delta,
+			None,
 		)
 		.unwrap();
 	(payment_preimage, payment_hash, payment_secret)
-}
-
-/// Get a payment preimage and hash.
-///
-/// Don't use this, use the identically-named function instead.
-#[macro_export]
-macro_rules! get_payment_preimage_hash {
-	($dest_node: expr) => {
-		get_payment_preimage_hash!($dest_node, None)
-	};
-	($dest_node: expr, $min_value_msat: expr) => {
-		$crate::get_payment_preimage_hash!($dest_node, $min_value_msat, None)
-	};
-	($dest_node: expr, $min_value_msat: expr, $min_final_cltv_expiry_delta: expr) => {
-		$crate::ln::functional_test_utils::get_payment_preimage_hash(
-			&$dest_node,
-			$min_value_msat,
-			$min_final_cltv_expiry_delta,
-		)
-	};
 }
 
 /// Gets a route from the given sender to the node described in `payment_params`.
@@ -2971,7 +2945,7 @@ pub fn check_payment_claimable(
 #[cfg(any(test, ldk_bench, feature = "_test_utils"))]
 macro_rules! expect_payment_claimable {
 	($node: expr, $expected_payment_hash: expr, $expected_payment_secret: expr, $expected_recv_value: expr) => {
-		expect_payment_claimable!(
+		$crate::expect_payment_claimable!(
 			$node,
 			$expected_payment_hash,
 			$expected_payment_secret,
@@ -3043,6 +3017,7 @@ pub fn expect_payment_sent<CM: AChannelManager, H: NodeHolder<CM = CM>>(
 			ref amount_msat,
 			ref fee_paid_msat,
 			ref bolt12_invoice,
+			..
 		} => {
 			assert_eq!(expected_payment_preimage, *payment_preimage);
 			assert_eq!(expected_payment_hash, *payment_hash);
@@ -3117,17 +3092,17 @@ pub fn expect_payment_forwarded<CM: AChannelManager, H: NodeHolder<CM = CM>>(
 ) -> Option<u64> {
 	match event {
 		Event::PaymentForwarded {
-			prev_channel_id,
-			next_channel_id,
-			prev_user_channel_id,
-			next_user_channel_id,
-			prev_node_id,
-			next_node_id,
+			prev_htlcs,
+			next_htlcs,
 			total_fee_earned_msat,
 			skimmed_fee_msat,
 			claim_from_onchain_tx,
+			outbound_amount_forwarded_msat,
 			..
 		} => {
+			assert_eq!(prev_htlcs.len(), 1);
+			assert_eq!(next_htlcs.len(), 1);
+
 			if allow_1_msat_fee_overpay {
 				// Aggregating fees for blinded paths may result in a rounding error, causing slight
 				// overpayment in fees.
@@ -3141,34 +3116,50 @@ pub fn expect_payment_forwarded<CM: AChannelManager, H: NodeHolder<CM = CM>>(
 			// Check that the (knowingly) withheld amount is always less or equal to the expected
 			// overpaid amount.
 			assert!(skimmed_fee_msat == expected_extra_fees_msat);
+			match expected_fee {
+				Some(_) => {
+					let actual_fee = total_fee_earned_msat.unwrap();
+					assert_eq!(next_htlcs[0].amount_msat, Some(outbound_amount_forwarded_msat));
+					assert_eq!(
+						prev_htlcs[0].amount_msat,
+						Some(next_htlcs[0].amount_msat.unwrap() + actual_fee)
+					);
+				},
+				None => {
+					assert_eq!(total_fee_earned_msat, None);
+				},
+			}
 			if !upstream_force_closed {
-				assert_eq!(prev_node.node().get_our_node_id(), prev_node_id.unwrap());
+				let prev_node_id = prev_htlcs[0].node_id.unwrap();
+				let prev_channel_id = prev_htlcs[0].channel_id;
+				let prev_user_channel_id = prev_htlcs[0].user_channel_id.unwrap();
+
+				assert_eq!(prev_node.node().get_our_node_id(), prev_node_id);
 				// Is the event prev_channel_id in one of the channels between the two nodes?
 				let node_chans = node.node().list_channels();
-				assert!(node_chans.iter().any(|x| x.counterparty.node_id == prev_node_id.unwrap()
-					&& x.channel_id == prev_channel_id.unwrap()
-					&& x.user_channel_id == prev_user_channel_id.unwrap()));
+				assert!(node_chans.iter().any(|x| x.counterparty.node_id == prev_node_id
+					&& x.channel_id == prev_channel_id
+					&& x.user_channel_id == prev_user_channel_id));
 			}
 			// We check for force closures since a force closed channel is removed from the
 			// node's channel list
 			if !downstream_force_closed {
+				let next_node_id = next_htlcs[0].node_id.unwrap();
+				let next_channel_id = next_htlcs[0].channel_id;
+				let next_user_channel_id = next_htlcs[0].user_channel_id.unwrap();
 				// As documented, `next_user_channel_id` will only be `Some` if we didn't settle via an
 				// onchain transaction, just as the `total_fee_earned_msat` field. Rather than
 				// introducing yet another variable, we use the latter's state as a flag to detect
 				// this and only check if it's `Some`.
-				assert_eq!(next_node.node().get_our_node_id(), next_node_id.unwrap());
+				assert_eq!(next_node.node().get_our_node_id(), next_node_id);
 				let node_chans = node.node().list_channels();
 				if total_fee_earned_msat.is_none() {
-					assert!(node_chans
-						.iter()
-						.any(|x| x.counterparty.node_id == next_node_id.unwrap()
-							&& x.channel_id == next_channel_id.unwrap()));
+					assert!(node_chans.iter().any(|x| x.counterparty.node_id == next_node_id
+						&& x.channel_id == next_channel_id));
 				} else {
-					assert!(node_chans
-						.iter()
-						.any(|x| x.counterparty.node_id == next_node_id.unwrap()
-							&& x.channel_id == next_channel_id.unwrap()
-							&& x.user_channel_id == next_user_channel_id.unwrap()));
+					assert!(node_chans.iter().any(|x| x.counterparty.node_id == next_node_id
+						&& x.channel_id == next_channel_id
+						&& x.user_channel_id == next_user_channel_id));
 				}
 			}
 			assert_eq!(claim_from_onchain_tx, downstream_force_closed);
@@ -3247,9 +3238,62 @@ pub fn expect_splice_pending_event<'a, 'b, 'c, 'd>(
 	let events = node.node.get_and_clear_pending_events();
 	assert_eq!(events.len(), 1);
 	match &events[0] {
-		crate::events::Event::SplicePending { channel_id, counterparty_node_id, .. } => {
+		crate::events::Event::SpliceNegotiated { channel_id, counterparty_node_id, .. } => {
 			assert_eq!(*expected_counterparty_node_id, *counterparty_node_id);
 			*channel_id
+		},
+		_ => panic!("Unexpected event"),
+	}
+}
+
+#[cfg(any(test, ldk_bench, feature = "_test_utils"))]
+pub fn expect_splice_failed_events<'a, 'b, 'c, 'd>(
+	node: &'a Node<'b, 'c, 'd>, expected_channel_id: &ChannelId,
+	funding_contribution: FundingContribution, expected_reason: NegotiationFailureReason,
+) {
+	let events = node.node.get_and_clear_pending_events();
+	assert_eq!(events.len(), 2);
+	match &events[0] {
+		Event::DiscardFunding { funding_info, .. } => {
+			if let FundingInfo::Contribution { inputs, outputs } = &funding_info {
+				let (expected_inputs, expected_outputs) =
+					funding_contribution.clone().into_contributed_inputs_and_outputs();
+				assert_eq!(*inputs, expected_inputs);
+				assert_eq!(*outputs, expected_outputs);
+			} else {
+				panic!("Expected FundingInfo::Contribution");
+			}
+		},
+		_ => panic!("Unexpected event"),
+	}
+	match &events[1] {
+		Event::SpliceNegotiationFailed { channel_id, reason, contribution, .. } => {
+			assert_eq!(*expected_channel_id, *channel_id);
+			assert_eq!(expected_reason, *reason);
+			assert_eq!(contribution.as_ref(), Some(&funding_contribution));
+		},
+		_ => panic!("Unexpected event"),
+	}
+}
+
+#[cfg(any(test, ldk_bench, feature = "_test_utils"))]
+pub fn expect_discard_funding_event<'a, 'b, 'c, 'd>(
+	node: &'a Node<'b, 'c, 'd>, expected_channel_id: &ChannelId,
+	funding_contribution: FundingContribution,
+) {
+	let events = node.node.get_and_clear_pending_events();
+	assert_eq!(events.len(), 1);
+	match &events[0] {
+		Event::DiscardFunding { channel_id, funding_info } => {
+			assert_eq!(*expected_channel_id, *channel_id);
+			if let FundingInfo::Contribution { inputs, outputs } = &funding_info {
+				let (expected_inputs, expected_outputs) =
+					funding_contribution.into_contributed_inputs_and_outputs();
+				assert_eq!(*inputs, expected_inputs);
+				assert_eq!(*outputs, expected_outputs);
+			} else {
+				panic!("Expected FundingInfo::Contribution");
+			}
 		},
 		_ => panic!("Unexpected event"),
 	}
@@ -3464,14 +3508,14 @@ pub fn send_along_route_with_secret<'a, 'b, 'c>(
 	recv_value: u64, our_payment_hash: PaymentHash, our_payment_secret: PaymentSecret,
 ) -> PaymentId {
 	let payment_id = PaymentId(origin_node.keys_manager.backing.get_secure_random_bytes());
-	origin_node.router.expect_find_route(route.route_params.clone().unwrap(), Ok(route.clone()));
+	origin_node.router.expect_find_route(route.route_params.clone(), Ok(route.clone()));
 	origin_node
 		.node
 		.send_payment(
 			our_payment_hash,
-			RecipientOnionFields::secret_only(our_payment_secret),
+			RecipientOnionFields::secret_only(our_payment_secret, recv_value),
 			payment_id,
-			route.route_params.unwrap(),
+			route.route_params,
 			Retry::Attempts(0),
 		)
 		.unwrap();
@@ -3513,6 +3557,7 @@ pub struct PassAlongPathArgs<'a, 'b, 'c, 'd> {
 	pub custom_tlvs: Vec<(u64, Vec<u8>)>,
 	pub payment_metadata: Option<Vec<u8>>,
 	pub expected_failure: Option<HTLCHandlingFailureType>,
+	pub payment_claimable_cltv: Option<u32>,
 }
 
 impl<'a, 'b, 'c, 'd> PassAlongPathArgs<'a, 'b, 'c, 'd> {
@@ -3535,6 +3580,7 @@ impl<'a, 'b, 'c, 'd> PassAlongPathArgs<'a, 'b, 'c, 'd> {
 			custom_tlvs: Vec::new(),
 			payment_metadata: None,
 			expected_failure: None,
+			payment_claimable_cltv: None,
 		}
 	}
 	pub fn without_clearing_recipient_events(mut self) -> Self {
@@ -3575,6 +3621,10 @@ impl<'a, 'b, 'c, 'd> PassAlongPathArgs<'a, 'b, 'c, 'd> {
 		self.dummy_tlvs = dummy_tlvs.to_vec();
 		self
 	}
+	pub fn with_payment_claimable_cltv(mut self, cltv: u32) -> Self {
+		self.payment_claimable_cltv = Some(cltv);
+		self
+	}
 }
 
 pub fn do_pass_along_path<'a, 'b, 'c>(args: PassAlongPathArgs) -> Option<Event> {
@@ -3593,6 +3643,7 @@ pub fn do_pass_along_path<'a, 'b, 'c>(args: PassAlongPathArgs) -> Option<Event> 
 		custom_tlvs,
 		payment_metadata,
 		expected_failure,
+		payment_claimable_cltv,
 	} = args;
 
 	let mut payment_event = SendEvent::from_event(ev);
@@ -3608,7 +3659,7 @@ pub fn do_pass_along_path<'a, 'b, 'c>(args: PassAlongPathArgs) -> Option<Event> 
 
 		if is_last_hop && is_probe {
 			do_commitment_signed_dance(node, prev_node, &payment_event.commitment_msg, true, true);
-			node.node.process_pending_htlc_forwards();
+			expect_and_process_pending_htlcs(node, true);
 			check_added_monitors(node, 1);
 		} else {
 			let commitment = &payment_event.commitment_msg;
@@ -3708,6 +3759,12 @@ pub fn do_pass_along_path<'a, 'b, 'c>(args: PassAlongPathArgs) -> Option<Event> 
 							assert_eq!(*user_chan_id, Some(chan.user_channel_id));
 						}
 						assert!(claim_deadline.unwrap() > node.best_block_info().1);
+						if let Some(expected_cltv) = payment_claimable_cltv {
+							assert_eq!(
+								claim_deadline.unwrap(),
+								expected_cltv - HTLC_FAIL_BACK_BUFFER,
+							);
+						}
 					},
 					_ => panic!("Unexpected event"),
 				}
@@ -3811,7 +3868,7 @@ pub fn send_along_route<'a, 'b, 'c>(
 	recv_value: u64,
 ) -> (PaymentPreimage, PaymentHash, PaymentSecret, PaymentId) {
 	let (our_payment_preimage, our_payment_hash, our_payment_secret) =
-		get_payment_preimage_hash!(expected_route.last().unwrap());
+		get_payment_preimage_hash(expected_route.last().unwrap(), None, None);
 	let payment_id = send_along_route_with_secret(
 		origin_node,
 		route,
@@ -4462,20 +4519,40 @@ pub fn create_chanmon_cfgs(node_count: usize) -> Vec<TestChanMonCfg> {
 pub fn create_chanmon_cfgs_with_legacy_keys(
 	node_count: usize, predefined_keys_ids: Option<Vec<[u8; 32]>>,
 ) -> Vec<TestChanMonCfg> {
+	create_chanmon_cfgs_internal(node_count, predefined_keys_ids, false)
+}
+
+pub fn create_phantom_chanmon_cfgs(node_count: usize) -> Vec<TestChanMonCfg> {
+	create_chanmon_cfgs_internal(node_count, None, true)
+}
+
+pub fn create_chanmon_cfgs_internal(
+	node_count: usize, predefined_keys_ids: Option<Vec<[u8; 32]>>, phantom: bool,
+) -> Vec<TestChanMonCfg> {
 	let mut chan_mon_cfgs = Vec::new();
+	let phantom_seed = if phantom { Some(&[42; 32]) } else { None };
 	for i in 0..node_count {
 		let tx_broadcaster = test_utils::TestBroadcaster::new(Network::Testnet);
 		let fee_estimator = test_utils::TestFeeEstimator::new(253);
 		let chain_source = test_utils::TestChainSource::new(Network::Testnet);
 		let logger = test_utils::TestLogger::with_id(format!("node {}", i));
 		let persister = test_utils::TestPersister::new();
-		let seed = [i as u8; 32];
-		let keys_manager = if predefined_keys_ids.is_some() {
+		let mut seed = [i as u8; 32];
+		if phantom {
+			// We would ideally randomize keys on every test run, but some tests fail in that case.
+			// Instead, we only randomize in the phantom case.
+			use core::hash::{BuildHasher, Hasher};
+			// Get a random value using the only std API to do so - the DefaultHasher
+			let rand_val = std::collections::hash_map::RandomState::new().build_hasher().finish();
+			seed[..8].copy_from_slice(&rand_val.to_ne_bytes());
+		}
+		let keys_manager = test_utils::TestKeysInterface::with_settings(
+			&seed,
+			Network::Testnet,
 			// Use legacy (V1) remote_key derivation for tests using legacy key sets.
-			test_utils::TestKeysInterface::with_v1_remote_key_derivation(&seed, Network::Testnet)
-		} else {
-			test_utils::TestKeysInterface::new(&seed, Network::Testnet)
-		};
+			predefined_keys_ids.is_some(),
+			phantom_seed,
+		);
 		let scorer = RwLock::new(test_utils::TestScorer::new());
 
 		// Set predefined keys_id if provided
@@ -4502,6 +4579,7 @@ pub fn create_chanmon_cfgs_with_legacy_keys(
 fn create_node_cfgs_internal<'a, F>(
 	node_count: usize, chanmon_cfgs: &'a Vec<TestChanMonCfg>,
 	persisters: Vec<&'a impl test_utils::SyncPersist>, message_router_constructor: F,
+	deferred: bool,
 ) -> Vec<NodeCfg<'a>>
 where
 	F: Fn(
@@ -4514,14 +4592,25 @@ where
 	for i in 0..node_count {
 		let cfg = &chanmon_cfgs[i];
 		let network_graph = Arc::new(NetworkGraph::new(Network::Testnet, &cfg.logger));
-		let chain_monitor = test_utils::TestChainMonitor::new(
-			Some(&cfg.chain_source),
-			&cfg.tx_broadcaster,
-			&cfg.logger,
-			&cfg.fee_estimator,
-			persisters[i],
-			&cfg.keys_manager,
-		);
+		let chain_monitor = if deferred {
+			test_utils::TestChainMonitor::new_deferred(
+				Some(&cfg.chain_source),
+				&cfg.tx_broadcaster,
+				&cfg.logger,
+				&cfg.fee_estimator,
+				persisters[i],
+				&cfg.keys_manager,
+			)
+		} else {
+			test_utils::TestChainMonitor::new(
+				Some(&cfg.chain_source),
+				&cfg.tx_broadcaster,
+				&cfg.logger,
+				&cfg.fee_estimator,
+				persisters[i],
+				&cfg.keys_manager,
+			)
+		};
 
 		let seed = [i as u8; 32];
 		nodes.push(NodeCfg {
@@ -4558,6 +4647,20 @@ pub fn create_node_cfgs<'a>(
 		chanmon_cfgs,
 		persisters,
 		test_utils::TestMessageRouter::new_default,
+		false,
+	)
+}
+
+pub fn create_node_cfgs_deferred<'a>(
+	node_count: usize, chanmon_cfgs: &'a Vec<TestChanMonCfg>,
+) -> Vec<NodeCfg<'a>> {
+	let persisters = chanmon_cfgs.iter().map(|c| &c.persister).collect();
+	create_node_cfgs_internal(
+		node_count,
+		chanmon_cfgs,
+		persisters,
+		test_utils::TestMessageRouter::new_default,
+		true,
 	)
 }
 
@@ -4570,6 +4673,7 @@ pub fn create_node_cfgs_with_persisters<'a>(
 		chanmon_cfgs,
 		persisters,
 		test_utils::TestMessageRouter::new_default,
+		false,
 	)
 }
 
@@ -4582,6 +4686,7 @@ pub fn create_node_cfgs_with_node_id_message_router<'a>(
 		chanmon_cfgs,
 		persisters,
 		test_utils::TestMessageRouter::new_node_id_router,
+		false,
 	)
 }
 
@@ -4630,7 +4735,7 @@ pub fn create_node_chanmgrs<'a, 'b>(
 	for i in 0..node_count {
 		let network = Network::Testnet;
 		let genesis_block = bitcoin::constants::genesis_block(network);
-		let params = ChainParameters { network, best_block: BestBlock::from_network(network) };
+		let params = ChainParameters { network, best_block: BlockLocator::from_network(network) };
 		let node = ChannelManager::new(
 			cfgs[i].fee_estimator,
 			&cfgs[i].chain_monitor,
@@ -4700,19 +4805,6 @@ pub fn create_network<'a, 'b: 'a, 'c: 'b>(
 
 	for i in 0..node_count {
 		let dedicated_entropy = DedicatedEntropy(RandomBytes::new([i as u8; 32]));
-		#[cfg(feature = "dnssec")]
-		let onion_messenger = OnionMessenger::new_with_offline_peer_interception(
-			dedicated_entropy,
-			cfgs[i].keys_manager,
-			cfgs[i].logger,
-			&chan_mgrs[i],
-			&cfgs[i].message_router,
-			&chan_mgrs[i],
-			&chan_mgrs[i],
-			&chan_mgrs[i],
-			IgnoringMessageHandler {},
-		);
-		#[cfg(not(feature = "dnssec"))]
 		let onion_messenger = OnionMessenger::new_with_offline_peer_interception(
 			dedicated_entropy,
 			cfgs[i].keys_manager,
@@ -4723,6 +4815,7 @@ pub fn create_network<'a, 'b: 'a, 'c: 'b>(
 			&chan_mgrs[i],
 			IgnoringMessageHandler {},
 			IgnoringMessageHandler {},
+			true,
 		);
 		let gossip_sync = P2PGossipSync::new(cfgs[i].network_graph.as_ref(), None, cfgs[i].logger);
 		let wallet_source = Arc::new(test_utils::TestWalletSource::new(
@@ -5121,6 +5214,18 @@ macro_rules! handle_chan_reestablish_msgs {
 			stfu = Some(msg.clone());
 		}
 
+		let mut tx_signatures = None;
+		let mut tx_signatures_order =
+			$crate::ln::channelmanager::TxSignaturesOrder::CommitmentFirst;
+		if let Some(&MessageSendEvent::SendTxSignatures { ref node_id, ref msg }) =
+			msg_events.get(idx)
+		{
+			assert_eq!(*node_id, $dst_node.node.get_our_node_id());
+			tx_signatures = Some(msg.clone());
+			tx_signatures_order = $crate::ln::channelmanager::TxSignaturesOrder::SignaturesFirst;
+			idx += 1;
+		}
+
 		let mut revoke_and_ack = None;
 		let mut commitment_update = None;
 		let order = if let Some(ev) = msg_events.get(idx) {
@@ -5169,13 +5274,14 @@ macro_rules! handle_chan_reestablish_msgs {
 			}
 		}
 
-		let mut tx_signatures = None;
-		if let Some(&MessageSendEvent::SendTxSignatures { ref node_id, ref msg }) =
-			msg_events.get(idx)
-		{
-			assert_eq!(*node_id, $dst_node.node.get_our_node_id());
-			tx_signatures = Some(msg.clone());
-			idx += 1;
+		if tx_signatures.is_none() {
+			if let Some(&MessageSendEvent::SendTxSignatures { ref node_id, ref msg }) =
+				msg_events.get(idx)
+			{
+				assert_eq!(*node_id, $dst_node.node.get_our_node_id());
+				tx_signatures = Some(msg.clone());
+				idx += 1;
+			}
 		}
 
 		if let Some(&MessageSendEvent::SendAnnouncementSignatures { ref node_id, ref msg }) =
@@ -5205,6 +5311,7 @@ macro_rules! handle_chan_reestablish_msgs {
 			tx_signatures,
 			stfu,
 			tx_abort,
+			tx_signatures_order,
 		)
 	}};
 }
@@ -5360,8 +5467,25 @@ pub fn reconnect_nodes<'a, 'b, 'c, 'd>(args: ReconnectArgs<'a, 'b, 'c, 'd>) {
 				&& pending_cell_htlc_claims.1 == 0
 				&& pending_cell_htlc_fails.1 == 0)
 	);
+	let pending_commitment_update = (
+		pending_htlc_adds.0 != 0
+			|| pending_htlc_claims.0 != 0
+			|| pending_htlc_fails.0 != 0
+			|| pending_cell_htlc_claims.0 != 0
+			|| pending_cell_htlc_fails.0 != 0
+			|| pending_responding_commitment_signed.0,
+		pending_htlc_adds.1 != 0
+			|| pending_htlc_claims.1 != 0
+			|| pending_htlc_fails.1 != 0
+			|| pending_cell_htlc_claims.1 != 0
+			|| pending_cell_htlc_fails.1 != 0
+			|| pending_responding_commitment_signed.1,
+	);
 
 	for mut chan_msgs in resp_1.drain(..) {
+		if send_interactive_tx_sigs.0 && pending_commitment_update.0 {
+			assert_eq!(chan_msgs.8, TxSignaturesOrder::SignaturesFirst);
+		}
 		if send_channel_ready.0 {
 			node_a.node.handle_channel_ready(node_b_id, &chan_msgs.0.unwrap());
 			let announcement_event = node_a.node.get_and_clear_pending_msg_events();
@@ -5423,13 +5547,7 @@ pub fn reconnect_nodes<'a, 'b, 'c, 'd>(args: ReconnectArgs<'a, 'b, 'c, 'd>) {
 		} else {
 			assert!(chan_msgs.1.is_none());
 		}
-		if pending_htlc_adds.0 != 0
-			|| pending_htlc_claims.0 != 0
-			|| pending_htlc_fails.0 != 0
-			|| pending_cell_htlc_claims.0 != 0
-			|| pending_cell_htlc_fails.0 != 0
-			|| pending_responding_commitment_signed.0
-		{
+		if pending_commitment_update.0 {
 			let commitment_update = chan_msgs.2.unwrap();
 			assert_eq!(commitment_update.update_add_htlcs.len(), pending_htlc_adds.0);
 			assert_eq!(
@@ -5478,6 +5596,9 @@ pub fn reconnect_nodes<'a, 'b, 'c, 'd>(args: ReconnectArgs<'a, 'b, 'c, 'd>) {
 	}
 
 	for mut chan_msgs in resp_2.drain(..) {
+		if send_interactive_tx_sigs.1 && pending_commitment_update.1 {
+			assert_eq!(chan_msgs.8, TxSignaturesOrder::SignaturesFirst);
+		}
 		if send_channel_ready.1 {
 			node_b.node.handle_channel_ready(node_a_id, &chan_msgs.0.unwrap());
 			let announcement_event = node_b.node.get_and_clear_pending_msg_events();
@@ -5539,13 +5660,7 @@ pub fn reconnect_nodes<'a, 'b, 'c, 'd>(args: ReconnectArgs<'a, 'b, 'c, 'd>) {
 		} else {
 			assert!(chan_msgs.1.is_none());
 		}
-		if pending_htlc_adds.1 != 0
-			|| pending_htlc_claims.1 != 0
-			|| pending_htlc_fails.1 != 0
-			|| pending_cell_htlc_claims.1 != 0
-			|| pending_cell_htlc_fails.1 != 0
-			|| pending_responding_commitment_signed.1
-		{
+		if pending_commitment_update.1 {
 			let commitment_update = chan_msgs.2.unwrap();
 			assert_eq!(commitment_update.update_add_htlcs.len(), pending_htlc_adds.1);
 			assert_eq!(
@@ -5697,4 +5812,53 @@ pub fn get_scid_from_channel_id<'a, 'b, 'c>(node: &Node<'a, 'b, 'c>, channel_id:
 		.unwrap()
 		.short_channel_id
 		.unwrap()
+}
+
+/// Creates a [`BlindedTail`] for a trampoline forward through a single intermediate node.
+///
+/// The resulting tail contains blinded hops built from `intermediate_nodes` plus a dummy receive
+/// TLV, with the `TrampolineHop` fee and CLTV derived from the blinded path's aggregated payinfo.
+/// The constructed [`BlindedPaymentPath`] is also returned so callers can register it in
+/// [`PaymentParameters`].
+///
+/// [`PaymentParameters`]: crate::routing::router::PaymentParameters
+pub fn create_trampoline_forward_blinded_tail<ES: EntropySource>(
+	secp_ctx: &bitcoin::secp256k1::Secp256k1<bitcoin::secp256k1::All>, entropy_source: ES,
+	intermediate_nodes: &[ForwardNode<TrampolineForwardTlvs>], payee_node_id: PublicKey,
+	payee_receive_key: ReceiveAuthKey, payee_tlvs: ReceiveTlvs, min_final_cltv_expiry_delta: u32,
+	excess_final_cltv_delta: u32, final_value_msat: u64,
+) -> (BlindedTail, BlindedPaymentPath) {
+	let blinded_path = BlindedPaymentPath::new_for_trampoline(
+		intermediate_nodes,
+		payee_node_id,
+		payee_receive_key,
+		payee_tlvs,
+		u64::max_value(),
+		min_final_cltv_expiry_delta as u16,
+		entropy_source,
+		secp_ctx,
+	)
+	.unwrap();
+
+	let tail = BlindedTail {
+		trampoline_hops: vec![TrampolineHop {
+			pubkey: intermediate_nodes.first().map(|n| n.node_id).unwrap_or(payee_node_id),
+			node_features: types::features::Features::empty(),
+			fee_msat: compute_fees(
+				final_value_msat,
+				lightning_types::routing::RoutingFees {
+					base_msat: blinded_path.payinfo.fee_base_msat,
+					proportional_millionths: blinded_path.payinfo.fee_proportional_millionths,
+				},
+			)
+			.unwrap(),
+			cltv_expiry_delta: blinded_path.payinfo.cltv_expiry_delta as u32
+				+ excess_final_cltv_delta,
+		}],
+		hops: blinded_path.blinded_hops().to_vec(),
+		blinding_point: blinded_path.blinding_point(),
+		excess_final_cltv_expiry_delta: excess_final_cltv_delta,
+		final_value_msat,
+	};
+	(tail, blinded_path)
 }

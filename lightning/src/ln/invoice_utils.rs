@@ -184,26 +184,30 @@ fn _create_phantom_invoice<ES: EntropySource, NS: NodeSigner, L: Logger>(
 
 	let keys = node_signer.get_expanded_key();
 	let (payment_hash, payment_secret) = if let Some(payment_hash) = payment_hash {
-		let payment_secret = create_from_hash(
+		let (payment_secret, _no_metadata) = create_from_hash(
 			&keys,
 			amt_msat,
 			payment_hash,
 			invoice_expiry_delta_secs,
+			&entropy_source,
 			duration_since_epoch.as_secs(),
 			min_final_cltv_expiry_delta,
+			None,
 		)
 		.map_err(|_| SignOrCreationError::CreationError(CreationError::InvalidAmount))?;
 		(payment_hash, payment_secret)
 	} else {
-		create(
+		let (payment_hash, payment_secret, _no_metadata) = create(
 			&keys,
 			amt_msat,
 			invoice_expiry_delta_secs,
 			&entropy_source,
 			duration_since_epoch.as_secs(),
 			min_final_cltv_expiry_delta,
+			None,
 		)
-		.map_err(|_| SignOrCreationError::CreationError(CreationError::InvalidAmount))?
+		.map_err(|_| SignOrCreationError::CreationError(CreationError::InvalidAmount))?;
+		(payment_hash, payment_secret)
 	};
 
 	log_trace!(
@@ -670,7 +674,10 @@ mod test {
 
 		let (payment_hash, payment_secret) = (invoice.payment_hash(), *invoice.payment_secret());
 
-		let preimage = nodes[1].node.get_payment_preimage(payment_hash, payment_secret).unwrap();
+		let preimage = nodes[1]
+			.node
+			.get_payment_preimage_decrypt_metadata(payment_hash, payment_secret, None)
+			.unwrap();
 
 		// Invoice SCIDs should always use inbound SCID aliases over the real channel ID, if one is
 		// available.
@@ -690,6 +697,7 @@ mod test {
 			custom_tlvs: custom_tlvs.clone(),
 			route_params_config: RouteParametersConfig::default(),
 			retry_strategy: Retry::Attempts(0),
+			declared_total_mpp_value_msat_override: None,
 		};
 
 		nodes[0]
@@ -1254,7 +1262,10 @@ mod test {
 		let payment_preimage = if user_generated_pmt_hash {
 			user_payment_preimage
 		} else {
-			nodes[1].node.get_payment_preimage(payment_hash, payment_secret).unwrap()
+			nodes[1]
+				.node
+				.get_payment_preimage_decrypt_metadata(payment_hash, payment_secret, None)
+				.unwrap()
 		};
 
 		assert_eq!(invoice.min_final_cltv_expiry_delta(), MIN_FINAL_CLTV_EXPIRY_DELTA as u64);
@@ -1270,7 +1281,7 @@ mod test {
 		assert!(!invoice.features().unwrap().supports_basic_mpp());
 
 		let payment_params = PaymentParameters::from_node_id(
-			invoice.recover_payee_pub_key(),
+			invoice.get_payee_pub_key(),
 			invoice.min_final_cltv_expiry_delta() as u32,
 		)
 		.with_bolt11_features(invoice.features().unwrap().clone())
@@ -1284,7 +1295,10 @@ mod test {
 
 		let payment_hash = invoice.payment_hash();
 		let id = PaymentId(payment_hash.0);
-		let onion = RecipientOnionFields::secret_only(*invoice.payment_secret());
+		let onion = RecipientOnionFields::secret_only(
+			*invoice.payment_secret(),
+			invoice.amount_milli_satoshis().unwrap(),
+		);
 		nodes[0].node.send_payment(payment_hash, onion, id, params, Retry::Attempts(0)).unwrap();
 		check_added_monitors(&nodes[0], 1);
 
@@ -1333,7 +1347,7 @@ mod test {
 			payment_secret,
 			payment_amt,
 			payment_preimage_opt,
-			invoice.recover_payee_pub_key(),
+			invoice.get_payee_pub_key(),
 		);
 		do_claim_payment_along_route(ClaimAlongRouteArgs::new(
 			&nodes[0],
@@ -1358,8 +1372,8 @@ mod test {
 		create_unannounced_chan_between_nodes_with_value(&nodes, 0, 2, 100000, 10001);
 
 		let payment_amt = 20_000;
-		let (payment_hash, _payment_secret) =
-			nodes[1].node.create_inbound_payment(Some(payment_amt), 3600, None).unwrap();
+		let (payment_hash, _payment_secret, _) =
+			nodes[1].node.create_inbound_payment(Some(payment_amt), 3600, None, None).unwrap();
 		let route_hints =
 			vec![nodes[1].node.get_phantom_route_hints(), nodes[2].node.get_phantom_route_hints()];
 

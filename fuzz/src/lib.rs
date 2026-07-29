@@ -15,9 +15,6 @@ extern crate lightning_rapid_gossip_sync;
 #[cfg(not(fuzzing))]
 compile_error!("Fuzz targets need cfg=fuzzing");
 
-#[cfg(not(hashes_fuzz))]
-compile_error!("Fuzz targets need cfg=hashes_fuzz");
-
 #[cfg(not(secp256k1_fuzz))]
 compile_error!("Fuzz targets need cfg=secp256k1_fuzz");
 
@@ -31,6 +28,7 @@ pub mod chanmon_deser;
 pub mod feature_flags;
 pub mod fromstr_to_netaddress;
 pub mod full_stack;
+pub mod gossip_discovery;
 pub mod indexedmap;
 pub mod invoice_deser;
 pub mod invoice_request_deser;
@@ -38,6 +36,7 @@ pub mod lsps_message;
 pub mod offer_deser;
 pub mod onion_hop_data;
 pub mod onion_message;
+pub mod payer_proof_deser;
 pub mod peer_crypt;
 pub mod process_network_graph;
 pub mod process_onion_failure;

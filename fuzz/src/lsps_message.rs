@@ -5,8 +5,7 @@ use bitcoin::hashes::{sha256, Hash};
 use bitcoin::secp256k1::{PublicKey, Secp256k1, SecretKey};
 use bitcoin::Network;
 
-use lightning::chain::Filter;
-use lightning::chain::{chainmonitor, BestBlock};
+use lightning::chain::{chainmonitor, BlockLocator};
 use lightning::ln::channelmanager::{ChainParameters, ChannelManager};
 use lightning::ln::peer_handler::CustomMessageHandler;
 use lightning::ln::wire::CustomMessageReader;
@@ -59,8 +58,9 @@ pub fn do_test(data: &[u8]) {
 		Arc::clone(&kv_store),
 		Arc::clone(&keys_manager),
 		keys_manager.get_peer_storage_key(),
+		false,
 	));
-	let best_block = BestBlock::from_network(network);
+	let best_block = BlockLocator::from_network(network);
 	let params = ChainParameters { network, best_block };
 	let manager = Arc::new(ChannelManager::new(
 		Arc::clone(&fee_estimator),
@@ -77,17 +77,18 @@ pub fn do_test(data: &[u8]) {
 		genesis_block.header.time,
 	));
 
-	let liquidity_manager = Arc::new(LiquidityManagerSync::new(
-		Arc::clone(&keys_manager),
-		Arc::clone(&keys_manager),
-		Arc::clone(&manager),
-		None::<Arc<dyn Filter + Send + Sync>>,
-		None,
-		kv_store,
-		Arc::clone(&tx_broadcaster),
-		None,
-		None,
-	).unwrap());
+	let liquidity_manager = Arc::new(
+		LiquidityManagerSync::new(
+			Arc::clone(&keys_manager),
+			Arc::clone(&keys_manager),
+			Arc::clone(&manager),
+			kv_store,
+			Arc::clone(&tx_broadcaster),
+			None,
+			None,
+		)
+		.unwrap(),
+	);
 	let mut reader = data;
 	if let Ok(Some(msg)) = liquidity_manager.read(LSPS_MESSAGE_TYPE_ID, &mut reader) {
 		let secp = Secp256k1::signing_only();
