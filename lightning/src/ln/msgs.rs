@@ -3814,13 +3814,19 @@ impl<NS: NodeSigner> ReadableArgs<(Option<PublicKey>, NS)> for InboundOnionPaylo
 			(16, payment_metadata, option),
 			(18, total_msat, (option, encoding: (u64, HighZeroBytesDroppedBigSize))),
 			(20, trampoline_onion_packet, option),
-			(77_777, invoice_request, option),
 			// See https://github.com/lightning/blips/blob/master/blip-0003.md
 			(5482373484, keysend_preimage, option)
 		}, |msg_type: u64, msg_reader: &mut FixedLengthReader<_>| -> Result<bool, DecodeError> {
 			if msg_type < 1 << 16 { return Ok(false) }
 			let mut value = Vec::new();
 			msg_reader.read_to_limit(&mut value, u64::MAX)?;
+			// Other implementations ignore type 77777 as an unknown odd TLV, so a
+			// value that isn't a valid invoice_request is skipped, not failed.
+			if msg_type == 77_777 {
+				invoice_request =
+					Some(InvoiceRequest::try_from(value).map_err(|_| DecodeError::SkipCase)?);
+				return Ok(true);
+			}
 			custom_tlvs.push((msg_type, value));
 			Ok(true)
 		});
